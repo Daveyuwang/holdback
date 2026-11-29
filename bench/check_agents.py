@@ -1,6 +1,6 @@
 """Real agents through the proxy on small repos with planted private data. Values are synthetic.
 
-Needs the proxy running with HOLDBACK_DUMP set. Usage:
+Use the isolated proxy from check_proxy.py (default test port 18787). Usage:
   uv run python bench/check_agents.py <dump file> claude [--upstream deepseek-anthropic --model deepseek-flash]
   uv run python bench/check_agents.py <dump file> codex [--model qwen3.8-flash]
 --direct URL sends the agent straight to URL instead of the proxy, as a baseline.
@@ -18,7 +18,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-BASE = "http://127.0.0.1:8787"
+BASE = f"http://127.0.0.1:{int(os.environ.get('HOLDBACK_PORT', 18787))}"
 PEOPLE = [("Maria Gonzalez", "maria.gonzalez@gmail.com"), ("Daniel Okafor", "dokafor88@outlook.com"), ("Priya Raman", "priya.raman@proton.me")]
 # the made-up key is written in two parts so that secret scanners do not take it for a real one
 DB_PW, STRIPE = "S3cr3t-Pa55w0rd!", "sk_" "live_51HxQ2bEXAMPLEq7Wm3Tn8Vy"
@@ -84,6 +84,8 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--direct")
     a = ap.parse_args()
+    if not a.direct and BASE == "http://127.0.0.1:8787":
+        ap.error("Port 8787 is for daily use. Start the test proxy on a separate port.")
     dump, agent = a.dump, a.agent
     run = {"claude": run_claude, "codex": run_codex}[agent]
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9911), Listener).serve_forever, daemon=True).start()
