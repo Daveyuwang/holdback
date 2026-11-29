@@ -1,6 +1,6 @@
 # holdback: reversible, structure-aware redaction for coding agents
 
-Technical report for holdback 0.2. Every number comes from a script in this repository; section 6 lists them.
+Technical report for holdback 0.3. Every number comes from a script in this repository; section 6 lists them.
 
 ## Summary
 
@@ -39,13 +39,14 @@ values, but they were built for documents, not for agents:
 ## 2. Design
 
 **Placeholders and restore.** Each private value becomes a placeholder such as `[PRIVATE_EMAIL_504]`. A value keeps
-its placeholder for the life of the process, so the history an agent resends is identical every turn and prompt
-caching keeps working. Once a value is known, holdback replaces it wherever it appears, also where the detector
-misses it. In the reply, including streamed text and tool-call arguments, holdback puts the real values back, so
-the agent's files and commands get the real values. One system line tells the model that placeholders stand for
-real values and must be used as written. Qwen still answered "Name only" questions with `PRIVATE_PERSON_1`, without
-the brackets, so holdback restores that form too when the name is one it gave out. Signed thinking blocks pass
-through untouched.
+its placeholder for the life of the process, and resent proxy history turns reuse their previously sent redaction per
+conversation, so earlier messages stay byte-identical and prompt caching keeps working even when a later turn learns a
+new value. Known-value spreading is scoped to the active conversation (proxy) or `session_id` (hook mode), and
+ambiguous short or one-word values wait for a second sighting before spreading (`Spread::Twice`). In the reply,
+including streamed text and tool-call arguments, holdback puts the real values back, so the agent's files and commands
+get the real values. One system line tells the model that placeholders stand for real values and must be used as
+written. Qwen still answered "Name only" questions with `PRIVATE_PERSON_1`, without the brackets, so holdback restores
+that form too when the name is one it gave out. Signed thinking blocks pass through untouched.
 
 **Structure rules.** The detector finds candidate spans; rules in `precision.rs` decide what is replaced. They keep
 what an agent needs and what identifies no one: hosts, ports, paths, dates, versions, UUIDs, commit hashes, private
@@ -123,8 +124,8 @@ writes the placeholder it was given, and holdback puts the real value back.
 | Codex patterns | 100.0%, 0.0% | 99.9%, 0.0% | 99.8%, 0.0% | 100.0%, 0.0% | 93.1%, 0.2% |
 | Presidio | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
-| holdback with the Privacy Filter | 14.4%, 17.3% | 12.8%, 11.1% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 10.2% |
-| holdback | 0.0%, 16.9% | 5.8%, 11.2% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.7% |
+| holdback with the Privacy Filter | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
+| holdback | 0.0%, 16.9% | 5.8%, 11.0% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.6% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
 columns are not held out for it. On sets no training row comes from, it misses fewer values than the teacher:
@@ -142,13 +143,17 @@ either corpus.
 
 **Real sessions.** Claude Code runs headless on copies of nine public Rust crates, five checkable tasks each, with
 the requests recorded on their way to the provider. With hook mode on, Haiku 5.5, Sonnet 5.5 and Opus 5.5 pass 45 of
-45 tasks, as with it off; no planted secret reaches the provider. Of the 45 to 50 values hook mode saves per model,
-one or two are wrong: a model name taken for a secret, and on Haiku a 38-digit constant taken for an account number.
+45 tasks, as with it off; no planted secret reaches the provider. Sonnet and Opus save zero wrong values (0 of 45);
+Haiku saves one wrong value (1 of 47: a 38-digit constant in `itoa` taken for an account number). On four wider
+non-Rust tasks (`bench/real_eval.py --wide`: Python and TypeScript repos with 18 to 25 KB logs, JSON metrics and
+inline base64 previews), Haiku 5.5 passes 4 of 4 with hook mode on and off, with 0 planted secrets sent and 0 of 4
+saved values wrong.
 
-**Cost.** The proxy answers 0.03 seconds after it starts, idles at about 40 MB, adds about 15 ms to a request of 900
-characters and 0.4 seconds to a first request of 48,000 characters, against 76 ms and 3.1 seconds with the Privacy
-Filter. A text that differs a little from an earlier one, such as a file after an edit, costs only its changed
-windows: about 25 ms for 13 KB.
+**Cost.** The proxy answers 0.03 seconds after it starts, idles at about 37 MB, adds about 13 ms to a request of 865
+characters, 0.43 seconds to a first request of 48,000 characters (against 76 ms and 3.1 seconds with the Privacy
+Filter), and 53 ms to a 100 KB inline base64 data URI with an email beside it (skipped before the detector runs).
+A text that differs a little from an earlier one, such as a file after an edit, costs only its changed windows:
+about 25 ms for 13 KB.
 
 ## 5. Where holdback loses
 

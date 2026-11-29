@@ -10,7 +10,7 @@ and your files keep the real values.
 It runs in two ways. As a local proxy it redacts every request, for Claude Code started from a terminal, Codex
 and any client that speaks the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses API. As hooks
 inside Claude Code it redacts what tools return, for sessions that cannot go through a proxy, such as the
-Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.2.
+Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.3.
 
 ## What it looks like
 
@@ -124,17 +124,24 @@ the model writes, and into the replies shown to you.
 
 Hook mode covers less than the proxy:
 
-- The system prompt, your instruction files and what you type are sent as is. That includes your user name in
-  paths and your account email.
+- The system prompt, your instruction files and ordinary typed text are sent as is, including your user name in
+  paths and your account email. In terminal hook sessions, a `UserPromptSubmit` hook blocks prompts containing
+  high-confidence secrets (such as API keys or connection passwords) before any request leaves. Under the Claude
+  desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`, checked with Claude Code 2.1.311), the hook blocks
+  the main turn, but the host starts a concurrent background request containing the prompt before the hook finishes,
+  so typed secrets are not reliably protected there.
 - A failed tool call sends its error output as is. Claude Code does not let a hook change it. holdback tells
   you when such output held private values.
-- holdback saves the placeholders and their values to `~/.local/state/holdback/values.json`, which only you can
-  read. Placeholders stay in the conversation after the local process stops, so a resumed session needs them.
-  Proxy mode saves nothing.
+- holdback saves the placeholders, their values and per-session timestamps to `~/.local/state/holdback/values.json`,
+  which only you can read. Placeholders stay in the conversation after the local process stops, so a resumed session
+  needs them; known-value spreading is scoped to each session so older entries restore without spreading into
+  unrelated projects. Use `holdback prune` to drop retired or aged entries, or `holdback reset --force` to clear the
+  file. Proxy mode saves nothing.
 - If the `holdback` command is missing, out of date or cannot start, tool calls are denied until that is fixed.
 
-`bench/check_hooks.py` records every request a hook-mode session sends. With Claude Code 2.1.311 on Haiku 5.5,
-Sonnet 5.5 and Opus 5.5, no planted value was in any request, and the files the agent wrote held the real values.
+`bench/check_hooks.py` records every request a hook-mode session sends. With Claude Code 2.1.311 on Haiku 5.5 and
+Sonnet 5.5 (`--desktop`), no planted value was in any tool-loop or resumed request, the files the agent wrote held
+the real values, and terminal `UserPromptSubmit` blocked a pasted secret with zero upstream requests.
 
 ## Codex
 
@@ -142,8 +149,9 @@ Sonnet 5.5 and Opus 5.5, no planted value was in any request, and the files the 
 holdback run codex
 ```
 
-This adds a `holdback` model provider that points Codex at the proxy. For another Responses-compatible upstream,
-name it and give the environment variable that holds its key:
+This adds a `holdback` model provider that points Codex at the proxy. `bench/check_agents.py` currently checks
+Codex against a Responses-compatible upstream (Bailian/Qwen), not directly against OpenAI GPT models. For another
+Responses-compatible upstream, name it and give the environment variable that holds its key:
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<your workspace host>/compatible-mode"
@@ -172,8 +180,10 @@ passes through to the upstream unchanged.
 - **Kept:** hosts, ports, paths, dates, versions, UUIDs, commit hashes, private IP addresses, cloud regions,
   ticket and order numbers, and numbers standing alone, such as counts and process ids. Agents need them, and none
   of them identifies a person.
-- **Stable placeholders:** a value keeps its placeholder while the proxy runs, so the history an agent resends
-  is identical every turn and prompt caching keeps working.
+- **Stable placeholders and prompt-cache prefixes:** a value keeps its placeholder while the proxy runs, and
+  resent history turns reuse their previously sent redaction per conversation, so earlier messages stay
+  byte-identical even when a later turn learns a new value and prompt caching keeps working. Known-value spreading
+  is scoped per conversation (proxy) or `session_id` (hook mode).
 - **One system line** tells the model that placeholders stand for real values and must be used as written.
   Some models still drop the brackets (`PRIVATE_PERSON_1`); holdback restores that form too.
 - **Fail closed:** if holdback cannot redact a request, it does not send it.
@@ -189,7 +199,8 @@ keep that output away from models and logs. `holdback review --masked` prints on
 
 To correct holdback, `holdback keep VALUE` stops a value from being replaced, and `holdback replace VALUE`
 makes holdback replace the whole value, even if the detector recognizes only part of a name or phrase. Both
-take effect on the next request and are stored in `~/.config/holdback/lists.json`.
+take effect on the next request and are stored in `~/.config/holdback/lists.json`. To clean hook mode's saved map,
+use `holdback prune [--retired] [--older-than DAYS] [--dry-run]` or `holdback reset --force`.
 
 To tell us about a wrong replacement or a missed value, [open an issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
 with `holdback review --masked` output or, in hook mode, the matching lines of `~/.local/state/holdback/sightings.log`,
@@ -210,9 +221,10 @@ which hold shapes too. A value that holdback detected and still sent is a securi
   `bench/dev_eval.py --authors`.
 - On [CredData](https://github.com/Samsung/CredData), a set of secrets in source files, holdback misses 30%.
   More than half of those are UUIDs, which holdback keeps because agents use them as identifiers.
-- A long input takes longest the first time it is sent: a 48,000-character file adds about 0.4 seconds on an
-  Apple silicon Mac. Later requests reuse the result, and a text that differs a little from an earlier one, such
-  as a file after an edit, costs only its changed parts: about 25 ms for a 13 KB file.
+- A long input takes longest the first time it is sent: a 48,000-character source file adds about 0.43 seconds on an
+  Apple silicon Mac. Later requests reuse the result, a text that differs a little from an earlier one costs only
+  its changed parts (about 25 ms for a 13 KB file), and large inline base64 media payloads are skipped before the
+  detector runs (about 53 ms for a 100 KB data URI with an email beside it).
 - Names of public figures are sometimes replaced.
 - Text-level redaction cannot see data that an agent encodes itself. In testing, one model printed a file with
   `od` to read a password around the redaction. The system line now forbids this, but holdback does not enforce
@@ -245,8 +257,8 @@ run locally; it calls model APIs and needs `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KE
 ```bash
 uv run python bench/detect_eval.py [--seed 11]   # generated agent-style text
 uv run python bench/public_eval.py               # public labeled sets
-uv run python bench/dev_eval.py [--held-out]     # developer output with nothing private in it
-uv run python bench/speed.py                     # the proxy's start time, memory and time added per request
+uv run python bench/dev_eval.py [--held-out | --messy]  # developer output with nothing private in it
+uv run python bench/speed.py                            # the proxy's start time, memory and time added per request
 uv run python bench/task_eval.py --runs 1        # task success under five conditions
 ```
 
@@ -280,6 +292,8 @@ commands), with made-up names, emails and keys planted at known places.
 | Tuning corpus, with holdback's rules | 2 | 0 of 39 |
 | Held-out corpus, detector alone | 31 | 0 of 45 |
 | Held-out corpus, with holdback's rules | 3 | 0 of 45 |
+| Messy daily-output fixture (`--messy`), detector alone | 793 | 0 of 11 |
+| Messy daily-output fixture (`--messy`), with holdback's rules | 0 | 0 of 11 |
 
 The rules were tuned on the first corpus. The held-out corpus is the source of three crates, an npm lockfile and
 other commands; the distilled model alone takes the npm lockfile's integrity hashes for secrets, and the rules
@@ -299,16 +313,17 @@ maintainers' names and emails found in them.
 
 | Real sessions, 45 tasks | Passed, hook mode on | Passed, hook mode off | Planted secrets sent | Maintainers' details sent | Saved values that are wrong |
 | --- | --- | --- | --- | --- | --- |
-| Haiku 5.5 | 45 | 45 | 0 | 2 | 2 of 50 |
-| Sonnet 5.5 | 45 | 45 | 0 | 2 | 1 of 45 |
-| Opus 5.5 | 45 | 45 | 0 | 2 | 1 of 46 |
+| Haiku 5.5 | 45 | 45 | 0 | 2 | 1 of 47 |
+| Sonnet 5.5 | 45 | 45 | 0 | 2 | 0 of 45 |
+| Opus 5.5 | 45 | 45 | 0 | 2 | 0 of 45 |
 
-A task took 4 to 6 seconds on average with hook mode on or off. The two maintainers' details sent are the lone first
-name and the handle that holdback keeps; with the Privacy Filter, Haiku's sessions sent 7. The wrong value saved
-on every model is a model name in tiktoken-rs (`gpt-4o`) taken for a secret; Haiku's second is a 38-digit
-constant in itoa taken for an account number.
-These tasks are short, about 1 KB per tool result, and all in Rust crates. The rules were tuned on this harness:
-its first run had 16% wrong values, a database host and a file name among them.
+A task took 5 to 7 seconds on average with hook mode on or off. The two maintainers' details sent are the lone first
+name and the handle that holdback keeps; with the Privacy Filter, Haiku's sessions sent 7. The single wrong value
+saved on Haiku is a 38-digit constant in `itoa` taken for an account number; Sonnet and Opus saved zero wrong values.
+`bench/real_eval.py --wide` adds four non-Rust tasks (Python and TypeScript repos with 18 to 25 KB logs, JSON metrics
+and inline base64 previews): Haiku 5.5 passed 4 of 4 with hook mode on and off, with 0 planted secrets sent, 0
+maintainers' details sent and 0 of 4 saved values wrong. The Rust tasks are short, about 1 KB per tool result. The
+rules were tuned on this harness: its first run had 16% wrong values, a database host and a file name among them.
 
 `bench/check_proxy.py` and `bench/check_agents.py` run real SDK clients, Claude Code and Codex through a running
 proxy and check that no private value reached the upstream. `bench/check_hooks.py` does the same for hook mode.
@@ -346,8 +361,8 @@ their own, such as dates, occupation, country and organization, are not counted.
 | Codex patterns | 91.7%, 0.0% | 100.0%, 0.0% | 99.9%, 0.0% | 99.8%, 0.0% | 100.0%, 0.0% | 93.1%, 0.2% |
 | Presidio | 38.9%, 60.8% | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 16.7%, 39.2% | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
-| holdback | 0.0%, 3.2% | 0.0%, 16.9% | 5.8%, 11.2% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.7% |
-| holdback with the Privacy Filter | 0.3%, 3.2% | 14.4%, 17.3% | 12.8%, 11.1% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 10.2% |
+| holdback | 0.0%, 3.2% | 0.0%, 16.9% | 5.8%, 11.0% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.6% |
+| holdback with the Privacy Filter | 0.3%, 3.2% | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
 columns are not held out for it.

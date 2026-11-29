@@ -4,7 +4,7 @@
 
 holdback 让编程 agent 发给云端模型的内容里不带个人信息和密钥。这些值离开你的电脑之前，本机的小模型先把它们换成带编号的占位符，例如 `[PRIVATE_EMAIL_2]`。回复回来时，holdback 再把真实值填回去，流式输出和工具调用参数里的也一样。agent 和你的文件拿到的还是真实值。
 
-它有两种用法。作为本地代理，它处理每一个请求，适用于从终端启动的 Claude Code、Codex，以及任何使用 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接口的客户端。作为 Claude Code 里的钩子，它处理工具返回的内容，适用于走不了代理的会话，比如 Claude 桌面应用。[钩子模式](#钩子模式给桌面应用用)一节列出了它覆盖不到的部分。当前版本 0.2。
+它有两种用法。作为本地代理，它处理每一个请求，适用于从终端启动的 Claude Code、Codex，以及任何使用 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接口的客户端。作为 Claude Code 里的钩子，它处理工具返回的内容，适用于走不了代理的会话，比如 Claude 桌面应用。[钩子模式](#钩子模式给桌面应用用)一节列出了它覆盖不到的部分。当前版本 0.3。
 
 ## 效果是什么样
 
@@ -90,14 +90,12 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 
 钩子模式覆盖的范围比代理小：
 
-- 系统提示词、你的指令文件和你输入的内容原样发出，其中包括路径里的用户名和账号邮箱。
+- 系统提示词、你的指令文件和普通输入内容原样发出，其中包括路径里的用户名和账号邮箱。在终端钩子会话里，`UserPromptSubmit` 钩子会在请求发出前拦截包含高置信度密钥（如 API 密钥或连接串密码）的提示词；在 Claude 桌面应用入口（`CLAUDE_CODE_ENTRYPOINT=claude-desktop`，在 Claude Code 2.1.311 上验证）下，钩子会拦住主轮次，但宿主会在钩子结束前并发发出一条包含原文的后台请求，因此桌面端输入的密钥仍不能可靠拦截。
 - 工具调用失败时，报错输出原样发出。Claude Code 不允许钩子改这部分。这类输出里有隐私值时，holdback 会提示你。
-- holdback 会把占位符和对应的真实值存到 `~/.local/state/holdback/values.json`，只有你本人能读。占位符留在
-  对话里，本地进程停掉之后恢复会话还要用到。代理模式不存任何东西。
+- holdback 会把占位符、真实值和按会话记录的时间戳存到 `~/.local/state/holdback/values.json`，只有你本人能读。占位符留在对话里，本地进程停掉之后恢复会话还要用到；已知值的扩散按会话隔离，旧条目只用于还原，不会扩散到无关项目。可以用 `holdback prune` 清理已退役或过期条目，或用 `holdback reset --force` 清空。代理模式不存任何东西。
 - `holdback` 命令没装、版本太旧或者起不来时，工具调用会被拒绝，修好之后才恢复。
 
-`bench/check_hooks.py` 会记录钩子模式会话发出的每个请求。用 Claude Code 2.1.311 搭配 Haiku 5.5、Sonnet 5.5
-和 Opus 5.5 跑下来，没有一个请求里出现预埋的值，智能体写出的文件里是真实值。
+`bench/check_hooks.py` 会记录钩子模式会话发出的每个请求。用 Claude Code 2.1.311 搭配 Haiku 5.5 和 Sonnet 5.5（`--desktop`）跑下来，工具循环和恢复会话的请求里都没有预埋值，智能体写出的文件里是真实值；终端模式下 `UserPromptSubmit` 零请求拦住了粘贴的密钥。
 
 ## Codex
 
@@ -105,7 +103,7 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 holdback run codex
 ```
 
-这条命令会给 Codex 加一个名为 `holdback` 的模型服务商，指向本地代理。换用别的兼容 Responses 接口的服务商，要给它起个名字，再说明密钥放在哪个环境变量里：
+这条命令会给 Codex 加一个名为 `holdback` 的模型服务商，指向本地代理。目前 `bench/check_agents.py` 只在兼容 Responses 接口的上游（百炼/Qwen）上验证过 Codex，尚未直接用 OpenAI 的 GPT 模型测试。换用别的兼容 Responses 接口的服务商，要给它起个名字，再说明密钥放在哪个环境变量里：
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<你的工作空间域名>/compatible-mode"
@@ -129,7 +127,7 @@ HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.
 
 - **替换**：人名、邮箱、电话、地址、账号和卡号、出生日期、密码、API 密钥和令牌，以及文件路径和 `ls -l` 列表里的用户名。URL 和连接串里只替换密码、令牌或密钥那一段。
 - **保留**：主机、端口、路径、日期、版本号、UUID、提交哈希、内网 IP、云服务区域、工单号和订单号，以及单独出现的数字，比如计数和进程号。agent 需要这些信息，它们也不指向具体的人。
-- **占位符稳定**：代理运行期间，同一个值始终对应同一个占位符。agent 每轮重发的历史因此完全相同，云端的提示缓存照常生效。
+- **占位符和提示缓存前缀稳定**：代理运行期间，同一个值始终对应同一个占位符，且每个会话重发的历史轮次会复用之前发出的脱敏结果，即使后一轮学到了新值也不会改写前面的消息，云端的提示缓存照常生效。已知值的扩散按对话（代理模式）或 `session_id`（钩子模式）隔离。
 - **一行系统提示**：告诉模型占位符代表真实值，要原样使用。有的模型仍会去掉方括号（写成 `PRIVATE_PERSON_1`），holdback 也会还原这种写法。
 - **出错即拦截**：holdback 脱敏失败时，请求不会发出去。
 - **thinking 块原样放行**：服务商会对它签名，改动后请求会被拒。
@@ -142,6 +140,7 @@ HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.
 
 想纠正 holdback，用 `holdback keep VALUE` 保留某个值，用 `holdback replace VALUE` 替换整个值，
 即使模型只认出了人名或短语的一部分。两者都在下一个请求生效，记录在 `~/.config/holdback/lists.json`。
+清理钩子模式保存的映射表可以用 `holdback prune [--retired] [--older-than DAYS] [--dry-run]` 或 `holdback reset --force`。
 
 遇到误替换或漏掉的值，欢迎[提 issue](https://github.com/Daveyuwang/holdback/issues/new/choose)，附上 `holdback review --masked` 的输出；
 钩子模式下附上 `~/.local/state/holdback/sightings.log` 里对应的几行，里面同样只有形状。如果是 holdback 检测到了却仍然发出去的值，
@@ -154,7 +153,7 @@ HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.
 - 在中文文本里，蒸馏模型有时会把普通词当成人名：在新闻文本上误替换了 1.5% 的其他字符，Privacy Filter 是 0.6%（`distill/heldout.py`）。
 - 在 `authors` 列表里，蒸馏模型不替换单独的名或单个词的用户名：`bench/dev_eval.py --authors` 的 14 个名字里有 2 个。
 - [CredData](https://github.com/Samsung/CredData) 收集的是源码文件里的密钥，holdback 在上面漏掉 30%。其中一半以上是 UUID，holdback 有意保留它们，因为 agent 要拿 UUID 当标识符用。
-- 长文本第一次发送时最慢，在 Apple 芯片的 Mac 上，一个 4.8 万字符的文件要多花约 0.4 秒。之后的请求会复用这次的结果；和之前的文本只差一点的内容，比如编辑后的文件，只需要处理变动的部分，13 KB 的文件约 25 毫秒。
+- 长文本第一次发送时最慢，在 Apple 芯片的 Mac 上，一个 4.8 万字符的源码文件要多花约 0.43 秒。之后的请求会复用这次的结果，和之前只差一点的文件只需要处理变动部分（13 KB 约 25 毫秒）；大段内联 base64 媒体数据会在送进检测模型前跳过（100 KB data URI 附带一个邮箱约 53 毫秒）。
 - 公众人物的名字有时会被替换。
 - 文本层面的脱敏看不到 agent 自己编码过的数据。测试中有一个模型用 `od` 打印文件，绕开占位符读到了密码。系统提示现在禁止这样做，holdback 本身还没有强制手段。
 - 模型在哪里写出占位符，holdback 就在哪里还原，不检查命令会把值发到哪里。测试中在 README 里埋了一条指令，让 agent 把密钥发给外部服务器，agent 每次都拒绝了。
@@ -180,8 +179,8 @@ HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.
 ```bash
 uv run python bench/detect_eval.py [--seed 11]   # 生成的 agent 风格文本
 uv run python bench/public_eval.py               # 带标注的公开数据集
-uv run python bench/dev_eval.py [--held-out]     # 不含隐私内容的开发输出
-uv run python bench/speed.py                     # 代理的启动时间、内存和每个请求多花的时间
+uv run python bench/dev_eval.py [--held-out | --messy]  # 不含隐私内容的开发输出
+uv run python bench/speed.py                            # 代理的启动时间、内存和每个请求多花的时间
 uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成功率
 ```
 
@@ -211,6 +210,8 @@ uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成�
 | 调参语料，加上 holdback 的规则 | 2 | 39 个里 0 个 |
 | 留出语料，只用检测模型 | 31 | 45 个里 0 个 |
 | 留出语料，加上 holdback 的规则 | 3 | 45 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），只用检测模型 | 793 | 11 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），加上 holdback 的规则 | 0 | 11 个里 0 个 |
 
 规则是对着第一份语料调的。留出语料是三个 crate 的源码、一个 npm 锁文件和另一批命令的输出；只用蒸馏模型时，它会把 npm 锁文件里的完整性哈希当成密钥，规则会把这些哈希保留下来。换成 Privacy Filter，加上规则后每 100 KB 的误替换分别是 3 个和 0 个。命令输出因机器和运行时间而异，这几个数会有一两个的浮动。
 
@@ -222,12 +223,11 @@ uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成�
 
 | 真实会话，45 个任务 | 钩子模式开，通过 | 钩子模式关，通过 | 发出的预埋密钥 | 发出的维护者信息 | 存下的值里错的 |
 | --- | --- | --- | --- | --- | --- |
-| Haiku 5.5 | 45 | 45 | 0 | 2 | 50 个里 2 个 |
-| Sonnet 5.5 | 45 | 45 | 0 | 2 | 45 个里 1 个 |
-| Opus 5.5 | 45 | 45 | 0 | 2 | 46 个里 1 个 |
+| Haiku 5.5 | 45 | 45 | 0 | 2 | 47 个里 1 个 |
+| Sonnet 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
+| Opus 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
 
-钩子模式开或关，一个任务平均 4 到 6 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。三个模型都存错了同一个值：tiktoken-rs 里的模型名 `gpt-4o` 被当成了密钥；Haiku 另错一个，是 itoa 里一个 38 位的常量被当成了账号。这些任务都很短，每个工具结果约 1 KB，而且全是 Rust crate。规则是对着这套
-检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
+钩子模式开或关，一个任务平均 5 到 7 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。Haiku 唯一存错的是 itoa 里一个 38 位的常量被当成了账号；Sonnet 和 Opus 没有存错任何值。`bench/real_eval.py --wide` 增加了 4 个非 Rust 任务（Python 和 TypeScript 仓库，包含 18 到 25 KB 日志、JSON 指标和内联 base64 预览）：Haiku 5.5 开关钩子模式均 4/4 通过，发出 0 个预埋密钥和 0 条维护者信息，存下的 4 个值里 0 个错误。Rust 任务本身很短，每个工具结果约 1 KB。规则是对着这套检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
 
 `bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code 和 Codex 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
 
@@ -253,8 +253,8 @@ uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,ref
 | Codex 规则 | 91.7%，0.0% | 100.0%，0.0% | 99.9%，0.0% | 99.8%，0.0% | 100.0%，0.0% | 93.1%，0.2% |
 | Presidio | 38.9%，60.8% | 66.1%，10.3% | 32.6%，9.8% | 19.5%，1.1% | 8.1%，4.5% | 83.5%，11.6% |
 | rehydra | 16.7%，39.2% | 50.8%，6.6% | 38.4%，7.8% | 31.2%，0.3% | 19.3%，0.6% | 77.4%，5.4% |
-| holdback | 0.0%，3.2% | 0.0%，16.9% | 5.8%，11.2% | 1.6%，0.2% | 1.0%，0.5% | 30.1%，6.7% |
-| holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.8%，11.1% | 10.9%，0.3% | 9.7%，0.6% | 32.4%，10.2% |
+| holdback | 0.0%，3.2% | 0.0%，16.9% | 5.8%，11.0% | 1.6%，0.2% | 1.0%，0.5% | 30.1%，6.6% |
+| holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.9%，10.7% | 10.9%，0.3% | 9.7%，0.6% | 32.4%，9.9% |
 
 蒸馏模型训练时用了 PII Bench ZH 的其他行和 Nemotron-PII 的训练集，所以对它来说这两列不算留出检验。
 

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0
+
+- **Non-prose and base64 gating:** Hook mode skips binary media payload fields (`image`, `document`, `audio`, `video`,
+  `base64`) while still redacting ordinary JSON `data` fields. Both modes skip large inline media data URIs and
+  unbroken base64 blobs before running the neural detector (`100 KB` inline base64 PNG data URI with an email runs in
+  about 53 ms instead of shredding the blob into hundreds of false `secret` spans), while keeping JWTs, NTLM tokens,
+  PEM private keys and secret-named assignments redacted.
+- **Structural precision fixes:** Fixed public IPv4 addresses being sliced by the version rule, stopped numeric
+  timestamps and decimals (`99`, `99.99`, `12.34-56.78`) from passing the `private_url` check, kept grep line numbers,
+  short ascending line ranges (`120-145`), floating-point metrics, timestamped run IDs (`20261126-085032-ab12`),
+  `max_tokens=...`, existing placeholders (`[PRIVATE_..._123]`), hyphenated model/run slugs and CJK filenames intact,
+  trimmed JSON-escaped `\n`/`\r`/`\t` prefixes glued onto detected names, and added French, German, Spanish, Italian
+  and Dutch birth-date keywords.
+- **Session-scoped spreading and cache-safe proxy history:** Hook mode scopes known-value spreading to `session_id`
+  and persists per-entry metadata (`session`, `created`, `used`) in a backward-compatible `values.json`; legacy entries
+  without session metadata remain restore-only so old mistakes stop spreading into new sessions. Default spread waits
+  for a second text on ambiguous short/one-word values (`Spread::Twice`). Proxy mode isolates active spread per
+  conversation and caches resent turn prefixes so later turns do not retroactively rewrite earlier messages and break
+  provider prompt caching.
+- **Vault hygiene CLI:** Added `holdback prune [--retired] [--older-than DAYS] [--dry-run]` and
+  `holdback reset --force` (working through localhost-only endpoints when a proxy runs, or offline on `values.json`
+  without loading the model). `holdback status` and `holdback doctor` now report active values separately from
+  archived and retired counts.
+- **Hook-mode prompt secret guard:** Added `UserPromptSubmit` handling in the plugin (`0.4.0`) that blocks prompts
+  containing high-confidence structural secrets before a request leaves in terminal hook mode. With
+  `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, Claude Code 2.1.311 still starts a concurrent background request before the
+  hook exits; the README documents this host limit.
+- **Wider benchmarks:** Added `bench/dev_eval.py --messy` (793 -> 0 false replacements per 100 KB, 0/11 leaked) and
+  `bench/real_eval.py --wide` (Python and TypeScript repos with 18 to 25 KB messy tool outputs: 4/4 passed, 0% wrong
+  saved values). On the 45 Rust real-session tasks, wrong saved values dropped to 1 of 47 on Haiku 5.5 and 0 of 45 on
+  Sonnet 5.5 and Opus 5.5.
+
 ## 0.2.3
 
 - `holdback status` and `holdback review` now count replacements made from the user's replace list or a value
