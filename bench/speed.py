@@ -80,6 +80,8 @@ def main():
         file13 = source[60_000:73_000]
         send(port, file13)
         print(f"13 KB of source after a one-line edit: {send(port, file13.replace(chr(10), chr(10) + '// edited' + chr(10), 1)) * 1000:.0f} ms")
+        b64 = "data:image/png;base64," + ("Ab3+Cd4/Ef5+Gh6/" * 6250)
+        print(f"100 KB inline base64 data URI with an email: {send(port, b64 + ' maria.gonzalez@gmail.com') * 1000:.0f} ms")
         print(f"memory after these inputs: {memory(proc.pid)}")
     finally:
         if proc:

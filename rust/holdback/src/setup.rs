@@ -112,8 +112,15 @@ pub async fn doctor(port: u16) -> Result<()> {
     let saved = read_json(&crate::store_file())["values"].as_object().map_or(0, |m| m.len());
     let lists = read_json(&crate::lists_file());
     let count = |key: &str| lists[key].as_array().map_or(0, |a| a.len());
-    let retired = status.as_ref().and_then(|st| st["retired_values"].as_u64()).map_or(String::new(), |n| format!(", {n} of them no longer replaced under today's rules"));
-    say("ok", format!("hook mode has saved {saved} values{retired}; you keep {} and always replace {}", count("keep"), count("replace")));
+    let detail = match &status {
+        Some(st) => {
+            let active = st["active_values"].as_u64().unwrap_or(0);
+            let retired = st["retired_values"].as_u64().unwrap_or(0);
+            format!(" ({active} active for spreading, {retired} retired under today's rules)")
+        }
+        None => String::new(),
+    };
+    say("ok", format!("hook mode has saved {saved} values{detail}; you keep {} and always replace {}", count("keep"), count("replace")));
     if broken {
         bail!("some lines above need fixing");
     }

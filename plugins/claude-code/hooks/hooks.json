@@ -14,6 +14,9 @@
     ],
     "MessageDisplay": [
       {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 30}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 30}]}
     ]
   }
 }

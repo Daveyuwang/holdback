@@ -89,6 +89,9 @@ def check_capture(dump: Path, start: int, model: str):
     rows = [r for r in requests if r["model"] == model]
     if len(rows) != 2:
         raise ValueError(f"expected two new {model} requests in the dump, found {len(rows)}")
+    key = "input" if "input" in rows[0] else "messages"
+    if rows[0][key][0] != rows[1][key][0]:
+        raise ValueError("turn 2 mutated turn 1's resent message prefix (prompt cache broken)")
     for turn, row in enumerate(rows, 1):
         sent = json.dumps(row, ensure_ascii=False)
         if any(value in sent for value in (NAME, EMAIL, PHONE, "415-555-0198")):

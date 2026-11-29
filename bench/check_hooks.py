@@ -95,7 +95,8 @@ def main():
     port, state = free_port(), tempfile.mkdtemp(prefix="hb-state-")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_"))}
     env |= {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{recorder.server_port}", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port),
-            "HOLDBACK_STATE_DIR": state, "PATH": f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"}
+            "TMPDIR": state, "HOLDBACK_STATE_DIR": state, "HOLDBACK_CONFIG_DIR": str(Path(state) / "config"),
+            "PATH": f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"}
     if a.desktop:
         env["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
 
@@ -106,11 +107,26 @@ def main():
     d, t0 = workspace({}), time.time()
     out = claude(d, WRITE, env, a.model)
     ok_all = report("values in a file the agent writes", has_lines(d / "welcome.txt"), 0, str(out.get("result")))
+    saved = json.loads((Path(state) / "values.json").read_text()) if (Path(state) / "values.json").exists() else {}
+    has_session_meta = any(isinstance(m, dict) and m.get("session") for m in saved.get("meta", {}).values())
+    ok_all &= report("saved values carry session metadata", has_session_meta, len(SENT), json.dumps(saved.get("meta", {}))[:200])
 
     stop_local()
     start = len(SENT)
     out = claude(d, COPY, env, a.model, resume=out.get("session_id"))
     ok_all &= report("resumed after the local process restarted", has_lines(d / "copy.txt"), start, str(out.get("result")))
+
+    start = len(SENT)
+    out = claude(d, f"Check whether {STRIPE} is a valid test key.", env, a.model)
+    if a.desktop:
+        # Claude Code 2.1.311 with claude-desktop starts a background /v1/messages call concurrently with UserPromptSubmit;
+        # verify the hook still blocks the main turn (README documents this host limit).
+        blocked = "blocked by hook" in str(out.get("result"))
+        print(f"{'PASS' if blocked else 'FAIL'}  desktop prompt hook blocked main turn (host background requests: {len(SENT) - start})")
+        ok_all &= blocked
+    else:
+        blocked_cleanly = len(SENT) == start and STRIPE not in "\n".join(SENT[start:])
+        ok_all &= report("prompt with pasted secret blocked before sending", blocked_cleanly, start, str(out.get("result")))
     stop_local()
 
     # a holdback command that prints help text, as a build from before hook mode does

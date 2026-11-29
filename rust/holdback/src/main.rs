@@ -27,6 +27,9 @@ usage:
                                                  or with --masked only their shape, which is safe to share
   holdback keep VALUE...                         never replace these values; with no value, show both lists
   holdback replace VALUE...                      always replace these values, such as a name the detector misses
+  holdback prune [--port N] [--retired] [--older-than DAYS] [--dry-run]
+                                                 drop retired or old entries from the saved placeholder map
+  holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
   holdback hook                                  answer one Claude Code hook event from standard input (hook mode)
   holdback setup claude [--proxy]                install the Claude Code plugin and switch holdback on for every
                                                  session; --proxy also routes terminal sessions through the proxy
@@ -90,6 +93,60 @@ async fn serve(port: u16) -> Result<()> {
 async fn ask(port: u16, page: &str) -> Option<Value> {
     let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/_holdback/{page}")).timeout(Duration::from_secs(1)).send().await.ok()?;
     serde_json::from_slice(&r.bytes().await.ok()?).ok()
+}
+
+async fn ask_post(port: u16, page: &str, body: Value) -> Option<Value> {
+    let r = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/_holdback/{page}"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    r.status().is_success().then_some(serde_json::from_slice(&r.bytes().await.ok()?).ok()?)
+}
+
+fn parse_days(raw: &str) -> Result<u64> {
+    raw.strip_suffix('d').unwrap_or(raw).parse::<u64>().with_context(|| format!("expected a number of days, got {raw:?}"))
+}
+
+async fn prune_cmd(args: &[String]) -> Result<()> {
+    let (port, _, rest) = take_options(args);
+    let (mut older_than, mut retired, mut dry_run) = (None, false, false);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--retired" => retired = true,
+            "--dry-run" => dry_run = true,
+            "--older-than" => older_than = Some(parse_days(it.next().context("--older-than needs a number of days")?)?),
+            _ if a.starts_with("--older-than=") => older_than = Some(parse_days(&a[13..])?),
+            other => bail!("unknown prune option {other:?} (use --retired, --older-than DAYS, --dry-run)"),
+        }
+    }
+    if older_than.is_none() {
+        retired = true;
+    }
+    let (removed, remaining) = match ask_post(port, "prune", json!({"older_than_days": older_than, "retired": retired, "dry_run": dry_run})).await {
+        Some(res) => (res["removed"].as_u64().unwrap_or(0) as usize, res["remaining"].as_u64().unwrap_or(0) as usize),
+        None => vault::prune_file(&store_file(), &lists_file(), older_than, retired, dry_run)?,
+    };
+    let verb = if dry_run { "would remove" } else { "removed" };
+    println!("{verb} {removed} saved values ({remaining} remaining)");
+    Ok(())
+}
+
+async fn reset_cmd(args: &[String]) -> Result<()> {
+    let (port, _, rest) = take_options(args);
+    if !rest.iter().any(|a| a == "--force") {
+        bail!("pass --force to clear all saved placeholders (resumed older hook sessions will no longer restore them)");
+    }
+    let removed = match ask_post(port, "reset", json!({})).await {
+        Some(res) => res["removed"].as_u64().unwrap_or(0) as usize,
+        None => vault::reset_file(&store_file())?,
+    };
+    println!("cleared {removed} saved values");
+    Ok(())
 }
 
 async fn running(port: u16) -> Option<Value> {
@@ -269,6 +326,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(list @ ("keep" | "replace")) => correct(list, &args[1..]),
+        Some("prune") => prune_cmd(&args[1..]).await,
+        Some("reset") => reset_cmd(&args[1..]).await,
         Some("spans") if args.len() == 2 => spans(&args[1]).await,
         _ => {
             println!("{USAGE}");

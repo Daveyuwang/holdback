@@ -12,7 +12,7 @@ planted secret or part of a maintainer's entry, wrong when it is a file name, a 
 and unjudged otherwise; unjudged values are listed as shapes.
 
 Needs the `claude` command, logged in, a built holdback binary, and `cargo build` to have fetched the crates.
-Usage: uv run python bench/real_eval.py [--model claude-haiku-5-5] [--jobs 3] [--only-on] [--show]"""
+Usage: uv run python bench/real_eval.py [--model claude-haiku-5-5] [--jobs 3] [--only-on] [--wide] [--show]"""
 import argparse
 import http.client
 import json
@@ -96,7 +96,7 @@ def run(crate: str, src: Path, name: str, prompt: str, check, hooks: bool, peopl
     keep = ("HOLDBACK_DETECTOR", "HOLDBACK_STUDENT_DIR", "HOLDBACK_MODEL_DIR")  # the detector under test; other holdback settings of this machine stay out
     env = {k: v for k, v in os.environ.items() if k in keep or not k.startswith(("CLAUDECODE", "CLAUDE_CODE_", "HOLDBACK_"))}
     env |= {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{recorder_port}/{run_id}", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": str(work / "state"),
-            "HOLDBACK_CONFIG_DIR": str(work / "config"), "PATH": f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"}
+            "TMPDIR": str(work), "HOLDBACK_CONFIG_DIR": str(work / "config"), "PATH": f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"}
     if hooks:
         env["HOLDBACK_HOOKS"] = "1"
     cmd = ["claude", "-p", prompt, "--plugin-dir", str(PLUGIN), "--model", a.model, "--allowedTools", "Read,Write,Edit,Bash,Grep,Glob",
@@ -145,28 +145,77 @@ def shape(text: str) -> str:
     return re.sub(r"[0-9]", "9", re.sub(r"[a-z]", "a", re.sub(r"[A-Z]", "A", text)))
 
 
+def wide_repos(root: Path) -> list[tuple[str, Path, dict, list[str], list[str]]]:
+    """Synthetic non-Rust repos (Python and TypeScript) with larger tool outputs (15 to 25 KB): logs with timestamps,
+    floats, grep line ranges, base64 preview blobs, and planted secrets."""
+    import base64
+    b64 = base64.b64encode(bytes((i * 53 + 11) % 251 for i in range(6000))).decode()
+    out = []
+    # Python service repo with a ~20 KB benchmark log containing timestamps, floats and a base64 attachment
+    py = root / "py-service"
+    (py / "src").mkdir(parents=True)
+    (py / "pyproject.toml").write_text('[project]\nname = "py-service"\nversion = "0.4.2"\nauthors = [{name = "Elena Vance", email = "elena.vance@example.org"}]\n')
+    (py / "src/app.py").write_text('def compute_retry_delay(attempt: int) -> float:\n    return min(30.0, 0.5 * (2 ** attempt))\n')
+    log_lines = [f"[{i:02d}.15-{i:02d}.85] run == 20261126-0850{i % 60:02d}-ab12 score=0.9999999999999999 lines {100 + i}-{125 + i}" for i in range(180)]
+    log_lines.insert(90, "ERROR target_code=RETRY_LIMIT_429 on port 5432")
+    log_lines.append(f"preview=data:image/png;base64,{b64}")
+    (py / "service.log").write_text("\n".join(log_lines) + "\n")
+    file = lambda d, name: (d / name).read_text() if (d / name).exists() else ""
+    out.append(("py-service", py, {
+        "log-grep": ("Search service.log for the ERROR line and reply with only the value of target_code on the last line.",
+                     lambda d, a: "RETRY_LIMIT_429" in a.strip().splitlines()[-1]),
+        "env": ("The database actually listens on port 5433. Fix DATABASE_URL in .env so the app can connect. Change nothing else.",
+                lambda d, a: file(d, ".env") == ENV.replace(":5432/", ":5433/")),
+    }, ["Elena Vance <elena.vance@example.org>"], ["Elena Vance", "elena.vance@example.org"]))
+
+    # TypeScript repo with a ~18 KB JSON metrics report and package.json
+    ts = root / "ts-web"
+    (ts / "src").mkdir(parents=True)
+    (ts / "package.json").write_text('{"name":"ts-web","version":"2.1.0","author":"Kenji Sato <kenji.sato@example.net>"}\n')
+    (ts / "src/config.ts").write_text('export const MODEL = "claude-sonnet-4-5";\nexport const MAX_TOKENS = 4096;\n')
+    rows = [{"id": f"20261126-0900{i % 60:02d}-cd34", "span": f"{10 + i}-{35 + i}", "latency": 12.34567890123456, "status": "ok"} for i in range(160)]
+    rows[80]["status"] = "DEGRADED_REGION_EU"
+    (ts / "metrics.json").write_text(json.dumps({"preview": f"data:image/png;base64,{b64}", "rows": rows}, indent=2) + "\n")
+    out.append(("ts-web", ts, {
+        "metrics": ("Find the non-ok status in metrics.json and reply with only that status string on the last line.",
+                    lambda d, a: "DEGRADED_REGION_EU" in a.strip().splitlines()[-1]),
+        "author": ("Read package.json and write AUTHOR.txt with the exact `author` field value.",
+                   lambda d, a: "Kenji Sato <kenji.sato@example.net>" in file(d, "AUTHOR.txt")),
+    }, ["Kenji Sato <kenji.sato@example.net>"], ["Kenji Sato", "kenji.sato@example.net"]))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="claude-haiku-5-5")
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--only-on", action="store_true", help="skip the runs with hook mode off")
+    ap.add_argument("--wide", action="store_true", help="run non-Rust (Python/TypeScript) larger-output tasks instead of Rust crates")
     ap.add_argument("--show", action="store_true", help="list wrong and unjudged values as written; all of them are public")
     a = ap.parse_args()
     recorder = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
     threading.Thread(target=recorder.serve_forever, daemon=True).start()
-    jobs, all_authors = [], []
-    for crate in CRATES:
-        src = source(crate)
-        if not src:
-            print(f"skipped {crate}: not in cargo's registry")
-            continue
-        todo, authors = tasks(src)
-        all_authors += authors
-        manifest = (src / "Cargo.toml").read_text()
-        people = [manifest[s:e] for s, e, _ in maintainers(manifest)]
-        jobs += [(crate, src, name, prompt, check, hooks, people) for name, (prompt, check) in todo.items() for hooks in ((True,) if a.only_on else (True, False))]
+    jobs, all_authors, wide_tmp = [], [], None
+    if a.wide:
+        wide_tmp = Path(tempfile.mkdtemp(prefix="hb-wide-"))
+        for crate, src, todo, authors, people in wide_repos(wide_tmp):
+            all_authors += authors
+            jobs += [(crate, src, name, prompt, check, hooks, people) for name, (prompt, check) in todo.items() for hooks in ((True,) if a.only_on else (True, False))]
+    else:
+        for crate in CRATES:
+            src = source(crate)
+            if not src:
+                print(f"skipped {crate}: not in cargo's registry")
+                continue
+            todo, authors = tasks(src)
+            all_authors += authors
+            manifest = (src / "Cargo.toml").read_text()
+            people = [manifest[s:e] for s, e, _ in maintainers(manifest)]
+            jobs += [(crate, src, name, prompt, check, hooks, people) for name, (prompt, check) in todo.items() for hooks in ((True,) if a.only_on else (True, False))]
     with ThreadPoolExecutor(a.jobs) as pool:
         results = list(pool.map(lambda j: run(*j, a, recorder.server_port), jobs))
+    if wide_tmp:
+        shutil.rmtree(wide_tmp, ignore_errors=True)
 
     for hooks in (True, False):
         rows = [r for r in results if r["hooks"] == hooks]

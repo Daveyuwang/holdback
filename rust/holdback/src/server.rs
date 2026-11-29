@@ -71,18 +71,20 @@ pub fn app(vault: Vault, store: std::path::PathBuf) -> Router {
         .route("/_holdback", get(page))
         .route("/_holdback/status", get(status))
         .route("/_holdback/review", get(review))
+        .route("/_holdback/prune", axum::routing::post(prune))
+        .route("/_holdback/reset", axum::routing::post(reset))
         .route("/_holdback/hook", axum::routing::post(hook))
         .fallback(any(proxy))
         .with_state(state)
 }
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
-    let (distinct, retired, detector) = {
+    let (distinct, active, retired, detector) = {
         let v = st.vault.lock().unwrap();
-        (v.distinct_values(), v.retired(), v.detector_name())
+        (v.distinct_values(), v.active_values(), v.retired(), v.detector_name())
     };
     let recent: Vec<Value> = st.recent.lock().unwrap().iter().take(50).cloned().collect();
-    axum::Json(json!({"version": crate::setup::VERSION, "detector": detector, "retired_values": retired, "upstreams": st.upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "recent": recent}))
+    axum::Json(json!({"version": crate::setup::VERSION, "detector": detector, "active_values": active, "retired_values": retired, "upstreams": st.upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "recent": recent}))
         .into_response()
 }
 
@@ -99,6 +101,35 @@ async fn review(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         return StatusCode::FORBIDDEN.into_response();
     }
     axum::Json(st.vault.lock().unwrap().review()).into_response()
+}
+
+/// Prune retired or aged entries from the live vault and its saved map.
+async fn prune(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !local(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let older_than = req["older_than_days"].as_u64();
+    let include_retired = req["retired"].as_bool().unwrap_or(older_than.is_none());
+    let dry_run = req["dry_run"].as_bool().unwrap_or(false);
+    let mut v = st.vault.lock().unwrap();
+    v.refresh();
+    match v.prune(older_than, include_retired, dry_run) {
+        Ok((removed, remaining)) => axum::Json(json!({"removed": removed, "remaining": remaining, "dry_run": dry_run})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Clear every saved placeholder from the live vault and its saved map.
+async fn reset(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !local(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut v = st.vault.lock().unwrap();
+    match v.reset() {
+        Ok(removed) => axum::Json(json!({"removed": removed})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 /// One Claude Code hook event in, the hook's answer out (see hooks.rs). From the first event on, the

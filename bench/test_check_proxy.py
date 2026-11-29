@@ -39,6 +39,7 @@ class ProxyAcceptance(unittest.TestCase):
                 ([first], "found 1"),
                 ([first, first], "tool loop"),
                 ([first, dict(second, messages=[prompt, dict(receipt, content=bench.EMAIL)])], "original fixture value"),
+                ([first, dict(second, messages=[dict(prompt, content=prompt["content"] + " "), receipt])], "prompt cache"),
             ]:
                 with self.subTest(error=error):
                     dump.write_text(previous + "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")

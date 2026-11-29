@@ -7,6 +7,8 @@ use crate::vault::{StreamRestorer, Vault};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -52,24 +54,57 @@ fn type_of(m: &Map<String, Value>) -> &str {
     m.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
-fn walk(v: Value, vault: &mut Vault, key: Option<&str>) -> Result<Value> {
+/// Derive a stable per-conversation session key for proxy requests so concurrent terminal sessions do not share
+/// active spread state and resent history prefixes stay isolated per conversation.
+fn proxy_session(kind: Kind, m: &Map<String, Value>) -> String {
+    if let Some(k) = m.get("prompt_cache_key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return format!("proxy:{}:cache:{k}", kind.name());
+    }
+    let mut h = DefaultHasher::new();
+    kind.name().hash(&mut h);
+    if let Some(u) = m.get("metadata").and_then(|x| x.get("user_id")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        u.hash(&mut h);
+    }
+    let list_key = if kind == Kind::Responses { "input" } else { "messages" };
+    if let Some(first) = m.get(list_key).and_then(Value::as_array).and_then(|a| a.first()) {
+        first.to_string().hash(&mut h);
+    } else if let Some(s) = m.get("system").or_else(|| m.get("instructions")) {
+        s.to_string().hash(&mut h);
+    }
+    format!("proxy:{}:{:016x}", kind.name(), h.finish())
+}
+
+fn walk(v: Value, vault: &mut Vault, key: Option<&str>, session: &str, slot: Option<&str>, allow_cached: bool) -> Result<Value> {
     Ok(match v {
         Value::String(s) => {
             if key == Some("arguments")
                 && let Ok(parsed) = serde_json::from_str::<Value>(&s)
             {
-                return Ok(Value::String(serde_json::to_string(&walk(parsed, vault, None)?)?));
+                return Ok(Value::String(serde_json::to_string(&walk(parsed, vault, None, session, slot, allow_cached)?)?));
             }
-            Value::String(vault.redact(&s)?)
+            Value::String(vault.redact_proxy(&s, session, slot, allow_cached)?)
         }
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| walk(x, vault, None)).collect::<Result<_>>()?),
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let child = slot.map(|p| format!("{p}[{i}]"));
+                    walk(x, vault, None, session, child.as_deref(), allow_cached)
+                })
+                .collect::<Result<_>>()?,
+        ),
         Value::Object(m) => {
             if SIGNED.contains(&type_of(&m)) {
                 return Ok(Value::Object(m));
             }
             let mut out = Map::new();
             for (k, x) in m {
-                let x = if SKIP_KEY.contains(&k.as_str()) { x } else { walk(x, vault, Some(&k))? };
+                let x = if SKIP_KEY.contains(&k.as_str()) {
+                    x
+                } else {
+                    let child = slot.map(|p| format!("{p}.{k}"));
+                    walk(x, vault, Some(&k), session, child.as_deref(), allow_cached)?
+                };
                 out.insert(k, x);
             }
             Value::Object(out)
@@ -107,10 +142,32 @@ fn add_note(kind: Kind, body: &mut Map<String, Value>) {
 }
 
 pub fn redact_request(kind: Kind, body: Value, vault: &mut Vault) -> Result<Value> {
-    let Value::Object(m) = body else { return walk(body, vault, None) };
+    let Value::Object(m) = body else { return walk(body, vault, None, "", None, false) };
+    let session = proxy_session(kind, &m);
+    let history_key = if kind == Kind::Responses { "input" } else { "messages" };
     let mut out = Map::new();
     for (k, v) in m {
-        let v = if SKIP_TOP.contains(&k.as_str()) { v } else { walk(v, vault, Some(&k))? };
+        let v = if SKIP_TOP.contains(&k.as_str()) {
+            v
+        } else if k == history_key && let Value::Array(items) = v {
+            let last = items.len().saturating_sub(1);
+            Value::Array(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let slot = format!("{k}[{i}]");
+                        // earlier turns reuse their previously sent redaction to keep prompt-cache prefixes byte-identical;
+                        // the newest turn always redacts fresh with every value learned so far in this session
+                        walk(item, vault, None, &session, Some(&slot), i < last)
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        } else if matches!(k.as_str(), "system" | "instructions") {
+            walk(v, vault, Some(&k), &session, Some(&k), true)?
+        } else {
+            walk(v, vault, Some(&k), &session, None, false)?
+        };
         out.insert(k, v);
     }
     add_note(kind, &mut out);
@@ -285,5 +342,46 @@ impl StreamRewriter {
                 out
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, redact_request};
+    use crate::models::DISTILLED;
+    use crate::vault::Vault;
+    use serde_json::json;
+
+    /// Resent history messages stay byte-identical across turns (keeping prompt caching intact) even when a later
+    /// turn learns a new value that appeared undetected earlier, while the new turn still redacts it and concurrent
+    /// conversations stay isolated.
+    #[test]
+    fn preserves_prompt_cache_prefix_and_isolates_proxy_sessions() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let m0 = json!({"role": "user", "content": "Check CobaltMeadowPhrase before release."});
+        let m1 = json!({"role": "assistant", "content": "Checking config."});
+        let m2 = json!({"role": "user", "content": "Found API_SECRET=CobaltMeadowPhrase in .env."});
+        let m3 = json!({"role": "user", "content": "Reuse CobaltMeadowPhrase in the next step."});
+
+        let r1 = redact_request(Kind::Anthropic, json!({"model": "m", "messages": [m0.clone()]}), &mut vault).unwrap();
+        let r2 = redact_request(Kind::Anthropic, json!({"model": "m", "messages": [m0.clone(), m1.clone(), m2.clone()]}), &mut vault).unwrap();
+        let r3 = redact_request(Kind::Anthropic, json!({"model": "m", "messages": [m0.clone(), m1.clone(), m2.clone(), m3.clone()]}), &mut vault).unwrap();
+
+        // Turn 1's message stays byte-identical on Turn 2 and Turn 3 (no retroactive cache bust)
+        assert_eq!(r1["messages"][0], r2["messages"][0]);
+        assert_eq!(r1["messages"][0], r3["messages"][0]);
+        // Turn 2's messages stay byte-identical on Turn 3
+        assert_eq!(r2["messages"][2], r3["messages"][2]);
+        // Turn 3's new message redacts CobaltMeadowPhrase via session spread
+        assert!(!r3["messages"][3]["content"].as_str().unwrap().contains("CobaltMeadowPhrase"));
+
+        // A separate conversation with a different first message does not inherit CobaltMeadowPhrase spread
+        let other = redact_request(
+            Kind::Anthropic,
+            json!({"model": "m", "messages": [{"role": "user", "content": "reusing CobaltMeadowPhrase in another repo."}]}),
+            &mut vault,
+        )
+        .unwrap();
+        assert!(other["messages"][0]["content"].as_str().unwrap().contains("CobaltMeadowPhrase"));
     }
 }

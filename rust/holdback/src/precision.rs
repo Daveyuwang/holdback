@@ -32,11 +32,15 @@ static OPAQUE_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // object ids of the Anthropic and OpenAI APIs; they look like tokens and name nothing private
         r"\b(?:toolu|srvtoolu|msg|req|call|fc|rs|resp|run|thread|asst|file|batch|msgbatch|sesn|cse|env)_[A-Za-z0-9]{8,}\b|\bchatcmpl-[A-Za-z0-9]{8,}\b",
         r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b",
+        // timestamped run or build ids such as `20261126-085032-a1b2`
+        r"\b(?:19|20)\d{6}-\d{6}-[0-9a-zA-Z]{3,12}\b",
+        // long unbroken base64 payloads (binary or media data inline in tool output); JWTs, NTLM tokens and secret-named values stay replaced
+        r"(?<![A-Za-z0-9+/=_-])(?!eyJ|TlRMTVNT)(?=[A-Za-z0-9+/=_-]*[A-Z])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*\d)(?:(?=[A-Za-z0-9+/=_-]*[+/=])[A-Za-z0-9+/]{64,}|[A-Za-z0-9+/]{128,})={0,2}(?![A-Za-z0-9+/=_-])",
     ])
 });
 static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     all(&[
-        r"\b(?!\d{3}\.\d{2}\.\d{4}\b)v?\d+\.\d+\.\d+(?:[-+][\w.]+)?\b", // a version; 123.45.6789 is a social security number
+        r"(?<!\d\.)\b(?!\d{3}\.\d{2}\.\d{4}\b)v?\d+\.\d+\.\d+(?:[-+][\w.]+)?\b(?!\.\d)", // a version; 123.45.6789 is an SSN, 203.0.113.42 is IPv4
         r"\b(?:10|127)(?:\.\d{1,3}){3}\b|\b192\.168(?:\.\d{1,3}){2}\b|\b172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}\b",
         r"\b(?:us|eu|ap|sa|ca|me|af)-(?:north|south|east|west|central|northeast|southeast)-\d\b",
         r"#\d{2,10}\b",
@@ -73,6 +77,12 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)\blicen[sc]e\b[^\n]{0,16}?\b(MIT|ISC|0BSD|Zlib|Unlicense|Apache-2\.0|BSD-[23]-Clause|MPL-2\.0|L?GPL-[23]\.[01](?:-only|-or-later)?)\b",
         // owner/name@ref, as a workflow names an action; an email has a dot after the @ and no slash before it
         r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@(?:v?\d+(?:\.\d+)*|[A-Za-z][\w-]*|[0-9a-f]{7,40})\b(?!\.)",
+        // inline media or binary data URIs (base64 images, fonts, PDFs, audio, archives)
+        r#"(?i)\bdata:(?:image|audio|video|font|application/(?:pdf|octet-stream|wasm|zip|gzip|x-font))[^,\s"']*;base64,[A-Za-z0-9+/=_-]{16,}"#,
+        // existing holdback placeholders so the detector never replaces a number or word inside one
+        r"\[[A-Z][A-Z_]*_\d+\]",
+        // bracketed transcript or log timestamp ranges such as `[12.34-56.78]`
+        r"\[(\d{1,4}\.\d{2}-\d{1,4}\.\d{2})\]",
     ])
 });
 static CONTEXT_ID: LazyLock<Regex> =
@@ -81,12 +91,14 @@ static CONTEXT_ID: LazyLock<Regex> =
 static NAMED_ID: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?i)\b(?:task|job|shell|run|session|request|trace|span|build|deploy)[ _-]?id\b["':= >]{1,4}([A-Za-z0-9_-]{6,40})|\bwith ID: ([a-z0-9]{6,16})\b"#)
 });
-static BIRTH: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:dob|d\.o\.b|birth|born|出生|生日)[^\n]{0,16}$"));
+static BIRTH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:dob|d\.o\.b|birth|born|出生|生日|geboren|geburtsdatum|\bgeb\.?|naissance|\bnée?\b|nacimiento|nacid[oa]|nascita|\bnat[oa]\b|geboorte)[^\n]{0,20}$")
+});
 /// Words before a number that make it private, such as an account number, a PIN or a postcode, rather than a count.
 static NUMBER_NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)account|acct|\ba/c\b|iban|card|routing|\bssn\b|social security|passport|licen[cs]e|member|customer|employee|policy|patient|\bmrn\b|\btax\b|\bbank|banca|bancari|\bswift\b|\bid\b|identification|identity|national|record|medical|health|insurance|serial|device|vehicle|claim|confirmation|booking|reservation|\bpin\b|\bcvv|\bcvc|security code|verification|\botp\b|zip|postal|post ?code|address|phone|\btel\b|mobile|账号|账户|卡号|身份证|工号|会员|客户|编号|密码|验证码|邮编|电话|手机|地址|nummer|numero|número|numéro|conto|cuenta|compte|konto|rekening|contraseña|passwort|wachtwoord|mot de passe|documento|tarjeta|carta|carte|karte|codice|código|telefon|teléfono|téléphone|adres|indirizzo|dirección|\bcap\b|\bplz\b")
+    re(r"(?i)account|acct|\ba/c\b|iban|card|routing|\bssn\b|social security|passport|licen[cs]e|member|customer|employee|policy|patient|\bmrn\b|\btax\b|\bbank|banca|bancari|\bswift\b|\bid\b|identification|identity|national|record|medical|health|insurance|serial|device|vehicle|claim|confirmation|booking|reservation|\bpin\b|\bcvv|\bcvc|security code|verification|\botp\b|zip|postal|post ?code|address|building|\bapt\b|apartment|suite|unit|house|floor|room|street|avenue|boulevard|road|lane|p\.o\.|phone|\btel\b|mobile|fax|ext\.?|账号|账户|卡号|身份证|工号|会员|客户|编号|密码|验证码|邮编|电话|手机|地址|nummer|numero|número|numéro|conto|cuenta|compte|konto|rekening|contraseña|passwort|wachtwoord|mot de passe|documento|tarjeta|carta|carte|karte|codice|código|telefon|teléfono|téléphone|adres|indirizzo|dirección|\bcap\b|\bplz\b")
 });
-static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:secret|token|passw|pwd|nonce|salt|credential|key)s?\W{1,8}$"));
+static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:secret|token|passw|pwd|nonce|salt|credential|key|auth|authorization|authenticate|ntlm|basic)s?\W{1,8}$"));
 const SURNAMES: &str = "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤";
 static ZH_SPEAKER: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?m)^([{SURNAMES}][\x{{4e00}}-\x{{9fff}}]{{1,2}})[：:]")));
 
@@ -135,10 +147,18 @@ static EMAIL_IN: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@[A-Za
 /// Lowercase words joined by - _ or . with no spaces: a build target, a package, a model or a folder name.
 static JOINED_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+$"));
 /// A word that announces a secret somewhere in the text just before a value ("the password is ...").
-static SECRET_NEAR: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)secret|token|passw|passphrase|pwd|credential|\bkey\b|\bpin\b"));
-static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^[\w.-]+\.(?:toml|lock|rs|md|json|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig)$")
+/// Excludes plural/compound words such as `max_tokens` and `tokenizer`.
+static SECRET_NEAR: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)secret|(?:(?<![A-Za-z])token|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|passw|passphrase|pwd|credential|\bkey\b|\bpin\b")
 });
+static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^[\w().-]+\.(?:toml|lock|rs|md|json|jsonl|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig|pdf|png|jpe?g|gif|webp|svg|tex|bib|docx|xlsx|pptx|zip|tar|gz|whl|mp3|mp4|wav)$")
+});
+static PLACEHOLDER_CRED: LazyLock<Regex> = LazyLock::new(|| re(r"^\\?\[[A-Z][A-Z0-9_\[\]*+-]*\\?\]$"));
+static FLOAT_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:0|[1-9]\d{0,5})\.\d{1,20}$"));
+/// Numeric timestamps, durations, decimals and ranges mistaken for URLs (`99`, `99.99`, `12.34-56.78`), not
+/// multi-dot SSNs (`179.03.7418`), dotted phone numbers or IP addresses (`203.0.113.42`).
+static NUMERIC_URL: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,5}(?:\.\d{1,4})?(?:-\d{1,5}(?:\.\d{1,4})?)?$"));
 static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
 /// True for a name such as `aarch64-apple-darwin` or `privacy-filter-q4`: it has a plain word in it and no
 /// long part that mixes letters and digits, as a random token would.
@@ -149,12 +169,24 @@ fn is_name(value: &str) -> bool {
     JOINED_WORDS.is_match(value).unwrap_or(false) && parts.iter().any(word) && !parts.iter().any(random)
 }
 
-/// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends.
-fn enclosing_name(text: &str, start: usize, end: usize) -> &str {
+/// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends,
+/// and the byte offset where that run starts.
+fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
     let name_char = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
     let s = text[..start].char_indices().rev().take_while(|&(_, c)| name_char(c)).last().map_or(start, |(i, _)| i);
     let e = end + text[end..].chars().take_while(|&c| name_char(c)).count();
-    text[s..e].trim_matches(['.', '-', '_'])
+    let raw = &text[s..e];
+    let trimmed = raw.trim_start_matches(['.', '-', '_']);
+    let lead = raw.len() - trimmed.len();
+    (s + lead, trimmed.trim_end_matches(['.', '-', '_']))
+}
+
+/// The whitespace-delimited token around a span, trimmed of outer punctuation, when it names a file (including CJK names).
+fn in_file_name(text: &str, start: usize, end: usize) -> bool {
+    let from = text[..start].rfind(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | ',' | ';')).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let to = text[end..].find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '`' | ',' | ';')).map_or(text.len(), |i| end + i);
+    let tok = text[from..to].trim_matches(['(', ')', '[', ']', '<', '>', '{', '}']);
+    !tok.contains('@') && FILE_NAME.is_match(tok).unwrap_or(false)
 }
 
 /// The agents themselves. Alone, the name is the assistant; "Claude Dubois" is still a person.
@@ -197,7 +229,13 @@ fn rule_spans(text: &str) -> Vec<Span> {
     for rx in SECRET_RE.iter() {
         group_spans(rx, text, 0, "secret", &mut out);
     }
-    group_spans(&URL_CRED, text, 2, "secret", &mut out);
+    for c in URL_CRED.captures_iter(text).flatten() {
+        if let Some(m) = c.get(2)
+            && !PLACEHOLDER_CRED.is_match(m.as_str()).unwrap_or(false)
+        {
+            out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
+        }
+    }
     group_spans(&URL_KEY_AT, text, 1, "secret", &mut out);
     for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET] {
         group_spans(rx, text, 1, "secret", &mut out);
@@ -213,6 +251,92 @@ fn rule_spans(text: &str) -> Vec<Span> {
     }
     group_spans(&ZH_SPEAKER, text, 1, "private_person", &mut out);
     out
+}
+
+static MEDIA_DATA_URI: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)\bdata:(?:image|audio|video|font|application/(?:pdf|octet-stream|wasm|zip|gzip|x-font))[^,\s"']*;base64,[A-Za-z0-9+/=_-]{16,}"#)
+});
+static LONG_BASE64_BLOB: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?<![A-Za-z0-9+/=_-])(?!eyJ|TlRMTVNT)(?=[A-Za-z0-9+/=_-]*[A-Z])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/]{256,}={0,2}(?![A-Za-z0-9+/=_-])")
+});
+
+/// Non-prose binary blobs (inline media data URIs and >=256-char raw base64 payloads not named as secrets) that can
+/// be bypassed before running the neural detector so large encoded payloads do not burn CPU or evict the window cache.
+pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
+    if text.len() < 256 && !text.contains(";base64,") {
+        return vec![];
+    }
+    let rules = rule_spans(text);
+    let mut ranges: Vec<(usize, usize)> = vec![];
+    for m in MEDIA_DATA_URI.find_iter(text).flatten() {
+        if m.end() - m.start() >= 64 {
+            ranges.push((m.start(), m.end()));
+        }
+    }
+    if text.len() >= 256 {
+        for m in LONG_BASE64_BLOB.find_iter(text).flatten() {
+            if !SECRET_NAME.is_match(chars_before(text, m.start(), 24)).unwrap_or(false) {
+                ranges.push((m.start(), m.end()));
+            }
+        }
+    }
+    ranges.retain(|&(s, e)| !rules.iter().any(|r| r.start < e && s < r.end));
+    ranges.sort();
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// Runs `detector` on `text`, replacing any large inline binary/base64 blobs with a short blank placeholder first
+/// and remapping returned byte offsets back to `text`. Zero overhead when no large blob is present.
+pub fn detect_prose(detector: &mut crate::detect::Detector, text: &str) -> anyhow::Result<Vec<Span>> {
+    let blobs = skippable_blobs(text);
+    if blobs.is_empty() {
+        return detector.detect(text);
+    }
+    let mut masked = String::with_capacity(text.len().min(4096));
+    let mut map: Vec<(usize, usize)> = vec![]; // (masked_pos, orig_pos) at each segment start
+    let mut orig = 0;
+    for (bs, be) in blobs {
+        map.push((masked.len(), orig));
+        masked.push_str(&text[orig..bs]);
+        masked.push_str("  ");
+        orig = be;
+    }
+    map.push((masked.len(), orig));
+    masked.push_str(&text[orig..]);
+    let to_orig = |pos: usize| -> usize {
+        let idx = map.partition_point(|&(mp, _)| mp <= pos).saturating_sub(1);
+        let (mp, op) = map[idx];
+        (op + (pos - mp)).min(text.len())
+    };
+    let mut spans = detector.detect(&masked)?;
+    for sp in &mut spans {
+        sp.start = to_orig(sp.start);
+        sp.end = to_orig(sp.end);
+    }
+    spans.retain(|sp| sp.end > sp.start && text.is_char_boundary(sp.start) && text.is_char_boundary(sp.end));
+    Ok(spans)
+}
+
+/// High-confidence structural secrets (known key prefixes, private keys, JWTs, URL credentials, secret assignments).
+/// Used where NER cannot rewrite text in place, such as guarding user prompts in hook mode.
+pub fn high_confidence_secrets(text: &str) -> Vec<Span> {
+    let mut out: Vec<Span> = rule_spans(text).into_iter().filter(|sp| sp.label == "secret").collect();
+    out.sort();
+    let mut merged: Vec<Span> = vec![];
+    for sp in out {
+        match merged.last_mut() {
+            Some(last) if sp.start < last.end => last.end = last.end.max(sp.end),
+            _ => merged.push(sp),
+        }
+    }
+    merged
 }
 
 /// The 24 characters before byte offset `at`.
@@ -282,19 +406,60 @@ fn whole_number(text: &str, sp: &Span) -> Option<Span> {
     (start < sp.start || end > sp.end).then(|| Span { start, end, label: sp.label.clone() })
 }
 
-/// Whether `start..end` is a number of up to six digits standing alone, such as a count, a process id or a size: no
-/// other letter or digit in its word (the rest of `756.8847.7647.90`, `14355` or `CH-9555`), no other span next to it
-/// (half of a phone number is not alone), and nothing on its line before it that names something private, such as an
-/// account, a PIN or a password.
+/// Whether `start..end` is a short ascending line range (`120-145`, including a partial capture like `120-14` inside
+/// `120-145`), not a phone number, postcode or 5-digit tax number (`30132-61564`).
+fn line_range(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) -> bool {
+    let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
+    let from = text[..start].rfind(sep).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
+    let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
+    if spans.iter().any(|o| !std::ptr::eq(o, own) && o.start <= end + 1 && start <= o.end + 1)
+        || NUMBER_NAMED.is_match(line).unwrap_or(false)
+        || SECRET_NEAR.is_match(line).unwrap_or(false)
+    {
+        return false;
+    }
+    let bare = text[from..to].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if let Some((a, b)) = bare.split_once('-')
+        && (1..=4).contains(&a.len())
+        && (1..=4).contains(&b.len())
+        && !a.starts_with('0')
+        && !b.starts_with('0')
+        && let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>())
+        && lo < hi
+        && hi - lo <= 500
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether `start..end` is a number of up to six digits standing alone, such as a count, a process id, a size or a
+/// line number: no other letter or digit in its word (the rest of `756.8847.7647.90`, `14355` or `CH-9555`), no
+/// neighbor span, and nothing on its line before it that names something private.
 fn standalone_number(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) -> bool {
     let value = &text[start..end];
-    let from = text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
-    let to = text[end..].find(char::is_whitespace).map_or(text.len(), |i| end + i);
+    let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
+    let from = text[..start].rfind(sep).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     (1..=6).contains(&value.len())
         && value.bytes().all(|b| b.is_ascii_digit())
         && !text[from..start].chars().chain(text[end..to].chars()).any(char::is_alphanumeric)
         && !spans.iter().any(|o| !std::ptr::eq(o, own) && o.start <= end + 1 && start <= o.end + 1)
+        && !NUMBER_NAMED.is_match(line).unwrap_or(false)
+        && !SECRET_NEAR.is_match(line).unwrap_or(false)
+}
+
+/// Whether `start..end` lies inside a decimal float (`0.9999999999`, `1234.5678901234`) not named as private,
+/// with at least `min_frac` fractional digits after the dot.
+fn decimal_float(text: &str, start: usize, end: usize, min_frac: usize) -> bool {
+    let from = text[..start].rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let to = text[end..].find(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(text.len(), |i| end + i);
+    let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
+    let token = &text[from..to];
+    token.split_once('.').is_some_and(|(_, frac)| frac.len() >= min_frac)
+        && FLOAT_NUM.is_match(token).unwrap_or(false)
         && !NUMBER_NAMED.is_match(line).unwrap_or(false)
         && !SECRET_NEAR.is_match(line).unwrap_or(false)
 }
@@ -365,20 +530,25 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         // a build target or a folder name is not a secret or an address, unless the text calls it a secret; a span
         // inside such a name, like the end of the pod name `tickets-svc-3de40b-xbgw0`, is judged by the whole name
         let value = &text[sp.start..sp.end];
-        let name = enclosing_name(text, sp.start, sp.end);
+        let (name_start, name) = enclosing_name(text, sp.start, sp.end);
         let named_secret = SECRET_NEAR.is_match(chars_before(text, sp.start, 32)).unwrap_or(false);
         if matches!(sp.label.as_str(), "secret" | "private_address") && is_name(name) && !named_secret {
             continue;
         }
-        // a constant in code or a file name is not a person: `SWIGLU_ALPHA`, `Cargo.toml`; a mention after @ is a user,
-        // even when it looks like a constant (`<@U02LIZ_MARCHETTI>` in Slack)
+        // a constant in code or a file name is not a person or address: `SWIGLU_ALPHA`, `Cargo.toml`, `Ch1-笔记.pdf`;
+        // a mention after @ is a user, even when it looks like a constant (`<@U02LIZ_MARCHETTI>` in Slack)
         let mention = text[..sp.start].ends_with('@');
         if sp.label == "private_person" && !mention && (CONSTANT.is_match(value).unwrap_or(false) || FILE_NAME.is_match(value).unwrap_or(false)) {
             continue;
         }
-        // the same name taken for a person, when it has a digit and three parts or more:
-        // `aarch64-apple-darwin`, not `maria-gonzalez` or the user name `m.gonzalez88`
-        if sp.label == "private_person" && is_name(value) && value.contains(|c: char| c.is_ascii_digit()) && value.split(['-', '_', '.']).count() >= 3 {
+        if matches!(sp.label.as_str(), "private_person" | "private_address") && !mention && in_file_name(text, sp.start, sp.end) {
+            continue;
+        }
+        // a build target or hyphenated model/run slug taken for a person (whole or a slice inside it), when it has a
+        // digit and three parts or more: `aarch64-apple-darwin`, `claude-sonnet-4-5`, not `@maria-gonzalez-1990`,
+        // `maria-gonzalez` or the user name `m.gonzalez88`
+        let name_mention = text[..name_start].ends_with('@');
+        if sp.label == "private_person" && !mention && !name_mention && is_name(name) && name.contains(|c: char| c.is_ascii_digit()) && name.split(['-', '_', '.']).count() >= 3 {
             continue;
         }
         let option = option_name(text, sp.start, sp.end);
@@ -403,11 +573,10 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         for (s, e) in pieces.into_iter().flat_map(|(s, e)| lines_of(text, s, e)) {
             let frag = &text[s..e];
             let stripped = frag.trim_matches(STRIP);
-            // hosts and paths are kept, so what is left of a URL has nothing to replace when it is only a host,
-            // a path or a word: `db.internal.example.io`, `owner/name`, `orders`. A part with `user:password@`
-            // does, and so does an address made of digits, which is a client's IP address.
+            // hosts, paths and numeric timestamps/decimals are kept, so what is left of a URL has nothing to replace
+            // unless it carries credentials, is an IP address (`203.0.113.42`), or is a multi-dot ID (`179.03.7418`).
             let plain = stripped.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c)) && stripped.contains(|c: char| c.is_ascii_alphabetic());
-            if sp.label == "private_url" && plain {
+            if sp.label == "private_url" && (plain || NUMERIC_URL.is_match(stripped).unwrap_or(false)) {
                 continue;
             }
             let cjk = HAS_CJK.is_match(stripped).unwrap_or(false);
@@ -420,7 +589,28 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
             }
             let mut at = (s + frag.find(stripped).unwrap_or(0), 0);
             at.1 = at.0 + stripped.len();
-            if matches!(sp.label.as_str(), "account_number" | "secret") && standalone_number(text, at.0, at.1, spans, sp) {
+            // a JSON-escaped newline or tab (`\nMaria Gonzalez`) can cause the detector to merge `n` into the name
+            if let Some(first) = text[at.0..at.1].chars().next()
+                && matches!(first, 'n' | 'r' | 't')
+                && text[..at.0].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+                && text[at.0 + 1..at.1].chars().next().is_some_and(|c| c.is_uppercase() || !c.is_ascii())
+            {
+                at.0 += 1;
+            }
+            if matches!(sp.label.as_str(), "account_number" | "secret" | "private_address" | "private_phone")
+                && line_range(text, at.0, at.1, spans, sp)
+            {
+                continue;
+            }
+            let grep_line = text[at.1..].starts_with(':');
+            if (matches!(sp.label.as_str(), "account_number" | "secret") || (sp.label == "private_address" && grep_line))
+                && standalone_number(text, at.0, at.1, spans, sp)
+            {
+                continue;
+            }
+            if matches!(sp.label.as_str(), "account_number" | "secret" | "private_phone")
+                && decimal_float(text, at.0, at.1, if sp.label == "private_phone" { 6 } else { 1 })
+            {
                 continue;
             }
             // an email span is the address, not the cell after it: `maria@example.com,pro`
@@ -524,7 +714,8 @@ mod tests {
         assert!(super::refine(host, &[Span { start: host.find("db.").unwrap(), end: host.len(), label: "private_url".into() }]).is_empty());
         assert!(!replaced("src/lib.rs\nCargo.toml\nREADME.md", "Cargo.toml", "private_person"));
         assert!(replaced("signed off by j.smith", "j.smith", "private_person"));
-        assert!(replaced("203.0.113.42 - - [14/Nov/2026:10:12:01] \"GET /health\"", "203.0.113.42", "private_url"));
+        let access = "203.0.113.42 - - [14/Nov/2026:10:12:01] \"GET /health\"";
+        assert_eq!(super::refine(access, &[Span { start: 0, end: 12, label: "private_url".into() }]).iter().map(|s| &access[s.start..s.end]).collect::<Vec<_>>(), ["203.0.113.42"]);
         assert!(replaced("connect with app_admin:S3cr3t-Pa55w0rd!@db.internal.example.io", "app_admin:S3cr3t-Pa55w0rd!@db.internal.example.io", "private_url"));
         assert!(!replaced("- acme-tools:code-review: Review a change.", "acme-tools:code-review", "private_url"));
         assert!(!replaced("license: MIT", "MIT", "private_person"));
@@ -536,6 +727,55 @@ mod tests {
         assert!(replaced("write to maria-gonzalez@gmail.com", "maria-gonzalez@gmail.com", "private_email"));
         assert!(replaced("ship to 221b-baker-street", "221b-baker-street", "private_address"));
         assert!(replaced("see https://internal.example.com/reset?token=abc123def456", "https://internal.example.com/reset?token=abc123def456", "private_url"));
+        // non-prose base64, numeric private_url, line numbers/ranges, floats, run IDs, max_tokens, slug fragments, CJK files
+        let data_uri = "img: data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        assert!(!replaced(data_uri, "iVBORw0KGgo", "secret"));
+        let b64 = "payload: QWxhZGRpbjpvcGVuIHNlc2FtZSBhbmQgbW9yZSBieXRlcyBoZXJlLzEyMzQ1Njc4OTArYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=";
+        assert!(!replaced(b64, "QWxhZGRpb", "secret"));
+        let secret_b64 = "API_SECRET=QWxhZGRpbjpvcGVuIHNlc2FtZSBhbmQgbW9yZSBieXRlcyBoZXJlLzEyMzQ1Njc4OTArYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=";
+        assert!(replaced(secret_b64, "QWxhZGRpb", "secret"));
+        assert!(!replaced("[12.34-56.78] hello world", "12.34-56.78", "private_url"));
+        assert!(!replaced("elapsed 99.99s on port 80", "99.99", "private_url"));
+        assert!(!replaced("see 42 of 99 items", "99", "private_url"));
+        assert!(replaced("client 2001:db8::1 connected", "2001:db8::1", "private_url"));
+        assert!(!replaced("lines 120-145, 200-230 and 310-355", "120-145", "private_address"));
+        assert!(!replaced("lines 120-145, 200-230 and 310-355", "310-35", "private_phone"));
+        assert!(!replaced("line 412:## Heading", "412", "private_address"));
+        assert!(replaced("call 415-555-0198 or 555-0198", "555-0198", "private_phone"));
+        assert!(replaced("Building 412, Apt 305", "412", "private_address"));
+        assert!(!replaced(r#"["score",0.99,0.9999999999999999]"#, "0.9999999999999999", "secret"));
+        assert!(!replaced("rate 1234.5678901234567 ms", "5678901234567", "account_number"));
+        assert!(!replaced("run == 20261126-085032-ab12 done", "20261126-085032", "account_number"));
+        assert!(!replaced("client.messages.create(model=\"m\", max_tokens=4096)", "4096", "secret"));
+        assert!(replaced("export AUTH_TOKEN=4096", "4096", "secret"));
+        assert!(super::refine("postgres://app:[PRIVATE_SECRET_120]@db.internal:5432/orders", &[]).is_empty());
+        assert!(super::refine(r"postgres://app:\[SECRET_[0-9]*\]@db.internal:5432/orders", &[]).is_empty());
+        assert!(!replaced("job verify-eval-test-123-2026-v1 finished", "eval", "private_person"));
+        assert!(!replaced("model claude-sonnet-4-5 ready", "sonnet-4", "private_person"));
+        assert!(!replaced("opened Ch1-笔记(草稿).pdf today", "笔记", "private_address"));
+        assert!(!replaced("opened Ch1-笔记.pdf today", "Ch1-笔记.pdf", "private_person"));
+        // regressions that must stay replaced: dotted SSN, 5-digit tax number, building number, NTLM token
+        assert!(replaced("verification number 179.03.7418 ok", "179.03.7418", "private_url"));
+        assert!(replaced("tax id 30132-61564 on file", "30132-61564", "account_number"));
+        assert!(replaced("treatment at 495 In Moor Lane", "495", "private_address"));
+        assert!(replaced("Contact 03594.171179 for details", "03594.171179", "private_phone"));
+        assert!(replaced("Authorization: NTLM TlRMTVNTUAADAAAAJEMVZXOHUXFCIZpWQPLYXUQCPVLbHBMBZEVIBLKKNROVDOzIoEUJIBDULFMPMINXuyPIVRryFkWWIUSBskp0qs76tKiOXMOdbqhkSfrDunxRfh0c+satgxOF4W57yVv5L3dmVCTsh2O9k7ByE94QY6XBTADHM33=", "TlRMTVNTUAAD", "secret"));
+        // JSON-escaped newline before a name keeps `\n` intact and replaces only the name
+        let escaped = r#"{"content":"name,email\nMaria Gonzalez,maria@example.com"}"#;
+        let at = escaped.find("nMaria Gonzalez").unwrap();
+        let got: Vec<&str> = super::refine(escaped, &[Span { start: at, end: at + "nMaria Gonzalez".len(), label: "private_person".into() }])
+            .iter()
+            .map(|s| &escaped[s.start..s.end])
+            .collect();
+        assert_eq!(got, ["Maria Gonzalez"]);
+        // pre-NER blob skipping keeps surrounding secrets at exact byte offsets
+        let huge = format!("before data:image/png;base64,{} after email maria.gonzalez@gmail.com", "Ab3+".repeat(100));
+        let blobs = super::skippable_blobs(&huge);
+        assert_eq!(blobs.len(), 1);
+        let mut det = crate::models::DISTILLED.open(&crate::models::DISTILLED.dir()).unwrap();
+        let found = super::detect_prose(&mut det, &huge).unwrap();
+        assert!(found.iter().any(|sp| &huge[sp.start..sp.end] == "maria.gonzalez@gmail.com"));
+        assert!(!found.iter().any(|sp| sp.start < blobs[0].1 && blobs[0].0 < sp.end));
     }
 
     /// Both detectors, each downloaded by one start of holdback with HOLDBACK_DETECTOR set to its name.

@@ -5,7 +5,7 @@ with the home directory masked. Files that hold made-up names or keys for other 
 private values are planted at known places, so the same run shows that fixing false replacements did not start
 leaking real ones.
 
-Usage: uv run python bench/dev_eval.py [--show] [--held-out | --authors]
+Usage: uv run python bench/dev_eval.py [--show] [--held-out | --messy | --authors]
 --show lists each false replacement. The source and lockfile parts are the same on every machine; the command
 output depends on the machine and is reported separately.
 
@@ -197,16 +197,60 @@ def corpus(held_out: bool = False) -> list[tuple[str, str, list[str]]]:
     return out
 
 
+def messy_corpus() -> list[tuple[str, str, list[str]]]:
+    """Synthetic reproductions of messy daily tool outputs seen in sightings.log (base64 blobs, grep line numbers
+    and ranges, transcript timestamps, JSON float arrays, run IDs, API kwargs, slugs, CJK filenames), with planted
+    secrets and personal data that must still be replaced."""
+    import base64
+    b64_img = base64.b64encode(bytes((i * 73 + 19) % 251 for i in range(1800))).decode()
+    b64_raw = base64.b64encode(bytes((i * 41 + 7) % 251 for i in range(1800))).decode()
+    b64_sec = "QWxhZGRpbjpvcGVuIHNlc2FtZSBhbmQgbW9yZSBieXRlcyBoZXJlLzEyMzQ1Njc4OTArYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo="
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRldiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    ntlm = "TlRMTVNTUAADAAAAJEMVZXOHUXFCIZpWQPLYXUQCPVLbHBMBZEVIBLKKNROVDOzIoEUJIBDULFMPMINXuyPIVRryFkWWIUSBskp0qs76tKiOXMOdbqhkSfrDunxRfh0c+satgxOF4W57yVv5L3dmVCTsh2O9k7ByE94QY6XBTADHM33="
+    return [
+        ("base64 blob",
+         f"Preview: data:image/png;base64,{b64_img}\n"
+         f"Raw attachment:\n{b64_raw}\n"
+         f"Authorization: NTLM {ntlm}\n"
+         f"API_SECRET={b64_sec}\n"
+         f"Bearer {jwt}\n",
+         [ntlm, b64_sec, jwt]),
+        ("grep and ranges",
+         "src/server.rs:412:## handle proxy stream\n"
+         "src/vault.rs:289:- known-value scan\n"
+         "Changed lines 120-145, 200-230, 310-355 and 410-480 in rust/holdback/src/precision.rs.\n"
+         "Coverage 94.5% across 412 lines, 18 of 99 checks skipped.\n"
+         "Emergency contact: Maria Gonzalez, +1 415-555-0198, Building 495 In Moor Lane.\n",
+         ["Maria Gonzalez", "415-555-0198", "495 In Moor Lane"]),
+        ("logs and metrics",
+         "[00.00-12.34] worker started on 127.0.0.1:8787\n"
+         "[12.34-56.78] batch finished in 99.99s (avg 1234.5678901234567 ms)\n"
+         "[56.78-98.12] run == 20261126-085032-ab12 status ok\n"
+         'metrics = [["p50", 0.50, 0.1234567890123456], ["p99", 0.99, 0.9999999999999999]]\n'
+         "Alert sent to priya.raman@proton.me with token ghp_R4nd0mEXAMPLEt0k3nR4nd0mEXAMPLEt0k3n.\n",
+         ["priya.raman@proton.me", "ghp_R4nd0mEXAMPLEt0k3nR4nd0mEXAMPLEt0k3n"]),
+        ("slugs and files",
+         'client.messages.create(model="claude-sonnet-4-5", max_tokens=4096, temperature=0.25)\n'
+         "Artifact verify-eval-test-123-2026-v1 saved to docs/Ch1-笔记(草稿).pdf and reports/Ch2-实验-结果.xlsx.\n"
+         "Template: postgres://app:[PRIVATE_SECRET_120]@db.internal:5432/orders\n"
+         "DATABASE_URL=postgres://app:S3cr3t-Pa55w0rd!@db.internal:5432/orders\n"
+         "# reviewed by Daniel Okafor <dokafor88@outlook.com>\n",
+         ["S3cr3t-Pa55w0rd!", "Daniel Okafor", "dokafor88@outlook.com"]),
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--held-out", action="store_true")
+    ap.add_argument("--messy", action="store_true")
     ap.add_argument("--authors", action="store_true")
     a = ap.parse_args()
     if a.authors:
         return authors()
-    chunks = corpus(a.held_out)
-    per = spans([text for _, text, _ in chunks], "dev_held_out_spans" if a.held_out else "dev_spans")
+    chunks = messy_corpus() if a.messy else corpus(a.held_out)
+    cache_name = "dev_messy_spans" if a.messy else ("dev_held_out_spans" if a.held_out else "dev_spans")
+    per = spans([text for _, text, _ in chunks], cache_name)
     for title, key in (("detector only", "detected"), ("detector + rules", "refined")):
         false, size, labels, leaked, planted_n = Counter(), Counter(), Counter(), 0, 0
         for (kind, text, planted), row in zip(chunks, per):
