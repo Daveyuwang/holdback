@@ -830,6 +830,564 @@ def natural():
     partial.unlink()
 
 
+def email_with_tld(fake, rng) -> str:
+    """An email address with varied modern and country TLDs (Faker defaults mostly to .com/.org/.net)."""
+    e = fake.email()
+    if rng.random() < 0.55:
+        local, domain = e.split("@", 1)
+        host = domain.rsplit(".", 1)[0]
+        tld = rng.choice(["io", "dev", "rs", "me", "systems", "software", "cloud", "co.uk", "de", "fr", "nl", "es", "it", "org", "net"])
+        return f"{local}@{host}.{tld}"
+    return e
+
+
+def messy_dev_rows(n: int):
+    """Hard negatives from messy daily coding-agent output (base64 data URIs, raw base64 chunks, grep line numbers
+    and ranges, transcript timestamps, JSON float arrays, timestamped run IDs, API kwargs, model slugs, CJK file
+    names, ls -l listings and JSON-escaped newlines) paired with real secrets and personal data."""
+    import base64
+    rng = random.Random(53)
+    fakes = fakers(rng, ("en_US", "en_GB", "de_DE", "fr_FR", "zh_CN"))
+    hexs = lambda k: "".join(rng.choices("0123456789abcdef", k=k))
+    sys_users = ["root", "_spotlight", "daemon", "nobody", "www-data", "runner", "ubuntu"]
+    cjk_stems = ["笔记", "实验", "草稿", "报告", "数据", "方案", "配置", "测试", "结果", "汇总"]
+    models = ["claude-sonnet-4-5", "claude-haiku-5-5", "claude-opus-5-5", "gpt-4o", "gpt-5-mini", "qwen3.8-flash", "deepseek-flash"]
+
+    def blob_block(d):
+        raw = base64.b64encode(rng.randbytes(rng.randint(120, 320))).decode()
+        mime = rng.choice(["image/png", "image/webp", "application/pdf", "font/woff2"])
+        d.add(rng.choice([f"preview: data:{mime};base64,{raw}\n", f'{{"type":"image","mimeType":"{mime}","data":"{raw}"}}\n', f"payload:\n{raw}\n"]))
+        if rng.random() < 0.55:
+            kind = rng.randint(0, 2)
+            if kind == 0:
+                ntlm = "TlRMTVNTUA" + base64.b64encode(rng.randbytes(rng.randint(70, 120))).decode()
+                d.add(rng.choice(["Authorization: NTLM ", "WWW-Authenticate: NTLM "]))
+                d.add(ntlm, "secret")
+                d.add("\n")
+            elif kind == 1:
+                sec = base64.b64encode(rng.randbytes(rng.randint(36, 72))).decode()
+                d.add(rng.choice(["API_SECRET=", "SIGNING_KEY=", '  "client_secret": "']))
+                d.add(sec, "secret")
+                d.add('"\n' if d.parts[-2].endswith('"') else "\n")
+            else:
+                jwt = "eyJ" + base64.urlsafe_b64encode(rng.randbytes(20)).decode().rstrip("=") + ".eyJ" + base64.urlsafe_b64encode(rng.randbytes(24)).decode().rstrip("=") + "." + base64.urlsafe_b64encode(rng.randbytes(28)).decode().rstrip("=")
+                d.add("Authorization: Bearer ")
+                d.add(jwt, "secret")
+                d.add("\n")
+
+    def grep_metrics_block(d):
+        for _ in range(rng.randint(2, 5)):
+            ln = rng.randint(10, 990)
+            span_hi = ln + rng.randint(5, 180)
+            t1, t2 = rng.uniform(0.5, 95.0), rng.uniform(96.0, 240.0)
+            d.add(rng.choice([
+                f"src/{rng.choice(['server', 'vault', 'hooks', 'precision'])}.rs:{ln}:## handle request\n",
+                f"Changed lines {ln}-{span_hi}, {ln + 200}-{span_hi + 200} in {rng.choice(['src/app.py', 'src/index.ts'])}.\n",
+                f"[{t1:05.2f}-{t2:05.2f}] run == 202611{rng.randint(10, 28):02d}-{rng.randint(100000, 235959)}-{hexs(4)} elapsed {rng.uniform(1.0, 400.0):.2f}s\n",
+                f'metrics = [["p50", 0.50, {rng.random():.16f}], ["p99", 0.99, {rng.random():.16f}]]\n',
+                f"rate {rng.randint(10, 9999)}.{rng.randint(10**11, 10**13 - 1)} ms across {rng.randint(10, 999)} items\n",
+            ]))
+        if rng.random() < 0.5:
+            f = rng.choice(fakes)
+            d.add(rng.choice(["Owner: ", "Contact ", "Reporter: "]))
+            d.add(f.name(), "private_person")
+            d.add(" <")
+            d.add(email_with_tld(f, rng), "private_email")
+            d.add(">, tel ")
+            d.add(f.phone_number(), "private_phone")
+            d.add("\n")
+
+    def slugs_files_ls_block(d):
+        f_ls = rng.choice(fakes[:3])
+        login = (f_ls.first_name()[0] + f_ls.last_name()).lower()
+        login = "".join(c for c in login if c.isascii() and c.isalnum()) or "jsmith"
+        d.add(f'client.messages.create(model="{rng.choice(models)}", max_tokens={rng.choice([1024, 2048, 4096, 8192])}, temperature=0.{rng.randint(1, 9)})\n')
+        d.add(f"artifact verify-{rng.choice(['eval', 'bench', 'smoke'])}-test-{rng.randint(100, 999)}-2026-v{rng.randint(1, 9)} saved to Ch{rng.randint(1, 9)}-{rng.choice(cjk_stems)}({rng.choice(cjk_stems)}).{rng.choice(['pdf', 'xlsx', 'md', 'png'])}\n")
+        d.add(f"template: postgres://app:[PRIVATE_SECRET_{rng.randint(100, 999)}]@db.internal:5432/orders\n")
+        d.add(f"-rw-r--r--  1 {rng.choice(sys_users)}  wheel  {rng.randint(40, 9999)} Nov {rng.randint(1, 28):2d} 08:12 hosts\n")
+        d.add("-rw-r--r--  1 ")
+        d.add(login, "private_person")
+        d.add(f"  staff  {rng.randint(100, 9999)} Nov {rng.randint(1, 28):2d} 09:45 notes.md\n")
+        if rng.random() < 0.65:
+            f_csv = rng.choice(fakes)
+            d.add('{"file":"customers.csv","content":"name,email\\n')
+            d.add(f_csv.name(), "private_person")
+            d.add(",")
+            d.add(email_with_tld(f_csv, rng), "private_email")
+            d.add('\\n"}\n')
+
+    blocks = [blob_block, grep_metrics_block, slugs_files_ls_block]
+    for _ in range(n):
+        d = Doc()
+        for fn in rng.sample(blocks, rng.randint(1, 3)):
+            fn(d)
+        yield {"source": "messy_dev", "text": d.text(), "gold": d.spans}
+
+
+def european_rows(n_pii: int = 250, n_neg: int = 250):
+    """Balanced synthetic French, German, Spanish, Italian and Dutch workplace prose generated with Faker (MIT):
+    half embed 2 to 5 PII spans inside ordinary workplace prose with non-PII companies, departments, job titles,
+    countries, dates and amounts; half are pure zero-PII technical/business prose to keep precision calibrated."""
+    rng = random.Random(62)
+    alnum = lambda k: "".join(rng.choices("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$", k=k))
+    specs = [
+        ("de_DE", {
+            "orgs": ["Nordstern Software GmbH", "Alpenblick Logistik AG", "Werkstatt Digital GmbH", "Küstendaten Systems GmbH", "Verbund Energie AG", "Zentralarchiv Technik GmbH"],
+            "depts": ["Buchhaltung", "Kundenservice", "Entwicklung", "Qualitätssicherung", "Personalabteilung", "Vertrieb", "Betrieb"],
+            "roles": ["Projektleiter", "Systemadministrator", "Sachbearbeiterin", "Teamleiter", "Produktmanager", "Softwareentwickler"],
+            "countries": ["Deutschland", "Österreich", "Schweiz", "Schweden", "Norwegen", "Polen", "Irland"],
+            "topics": ["Wartungsfenster", "Quartalsbericht", "Schnittstellenprüfung", "Lieferplan", "Vertragsverlängerung", "Freigabeprozess", "Sicherheitsprüfung", "Datenbankumstellung"],
+            "neg_templates": [
+                "Betreff: {topic} ({org}, {dept})\n\nDie {dept} hat am {date} um {time} Uhr die neue Fassung v{ver} für {country} freigegeben. Der {role} bestätigte, dass alle {n1} Prüfungen erfolgreich liefen und keine Störungen im Betrieb auftraten. Die Abrechnung über {amt} EUR läuft unter Vorgang {ref}; der nächste Termin ist am {date2}.",
+                "Protokoll der Besprechung am {date} ({dept}, {org})\n\nThema: {topic} und Aktualisierung der Dokumentation. Alle Dienste laufen stabil auf Port {port} unter /srv/app/config.yaml. Für den Export nach {country} wurden {n1} Einträge geprüft; die Gesamtsumme beträgt {amt} EUR (Referenz {ref}). Der {role} schließt die Auswertung bis {date2} ab.",
+                "Statusmeldung {ref} | {org}\n\nIm Rahmen von {topic} wurden {n1} Module aktualisiert und die Antwortzeit um {pct}% gesenkt. Zuständig ist die {dept} gemeinsam mit dem {role}. Weitere Unterlagen zum Projekt in {country} liegen im Ordner /docs/berichte/v{ver}.pdf bereit.",
+                "Kurzes Update aus der {dept}: Die Bestellung {ref} für {org} wurde heute um {time} Uhr geprüft. Das Team für {topic} plant die Umstellung für den {date2}. Kostenrahmen bleibt bei {amt} EUR; Fragen bitte an den {role} richten.",
+                "Hallo Team, bitte prüft die neue Liste zur {topic} vor der Besprechung am {date}. Die Zahlen aus {country} zeigen {n1} abgeschlossene Aufgaben und eine Verbesserung um {pct}%. Alle Einstellungen bleiben auf Version v{ver}.",
+            ],
+            "pii_intros": [
+                "Betreff: Rückfrage zu {topic} ({org}, Vorgang {ref})\n\nGuten Tag ",
+                "Mitteilung der {dept} ({org}) vom {date} bezüglich {topic}:\n\nKundendaten für ",
+                "Übergabeprotokoll ({country}, Referenz {ref}, Betrag {amt} EUR)\n\nAnsprechperson in der {dept} ({role}): ",
+            ],
+            "pii_outros": [
+                "Der Vorgang {ref} wurde am {date} geprüft und von der {dept} an {org} weitergeleitet. Bitte senden Sie Rückmeldungen bis {date2}.",
+                "Alle technischen Prüfungen zu {topic} sind abgeschlossen ({n1} Datensätze, Version v{ver}, Land: {country}).",
+            ],
+            "dob": ["Geburtsdatum: ", "geboren am "],
+            "addr": ["Adresse: ", "Anschrift: "],
+            "bldg": ["Gebäude ", "Hausnummer "],
+            "zip": ["PLZ ", "Postleitzahl: "],
+            "user": ["Benutzername: ", "Konto: "],
+            "pw": ["Passwort: ", "Kennwort: "],
+            "id": ["Steuernummer: ", "Sozialversicherungsnummer: ", "Ausweisnummer: ", "Führerscheinnummer: "],
+            "iban": ["IBAN: ", "Kontonummer: "],
+            "cc": ["Kreditkarte: "],
+            "tel": ["Telefon: ", "Mobil: "],
+        }),
+        ("fr_FR", {
+            "orgs": ["Atelier Lumière SAS", "Horizon Numérique SARL", "Systèmes Atlantique SA", "Réseau Alpine SAS", "Bureau Central Conseil", "Énergie Claire SA"],
+            "depts": ["Comptabilité", "Service client", "Ingénierie", "Ressources humaines", "Support technique", "Logistique", "Exploitation"],
+            "roles": ["Chef de projet", "Administrateur système", "Responsable qualité", "Développeur principal", "Chargée de mission", "Analyste"],
+            "countries": ["France", "Belgique", "Suisse", "Canada", "Portugal", "Suède", "Irlande"],
+            "topics": ["fenêtre de maintenance", "rapport trimestriel", "mise à jour de l'interface", "plan de livraison", "audit de sécurité", "migration de la base", "validation du contrat"],
+            "neg_templates": [
+                "Objet : {topic} ({org}, {dept})\n\nLe service {dept} a validé la version v{ver} le {date} à {time} pour le marché {country}. Le {role} confirme que les {n1} tests automatiques sont passés sans incident. La facture de {amt} EUR porte la référence {ref} et l'échéance est fixée au {date2}.",
+                "Compte rendu de réunion du {date} ({dept}, {org})\n\nSujet : {topic} et revue de la documentation interne. Les services répondent normalement sur le port {port} avec le fichier /etc/app/settings.toml. Pour le déploiement en {country}, {n1} éléments ont été contrôlés (montant {amt} EUR, dossier {ref}).",
+                "Note technique {ref} | {org}\n\nDans le cadre de la {topic}, {n1} composants ont été optimisés et le temps de réponse a baissé de {pct}%. Le {role} de la {dept} publiera le bilan complet avant le {date2}.",
+                "Petit point de la {dept} : la commande {ref} pour {org} a été vérifiée à {time}. Le budget reste fixé à {amt} EUR et la livraison pour {country} est prévue le {date2}. Merci de transmettre vos remarques au {role}.",
+                "Bonjour à tous, merci de relire le document sur la {topic} avant la réunion du {date}. Les relevés montrent {n1} demandes traitées avec un gain de {pct}% sous la version v{ver}.",
+            ],
+            "pii_intros": [
+                "Objet : suivi de {topic} ({org}, dossier {ref})\n\nBonjour ",
+                "Note du service {dept} ({org}) du {date} concernant {topic} :\n\nFiche enregistrée pour ",
+                "Transfert interne ({country}, référence {ref}, montant {amt} EUR)\n\nContact transmis par le {role} : ",
+            ],
+            "pii_outros": [
+                "Le dossier {ref} a été vérifié le {date} par la {dept} chez {org}. Merci de répondre avant le {date2}.",
+                "Les vérifications techniques liées à la {topic} sont terminées ({n1} lignes traitées, version v{ver}, pays : {country}).",
+            ],
+            "dob": ["Date de naissance : ", "né le ", "née le "],
+            "addr": ["Adresse : ", "Domicile : "],
+            "bldg": ["Bâtiment ", "Immeuble "],
+            "zip": ["Code postal : ", "CP "],
+            "user": ["Nom d'utilisateur : ", "Identifiant : "],
+            "pw": ["Mot de passe : ", "Code d'accès : "],
+            "id": ["Numéro de sécurité sociale : ", "Numéro fiscal : ", "Carte d'identité : ", "Permis de conduire : "],
+            "iban": ["IBAN : ", "Numéro de compte : "],
+            "cc": ["Carte bancaire : "],
+            "tel": ["Téléphone : ", "Portable : "],
+        }),
+        ("es_ES", {
+            "orgs": ["Horizonte Sistemas S.L.", "Norte Logística S.A.", "Estudio Brisa Digital S.L.", "Redes del Sur S.A.", "Gestión Integral Técnica", "Energía Clara S.A."],
+            "depts": ["Contabilidad", "Atención al cliente", "Ingeniería", "Recursos humanos", "Soporte técnico", "Operaciones", "Calidad"],
+            "roles": ["Jefe de proyecto", "Administrador de sistemas", "Responsable de producto", "Ingeniero de software", "Analista de datos", "Coordinadora"],
+            "countries": ["España", "Portugal", "México", "Colombia", "Chile", "Irlanda", "Suecia"],
+            "topics": ["ventana de mantenimiento", "informe trimestral", "actualización de la plataforma", "plan de entregas", "auditoría técnica", "migración de datos", "revisión de contrato"],
+            "neg_templates": [
+                "Asunto: {topic} ({org}, {dept})\n\nEl departamento de {dept} aprobó la versión v{ver} el {date} a las {time} para las operaciones en {country}. El {role} confirmó que las {n1} pruebas finalizaron sin errores. La factura de {amt} EUR figura con referencia {ref} y vencimiento el {date2}.",
+                "Acta de reunión del {date} ({dept}, {org})\n\nTema: {topic} y revisión de procedimientos internos. Todos los nodos responden en el puerto {port} usando /var/config/service.yaml. Para la entrega en {country} se revisaron {n1} registros por un importe de {amt} EUR (expediente {ref}).",
+                "Aviso técnico {ref} | {org}\n\nDurante la {topic} se actualizaron {n1} módulos y la latencia se redujo un {pct}%. El {role} de {dept} cerrará el informe final el {date2}.",
+                "Resumen rápido desde {dept}: el pedido {ref} de {org} quedó verificado a las {time}. El importe acordado es de {amt} EUR y el envío a {country} saldrá el {date2}. Cualquier duda se coordina con el {role}.",
+                "Hola equipo, revisen por favor el borrador de {topic} antes de la sesión del {date}. Los datos reflejan {n1} tareas cerradas y una mejora del {pct}% en la versión v{ver}.",
+            ],
+            "pii_intros": [
+                "Asunto: seguimiento de {topic} ({org}, referencia {ref})\n\nHola ",
+                "Comunicación de {dept} ({org}) del {date} sobre {topic}:\n\nDatos registrados de ",
+                "Resumen interno ({country}, expediente {ref}, total {amt} EUR)\n\nPersona de contacto ({role}): ",
+            ],
+            "pii_outros": [
+                "El expediente {ref} fue revisado el {date} por {dept} en {org}. Por favor responda antes del {date2}.",
+                "Las comprobaciones de {topic} concluyeron correctamente ({n1} elementos, versión v{ver}, país: {country}).",
+            ],
+            "dob": ["Fecha de nacimiento: ", "nacido el ", "nacida el "],
+            "addr": ["Dirección: ", "Domicilio: "],
+            "bldg": ["Edificio ", "Portal "],
+            "zip": ["Código postal: ", "CP "],
+            "user": ["Usuario: ", "Nombre de usuario: "],
+            "pw": ["Contraseña: ", "Clave de acceso: "],
+            "id": ["DNI: ", "NIF: ", "Número de seguridad social: ", "Permiso de conducir: "],
+            "iban": ["IBAN: ", "Cuenta bancaria: "],
+            "cc": ["Tarjeta de crédito: "],
+            "tel": ["Teléfono: ", "Móvil: "],
+        }),
+        ("it_IT", {
+            "orgs": ["Officina Digitale S.r.l.", "Nord Logistica S.p.A.", "Sistemi Aperti S.r.l.", "Rete Chiara S.p.A.", "Studio Tecnico Centrale", "Energia Nuova S.p.A."],
+            "depts": ["Amministrazione", "Servizio clienti", "Sviluppo", "Risorse umane", "Supporto tecnico", "Operazioni", "Qualità"],
+            "roles": ["Responsabile di progetto", "Amministratore di sistema", "Analista tecnico", "Sviluppatore senior", "Coordinatrice", "Direttore operativo"],
+            "countries": ["Italia", "Svizzera", "Austria", "Francia", "Spagna", "Svezia", "Irlanda"],
+            "topics": ["finestra di manutenzione", "relazione trimestrale", "aggiornamento del servizio", "piano di consegna", "verifica di sicurezza", "migrazione del database", "rinnovo contrattuale"],
+            "neg_templates": [
+                "Oggetto: {topic} ({org}, {dept})\n\nIl reparto {dept} ha approvato la versione v{ver} in data {date} alle {time} per il mercato {country}. Il {role} ha confermato che tutti i {n1} controlli sono riusciti senza errori. La fattura di {amt} EUR riporta il riferimento {ref} con scadenza il {date2}.",
+                "Verbale della riunione del {date} ({dept}, {org})\n\nArgomento: {topic} e aggiornamento della documentazione. I servizi rispondono regolarmente sulla porta {port} con /etc/service/app.toml. Per la distribuzione in {country} sono stati verificati {n1} elementi (totale {amt} EUR, pratica {ref}).",
+                "Nota tecnica {ref} | {org}\n\nNel corso della {topic} sono stati aggiornati {n1} moduli riducendo i tempi di risposta del {pct}%. Il {role} del reparto {dept} chiuderà il riepilogo entro il {date2}.",
+                "Breve aggiornamento da {dept}: l'ordine {ref} per {org} è stato controllato alle {time}. Il totale confermato è {amt} EUR con consegna in {country} prevista per il {date2}. Per chiarimenti rivolgersi al {role}.",
+                "Ciao a tutti, controllate il documento su {topic} prima dell'incontro del {date}. I numeri mostrano {n1} attività completate e un miglioramento del {pct}% nella versione v{ver}.",
+            ],
+            "pii_intros": [
+                "Oggetto: aggiornamento su {topic} ({org}, pratica {ref})\n\nGentile ",
+                "Comunicazione del reparto {dept} ({org}) del {date} su {topic}:\n\nScheda registrata per ",
+                "Passaggio interno ({country}, riferimento {ref}, importo {amt} EUR)\n\nReferente indicato dal {role}: ",
+            ],
+            "pii_outros": [
+                "La pratica {ref} è stata verificata il {date} dal reparto {dept} presso {org}. Si prega di rispondere entro il {date2}.",
+                "Tutte le verifiche relative a {topic} sono concluse ({n1} record, versione v{ver}, paese: {country}).",
+            ],
+            "dob": ["Data di nascita: ", "nato il ", "nata il "],
+            "addr": ["Indirizzo: ", "Residenza: "],
+            "bldg": ["Edificio ", "Civico "],
+            "zip": ["CAP ", "Codice postale: "],
+            "user": ["Nome utente: ", "Utente: "],
+            "pw": ["Password: ", "Codice di accesso: "],
+            "id": ["Codice fiscale: ", "Numero documento: ", "Tessera sanitaria: ", "Patente di guida: "],
+            "iban": ["IBAN: ", "Conto bancario: "],
+            "cc": ["Carta di credito: "],
+            "tel": ["Telefono: ", "Cellulare: "],
+        }),
+        ("nl_NL", {
+            "orgs": ["Kustlijn Techniek B.V.", "Noordzee Logistiek N.V.", "Helder Software B.V.", "Polder Systemen B.V.", "Centraal Beheer Data B.V.", "Groene Stroom N.V."],
+            "depts": ["Administratie", "Klantenservice", "Ontwikkeling", "Personeelszaken", "Technische dienst", "Logistiek", "Kwaliteit"],
+            "roles": ["Projectleider", "Systeembeheerder", "Productbeheerder", "Softwareontwikkelaar", "Teamleider", "Analist"],
+            "countries": ["Nederland", "België", "Duitsland", "Zweden", "Noorwegen", "Denemarken", "Ierland"],
+            "topics": ["onderhoudsvenster", "kwartaalverslag", "platformupdate", "leveringsplanning", "veiligheidscontrole", "databasemigratie", "contractverlenging"],
+            "neg_templates": [
+                "Onderwerp: {topic} ({org}, {dept})\n\nDe afdeling {dept} heeft versie v{ver} op {date} om {time} vrijgegeven voor {country}. De {role} bevestigde dat alle {n1} testen zonder fouten zijn geslaagd. De factuur van {amt} EUR heeft kenmerk {ref} met vervaldatum {date2}.",
+                "Verslag van het overleg op {date} ({dept}, {org})\n\nOnderwerp: {topic} en bijwerken van de handleiding. Alle diensten draaien stabiel op poort {port} met /etc/app/config.yaml. Voor de levering in {country} zijn {n1} regels nagekeken (bedrag {amt} EUR, dossier {ref}).",
+                "Statusbericht {ref} | {org}\n\nTijdens het {topic} zijn {n1} onderdelen vernieuwd en daalde de verwerkingstijd met {pct}%. De {role} van {dept} rondt het verslag uiterlijk op {date2} af.",
+                "Korte update vanuit {dept}: bestelling {ref} voor {org} is om {time} goedgekeurd. Het bedrag blijft {amt} EUR en de zending naar {country} vertrekt op {date2}. Vragen kunnen naar de {role}.",
+                "Hallo team, kijk graag nog even naar het overzicht voor het {topic} vóór het overleg van {date}. De cijfers tonen {n1} afgeronde taken en een winst van {pct}% op versie v{ver}.",
+            ],
+            "pii_intros": [
+                "Onderwerp: vervolg op {topic} ({org}, kenmerk {ref})\n\nBeste ",
+                "Bericht van {dept} ({org}) op {date} over {topic}:\n\nGegevens geregistreerd voor ",
+                "Interne overdracht ({country}, dossier {ref}, bedrag {amt} EUR)\n\nContactpersoon via de {role}: ",
+            ],
+            "pii_outros": [
+                "Dossier {ref} is op {date} gecontroleerd door {dept} bij {org}. Graag een reactie vóór {date2}.",
+                "Alle technische controles voor het {topic} zijn afgerond ({n1} items, versie v{ver}, land: {country}).",
+            ],
+            "dob": ["Geboortedatum: ", "geboren op "],
+            "addr": ["Adres: ", "Woonadres: "],
+            "bldg": ["Gebouw ", "Huisnummer "],
+            "zip": ["Postcode: ", "Postcode "],
+            "user": ["Gebruikersnaam: ", "Login: "],
+            "pw": ["Wachtwoord: ", "Toegangscode: "],
+            "id": ["BSN: ", "Burgerservicenummer: ", "Paspoortnummer: ", "Rijbewijsnummer: "],
+            "iban": ["IBAN: ", "Rekeningnummer: "],
+            "cc": ["Creditcard: "],
+            "tel": ["Telefoon: ", "Mobiel: "],
+        }),
+    ]
+    from faker import Faker
+    for locale, kw in specs:
+        fake = Faker(locale)
+        fake.seed_instance(rng.randint(0, 10**9))
+        ctx = lambda: {
+            "org": rng.choice(kw["orgs"]),
+            "dept": rng.choice(kw["depts"]),
+            "role": rng.choice(kw["roles"]),
+            "country": rng.choice(kw["countries"]),
+            "topic": rng.choice(kw["topics"]),
+            "date": f"{rng.randint(1, 28):02d}.{rng.randint(1, 12):02d}.2026" if locale == "de_DE" else f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}",
+            "date2": f"{rng.randint(1, 28):02d}.{rng.randint(1, 12):02d}.2026" if locale == "de_DE" else f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}",
+            "time": f"{rng.randint(8, 18):02d}:{rng.choice(['00', '15', '30', '45'])}",
+            "ver": f"{rng.randint(1, 4)}.{rng.randint(0, 12)}.{rng.randint(0, 9)}",
+            "n1": rng.randint(12, 480),
+            "amt": f"{rng.randint(120, 9850)},{rng.randint(0, 99):02d}",
+            "ref": f"{rng.choice(['INV', 'ORD', 'TIC', 'REF'])}-2026-{rng.randint(1000, 9999)}",
+            "port": rng.choice([5432, 6379, 8080, 8443, 9090]),
+            "pct": rng.randint(8, 65),
+        }
+        # Pure negative European prose rows (zero PII)
+        for _ in range(n_neg):
+            text = rng.choice(kw["neg_templates"]).format(**ctx())
+            yield {"source": f"eu_{locale[:2]}_neg", "text": text, "gold": []}
+        # Sparser PII embedded inside natural European workplace prose
+        for _ in range(n_pii):
+            d, c = Doc(), ctx()
+            name = fake.name()
+            user = fake.user_name()
+            email = email_with_tld(fake, rng)
+            phone = fake.phone_number()
+            street = fake.street_name()
+            bldg = fake.building_number()
+            postcode = fake.postcode()
+            city = fake.city()
+            dob_dt = fake.date_of_birth(minimum_age=18, maximum_age=80)
+            dob = dob_dt.strftime(rng.choice(["%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"]))
+            pw = alnum(rng.randint(10, 16))
+            id_num = rng.choice([f"{rng.randint(100, 999)}-{rng.randint(1000, 9999)}-{rng.randint(10, 99)}",
+                                 f"{rng.randint(10**8, 10**10 - 1)}",
+                                 f"{''.join(rng.choices('ABCDEFGHJKLMNPQRSTUVWXYZ', k=2))}{rng.randint(1000000, 9999999)}"])
+            iban = fake.iban()
+            cc = fake.credit_card_number()
+            d.add(rng.choice(kw["pii_intros"]).format(**c))
+            d.add(name, "private_person")
+            if rng.random() < 0.7:
+                d.add(" (")
+                d.add(email, "private_email")
+                d.add(")")
+            d.add(".\n\n")
+            fields = rng.sample(["dob", "addr", "bldg", "user_pw", "id", "iban", "cc", "tel"], rng.randint(2, 4))
+            for fkind in fields:
+                if fkind == "dob":
+                    d.add(rng.choice(kw["dob"]))
+                    d.add(dob, "private_date")
+                    d.add("\n")
+                elif fkind == "addr":
+                    d.add(rng.choice(kw["addr"]))
+                    d.add(f"{street} {bldg}", "private_address")
+                    d.add(", ")
+                    d.add(postcode, "private_address")
+                    d.add(" ")
+                    d.add(city, "private_address")
+                    d.add("\n")
+                elif fkind == "bldg":
+                    d.add(rng.choice(kw["bldg"]))
+                    d.add(bldg, "private_address")
+                    d.add(", ")
+                    d.add(rng.choice(kw["zip"]))
+                    d.add(postcode, "private_address")
+                    d.add("\n")
+                elif fkind == "user_pw":
+                    d.add(rng.choice(kw["user"]))
+                    d.add(user, "private_person")
+                    d.add(" | ")
+                    d.add(rng.choice(kw["pw"]))
+                    d.add(pw, "secret")
+                    d.add("\n")
+                elif fkind == "id":
+                    d.add(rng.choice(kw["id"]))
+                    d.add(id_num, "account_number")
+                    d.add("\n")
+                elif fkind == "iban":
+                    d.add(rng.choice(kw["iban"]))
+                    d.add(iban, "account_number")
+                    d.add("\n")
+                elif fkind == "cc":
+                    d.add(rng.choice(kw["cc"]))
+                    d.add(cc, "account_number")
+                    d.add("\n")
+                else:
+                    d.add(rng.choice(kw["tel"]))
+                    d.add(phone, "private_phone")
+                    d.add("\n")
+            d.add("\n" + rng.choice(kw["pii_outros"]).format(**c) + "\n")
+            yield {"source": f"eu_{locale[:2]}", "text": d.text(), "gold": d.spans}
+
+
+def zh_prose_rows(n_pos: int = 800, n_neg: int = 400):
+    """Balanced Chinese news-style reports, meeting minutes and engineering notes generated with Faker (zh_CN):
+    restores Chinese training share and teaches 2- and 3-character Chinese person names in natural sentence grammar
+    beside unlabeled organizations, titles, regions, dates and ordinary nouns."""
+    from faker import Faker
+    rng = random.Random(67)
+    fake = Faker("zh_CN")
+    fake.seed_instance(67)
+
+    orgs = ["华星科技有限公司", "云帆数据研究院", "启明软件实验室", "东海信息中心", "远景工程部", "基础架构组",
+            "安全合规委员会", "国家超算平台", "清源开源社区", "星河智能集团", "系统研发部", "运维保障中心"]
+    roles = ["高级工程师", "项目负责人", "首席研究员", "技术总监", "发言人", "主治医师", "教授", "记者", "产品经理", "架构师", "副主任"]
+    regions = ["华东地区", "长三角", "珠三角", "国内", "欧洲", "北美", "亚太区", "全国", "海外"]
+    topics = ["分布式存储架构", "数据库迁移方案", "接口性能优化", "模型推理加速", "季度业务复盘", "安全审计报告",
+              "版本发布计划", "云端缓存机制", "开源生态建设", "自动化测试流程", "能耗监测系统", "跨区域容灾演练"]
+    nouns = ["系统", "版本", "模块", "服务", "接口", "方案", "指标", "流程", "报告", "数据", "配置", "任务", "规范", "标准"]
+
+    def zh_name():
+        want3 = rng.random() < 0.72
+        for _ in range(12):
+            nm = fake.name()
+            if (len(nm) == 3) == want3:
+                return nm
+        return fake.name()
+
+    neg_templates = [
+        "{org}在{date}发布了{topic}进展通报。{role}介绍，本阶段共完成{n1}项核心{noun}升级，平均响应耗时下降{pct}%，覆盖{region}主要业务节点。后续将按计划推进v{ver}验收工作。",
+        "会议纪要（{date}，{org}）：本次讨论聚焦{topic}与{noun}治理。各小组汇报了过去{n2}周的测试结果，整体通过率达到99.{pct}%。{region}机房将于{date2}实施例行维护，单号{ref}。",
+        "{org}联合多方发布了《2026年{topic}白皮书》。报告指出，随着{region}数字化基础设施完善，相关{noun}在生产环境的稳定性提升明显，预计全年节约成本{amt}万元。",
+        "变更公告（编号{ref}）：{org}已完成v{ver}版本灰度发布，重点修复了高并发下的队列积压和日志切分问题。涉及配置文件位于/etc/service/config.yaml，监听端口{port}。",
+    ]
+
+    def ctx():
+        return {
+            "org": rng.choice(orgs),
+            "org2": rng.choice(orgs),
+            "role": rng.choice(roles),
+            "role2": rng.choice(roles),
+            "region": rng.choice(regions),
+            "topic": rng.choice(topics),
+            "noun": rng.choice(nouns),
+            "date": f"2026年{rng.randint(1, 12)}月{rng.randint(1, 28)}日",
+            "date2": f"2026年{rng.randint(1, 12)}月{rng.randint(1, 28)}日",
+            "ver": f"{rng.randint(1, 4)}.{rng.randint(0, 9)}.{rng.randint(0, 9)}",
+            "n1": rng.randint(8, 120),
+            "n2": rng.randint(2, 12),
+            "pct": rng.randint(12, 85),
+            "amt": rng.randint(50, 800),
+            "ref": f"CHG-2026-{rng.randint(1000, 9999)}",
+            "port": rng.choice([5432, 6379, 8080, 9000]),
+        }
+
+    for _ in range(n_neg):
+        yield {"source": "zh_prose_neg", "text": rng.choice(neg_templates).format(**ctx()), "gold": []}
+
+    for _ in range(n_pos):
+        d, c = Doc(), ctx()
+        kind = rng.randint(0, 4)
+        n1, n2, n3 = zh_name(), zh_name(), zh_name()
+        if kind == 0:
+            d.add(f"本报讯（{c['role']}")
+            d.add(n1, "private_person")
+            d.add(f"报道）{c['date']}，{c['org']}召开了{c['topic']}专题研讨会。{c['role2']}")
+            d.add(n2, "private_person")
+            d.add(f"在会上表示，过去{c['n2']}个月内团队共完成{c['n1']}项{c['noun']}改造，{c['region']}核心服务可用率保持在99.9%以上。来自{c['org2']}的")
+            d.add(n3, "private_person")
+            d.add("也分享了落地经验。")
+        elif kind == 1:
+            d.add(f"项目周报（{c['date']}，{c['org']}）：本周{c['topic']}由")
+            d.add(n1, "private_person")
+            d.add("和")
+            d.add(n2, "private_person")
+            d.add(f"牵头推进，已合入v{c['ver']}分支。值班{c['role']}")
+            d.add(n3, "private_person")
+            d.add("负责线上回归验证，如有异常请联系 ")
+            d.add(email_with_tld(fake, rng), "private_email")
+            d.add(" 或致电 ")
+            d.add(fake.phone_number(), "private_phone")
+            d.add("。")
+        elif kind == 2:
+            d.add(f"评审记录（单号{c['ref']}）：")
+            d.add(n1, "private_person")
+            d.add(f"提出的{c['topic']}方案已通过{c['org']}初审。参会人员包括")
+            d.add(n1, "private_person")
+            d.add("、")
+            d.add(n2, "private_person")
+            d.add("及")
+            d.add(n3, "private_person")
+            d.add(f"，会议决定于{c['date2']}前完成全部{c['n1']}个测试用例。")
+        elif kind == 3:
+            d.add(f"{c['org']}{c['role']}")
+            d.add(n1, "private_person")
+            d.add(f"昨日接受采访时指出，当前{c['region']}在{c['topic']}领域的投入持续增长，相关{c['noun']}标准预计在{c['date2']}前定稿。")
+            d.add(n2, "private_person")
+            d.add(f"补充称，{c['org2']}将同步开放测试环境供行业评估。")
+        else:
+            d.add(f"工单 {c['ref']}（{c['date']}）：用户")
+            d.add(n1, "private_person")
+            d.add(f"反馈在{c['org']}平台升级v{c['ver']}后出现延迟升高。工程师")
+            d.add(n2, "private_person")
+            d.add("已定位到端口{port}的连接池参数，回访电话 ".format(**c))
+            d.add(fake.phone_number(), "private_phone")
+            d.add("，邮箱 ")
+            d.add(email_with_tld(fake, rng), "private_email")
+            d.add("。")
+        yield {"source": "zh_prose", "text": d.text(), "gold": d.spans}
+
+
+def author_rows(n: int = 600):
+    """Package manifests (`Cargo.toml`, `package.json`, `pyproject.toml`) with full names, lone first names and
+    one-word maintainer handles labeled as people, beside project teams and orgs left unlabeled."""
+    rng = random.Random(72)
+    fakes = fakers(rng, ("en_US", "en_GB", "de_DE", "fr_FR", "es_ES", "it_IT", "nl_NL", "zh_CN", "ja_JP"))
+    teams = ["The Project Developers", "Acme Contributors", "Core Maintainers", "Platform Team", "Open Source Foundation", "The Rust Project Developers"]
+    crate_names = ["fastbuf", "ringlog", "tinyparse", "hexview", "pathnorm", "netprobe", "kvstore", "jsonwalk"]
+    syllables = ["bl", "kr", "tr", "sn", "dr", "pl", "gr", "st", "fl", "ch", "br", "cl", "sk", "wr", "pr", "sp"]
+    endings = ["uss", "ix", "on", "er", "en", "ar", "ak", "el", "im", "ot", "an", "is", "uk", "ev", "ox", "al"]
+
+    def short_handle():
+        return rng.choice(syllables) + rng.choice(endings)
+
+    for _ in range(n):
+        d = Doc()
+        fmt = rng.randint(0, 2)
+        pkg = rng.choice(crate_names) + "-" + rng.choice(["rs", "core", "util", "io"])
+        ver = f"{rng.randint(0, 3)}.{rng.randint(0, 20)}.{rng.randint(0, 9)}"
+        entries = []
+        for _ in range(rng.randint(1, 4)):
+            f = rng.choice(fakes)
+            kind = rng.randint(0, 5)
+            if kind == 0:
+                entries.append((f.name(), email_with_tld(f, rng)))
+            elif kind == 1:
+                entries.append((f.first_name(), None))  # lone first name
+            elif kind == 2:
+                handle = f.user_name().replace(".", "").replace("_", "")[:12]
+                entries.append((handle, email_with_tld(f, rng) if rng.random() < 0.4 else None))
+            elif kind == 3:
+                entries.append((short_handle(), email_with_tld(f, rng) if rng.random() < 0.3 else None))  # short lowercase handle
+            elif kind == 4:
+                entries.append((f.name(), None))
+            else:
+                entries.append((None, rng.choice(teams)))  # non-person team
+        if fmt == 0:
+            d.add(f'[package]\nname = "{pkg}"\nversion = "{ver}"\nedition = "2024"\nlicense = "MIT OR Apache-2.0"\nauthors = [\n')
+            for person, second in entries:
+                d.add('  "')
+                if person is None:
+                    d.add(second)
+                elif second is not None:
+                    d.add(person, "private_person")
+                    d.add(" <")
+                    d.add(second, "private_email")
+                    d.add(">")
+                else:
+                    d.add(person, "private_person")
+                d.add('",\n')
+            d.add("]\n")
+        elif fmt == 1:
+            d.add(f'{{\n  "name": "{pkg}",\n  "version": "{ver}",\n  "license": "Apache-2.0",\n  "contributors": [\n')
+            for idx, (person, second) in enumerate(entries):
+                comma = "," if idx + 1 < len(entries) else ""
+                d.add('    "')
+                if person is None:
+                    d.add(second)
+                elif second is not None:
+                    d.add(person, "private_person")
+                    d.add(" <")
+                    d.add(second, "private_email")
+                    d.add(">")
+                else:
+                    d.add(person, "private_person")
+                d.add(f'"{comma}\n')
+            d.add("  ]\n}\n")
+        else:
+            d.add(f'[project]\nname = "{pkg}"\nversion = "{ver}"\nauthors = [\n')
+            for person, second in entries:
+                if person is None:
+                    d.add(f'  {{name = "{second}"}},\n')
+                elif second is not None:
+                    d.add('  {name = "')
+                    d.add(person, "private_person")
+                    d.add('", email = "')
+                    d.add(second, "private_email")
+                    d.add('"},\n')
+                else:
+                    d.add('  {name = "')
+                    d.add(person, "private_person")
+                    d.add('"},\n')
+            d.add("]\n")
+        yield {"source": "authors", "text": d.text(), "gold": d.spans}
+
+
 def constructed():
     """data/constructed.jsonl. The Chinese documentation's teacher spans are the Privacy Filter's after holdback's
     rules, without person spans that cannot be names; its gold spans are the planted values."""
@@ -841,7 +1399,17 @@ def constructed():
     write(DATA / "constructed.jsonl", rows + docs)
 
 
+def v3_extra():
+    """data/constructed_v3.jsonl: existing data/constructed.jsonl plus messy developer hard negatives, balanced
+    synthetic European workplace prose (FR/DE/ES/IT/NL, 1:1 PII and zero-PII), balanced Chinese prose (restoring
+    Chinese training share) and manifest author lists (lone first names, short handles and varied email TLDs)."""
+    DATA.mkdir(exist_ok=True)
+    base = [json.loads(line) for line in open(DATA / "constructed.jsonl")] if (DATA / "constructed.jsonl").exists() else []
+    extra = list(messy_dev_rows(1000)) + list(european_rows(250, 250)) + list(zh_prose_rows(800, 400)) + list(author_rows(600))
+    write(DATA / "constructed_v3.jsonl", base + extra)
+
+
 if __name__ == "__main__":
     if os.environ.get("PYTHONHASHSEED") != "0":  # Faker builds some value lists, Italian cities among them, from sets
         os.execve(sys.executable, [sys.executable, *sys.argv], os.environ | {"PYTHONHASHSEED": "0"})
-    {"natural": natural, "constructed": constructed}[sys.argv[1]]()
+    {"natural": natural, "constructed": constructed, "v3_extra": v3_extra}[sys.argv[1]]()
