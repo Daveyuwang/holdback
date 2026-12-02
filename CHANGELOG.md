@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- **Multi-harness setup (`AGENT_SETUP.md`, `holdback init`, `holdback doctor --json`, `holdback service`):**
+  Added `AGENT_SETUP.md` so any agent harness can install, test, register and verify holdback on its own. Added
+  unified `holdback init` (with `--harness claude|codex|opencode|dsh|antigravity|generic`, `--proxy`, `--port`,
+  `--no-service`, `--dry-run`, `--json`) that saves timestamped backups, preserves symlinks and `0600` mode on
+  Codex, never writes API keys, and leaves existing custom gateway URLs untouched. Added `holdback service
+  install|uninstall|status` (LaunchAgent on macOS, `systemd --user` on Linux) so proxy-routed harnesses do not
+  fail closed across restarts. Extended `holdback run` to cover `claude`, `codex` (including desktop app bundle
+  binaries), `opencode` (injecting `OPENCODE_CONFIG_CONTENT` and `--standalone`), and `dsh` (`DEEPSEEK_BASE_URL`).
+  Antigravity is reported honestly as `unsupported` because it has no custom LLM proxy URL and its `PostToolUse`
+  hook cannot rewrite tool output.
+- **Proxy redaction fix for non-media `data` / `source` / `url` fields (`protocols.rs`):** Gated `data`,
+  `file_data` and `source` skipping on `is_media_object` (aligned with `hooks.rs`) instead of unconditionally
+  skipping them in `SKIP_KEY`, closing a proxy-mode leak in `dsh`'s top-level `dsh_session_log.events[*].data`
+  and in ordinary JSON tool arguments containing `data` or `url` fields while keeping binary image/PDF payloads
+  untouched.
+- **Fail-closed WebSocket rejection (`server.rs`):** Rejects `Upgrade: websocket` requests with `426 Upgrade
+  Required` instead of forwarding an unredacted tunnel, triggering automatic HTTP SSE fallback in OpenCode on
+  `/openai/v1/responses`.
+- **Offline multi-harness E2E check (`bench/check_harnesses.py`):** Verifies `holdback init` and `holdback run`
+  against installed `claude`, `codex`, `opencode` (Anthropic, OpenAI with WS `426` fallback, DeepSeek) and `dsh`
+  binaries using an isolated local mock upstream (9/9 passing with zero leaks and streaming SSE restoration).
+
 ## 0.3.0
 
 - **Non-prose and base64 gating:** Hook mode skips binary media payload fields (`image`, `document`, `audio`, `video`,

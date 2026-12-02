@@ -49,4 +49,4 @@ case ":$PATH:" in
   *":$DIR:"*) ;;
   *) echo "add it to PATH: put   export PATH=\"$DIR:\$PATH\"   in your shell profile" ;;
 esac
-echo "next: holdback setup claude"
+echo "next: holdback init   (or: holdback setup claude)"

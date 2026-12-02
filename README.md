@@ -7,10 +7,10 @@ your machine, a small on-device model replaces them with numbered placeholders s
 In the reply, including streamed text and tool-call arguments, holdback puts the real values back. The agent
 and your files keep the real values.
 
-It runs in two ways. As a local proxy it redacts every request, for Claude Code started from a terminal, Codex
-and any client that speaks the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses API. As hooks
-inside Claude Code it redacts what tools return, for sessions that cannot go through a proxy, such as the
-Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.3.
+It runs in two ways. As a local proxy it redacts every request, for Claude Code, Codex, OpenCode, DeepSeek
+Harness (`dsh`), and any client that speaks the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses
+API. As hooks inside Claude Code it redacts what tools return, for sessions that cannot go through a proxy, such
+as the Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.3.
 
 ## What it looks like
 
@@ -48,18 +48,30 @@ The `refined` result contains `[6,21,"private_email"]`, the character range cove
 The port stays in the text. To report a result, use a made-up input and include its `refined` array.
 [Report a wrong replacement or a missed value](https://github.com/Daveyuwang/holdback/issues/new/choose)
 
-To enable holdback for Claude Code, run the setup command.
+## Set up with your agent
+
+Tell any agent harness on your machine (Claude Code, Codex, OpenCode, DeepSeek Harness or another client):
+
+> Set up holdback by following https://github.com/Daveyuwang/holdback/blob/main/AGENT_SETUP.md
+
+The agent installs `holdback`, checks the local detector with a synthetic sample, runs `holdback init --json` to
+configure every installed harness, starts the background service (`launchd` on macOS, `systemd --user` on Linux)
+when a proxy-routed harness needs it, and verifies the result with `holdback doctor --json`.
+
+To set it up yourself, run `holdback init` (or `holdback setup claude` for Claude Code only):
 
 ```bash
-~/.local/bin/holdback setup claude
+~/.local/bin/holdback init
+~/.local/bin/holdback doctor
 ```
 
-This installs the Claude Code plugin and switches holdback on for every Claude Code session, in
-[hook mode](#hook-mode-for-the-desktop-app). With `--proxy` it also sends sessions started
-from a terminal through the proxy, which covers more. It saves a copy of your settings file first and prints
-how to undo the change.
+`holdback init` writes each harness's native config without writing API keys, copies every modified file to
+`<file>.before-holdback-<timestamp>` first, and leaves existing custom gateway URLs untouched. Pass `--harness
+claude|codex|opencode|dsh|generic` to configure one harness, `--proxy` to also route terminal Claude Code sessions
+through the proxy, `--no-service` to skip installing the background service, or `--dry-run` to preview changes.
 
-`holdback doctor` checks the installation and names the fix for anything that is wrong.
+`holdback service status|install|uninstall` manages the background `holdback serve` service. `holdback doctor
+[--json]` checks the installation, proxy, service and harness configs and names the fix for anything wrong.
 `sh install.sh --uninstall` removes the binary.
 
 To build from source instead, with Rust 1.88 or later:
@@ -146,17 +158,71 @@ the real values, and terminal `UserPromptSubmit` blocked a pasted secret with ze
 ## Codex
 
 ```bash
+holdback init --harness codex
+```
+
+This adds `[model_providers.holdback]` (`wire_api = "responses"`) and sets `model_provider = "holdback"` in
+`~/.codex/config.toml` (mode `0600`), and installs the background service so `holdback serve` stays running. For a
+single session without editing `~/.codex/config.toml`:
+
+```bash
 holdback run codex
 ```
 
-This adds a `holdback` model provider that points Codex at the proxy. `bench/check_agents.py` currently checks
-Codex against a Responses-compatible upstream (Bailian/Qwen), not directly against OpenAI GPT models. For another
-Responses-compatible upstream, name it and give the environment variable that holds its key:
+Custom `model_providers` use API-key authentication (`OPENAI_API_KEY` or `HOLDBACK_KEY_ENV`); ChatGPT OAuth
+subscription login does not route through custom `model_providers`, and Codex hooks do not support rewriting tool
+output (`updatedToolOutput`). `bench/check_agents.py` checks Codex against a Responses-compatible upstream
+(Bailian/Qwen), and `bench/check_harnesses.py` checks the local Codex binary end to end through `holdback init`
+and `holdback run codex` against a local mock Responses server. For another Responses-compatible upstream, name it
+and give the environment variable that holds its key:
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<your workspace host>/compatible-mode"
 HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.8-flash
 ```
+
+## OpenCode
+
+```bash
+holdback init --harness opencode
+```
+
+This sets `baseURL` for `anthropic`, `openai` and `deepseek` in `~/.config/opencode/opencode.json` (OpenCode v2
+`providers.<name>.settings.baseURL`, or v1 `provider.<name>.options.baseURL` when a v1 config is already present),
+leaving any existing custom gateway URL untouched. If OpenCode's background service is already running, restart it
+with `opencode service restart`. For a single standalone session without editing `opencode.json`:
+
+```bash
+holdback run opencode
+```
+
+`holdback run opencode` injects `OPENCODE_CONFIG_CONTENT` and passes `--standalone` so the session cannot attach
+to an unproxied OpenCode background server. When OpenCode probes `/openai/v1/responses` with a WebSocket upgrade,
+holdback rejects the upgrade with `426 Upgrade Required` so traffic stays on redacted HTTP SSE.
+
+## DeepSeek Harness (`dsh`)
+
+```bash
+holdback init --harness dsh
+```
+
+This appends an `id: llm-deepseek` override pointing at `http://127.0.0.1:8787/deepseek-anthropic` in
+`~/.dsh/cordis.patch.yml`, which applies across `tui`, `web`, `headless` and desktop profiles for
+`deepseek-official` (API key). For a single session without editing `cordis.patch.yml`:
+
+```bash
+holdback run dsh tui
+```
+
+DeepSeek account OAuth (`deepseek-account`) requires the official origin and refuses to send account tokens to
+localhost, so only API-key and custom `llm-pi-ai` providers route through holdback. holdback redacts both
+`messages` and `dsh`'s top-level `dsh_session_log` payload.
+
+## Antigravity
+
+Antigravity is not supported yet and is reported as `unsupported` by `holdback init` and `holdback doctor`: it
+does not expose a custom LLM `BASE_URL` proxy and its `PostToolUse` hook expects `{}` and cannot rewrite tool
+output before the model sees it.
 
 ## Other clients
 
@@ -325,9 +391,12 @@ and inline base64 previews): Haiku 5.5 passed 4 of 4 with hook mode on and off, 
 maintainers' details sent and 0 of 4 saved values wrong. The Rust tasks are short, about 1 KB per tool result. The
 rules were tuned on this harness: its first run had 16% wrong values, a database host and a file name among them.
 
-`bench/check_proxy.py` and `bench/check_agents.py` run real SDK clients, Claude Code and Codex through a running
-proxy and check that no private value reached the upstream. `bench/check_hooks.py` does the same for hook mode.
-Each script's docstring has the exact command.
+`bench/check_proxy.py` and `bench/check_agents.py` run real SDK clients, Claude Code, Codex, OpenCode and DeepSeek
+Harness through a running proxy and check that no private value reached the upstream. `bench/check_harnesses.py`
+verifies `holdback init` and `holdback run` offline across installed `claude`, `codex`, `opencode` (Anthropic,
+OpenAI with WebSocket `426` fallback, and DeepSeek) and `dsh` binaries against a local mock upstream (9/9 passing
+with zero leaks and streaming SSE restoration). `bench/check_hooks.py` does the same for hook mode. Each script's
+docstring has the exact command.
 
 ### Other tools on the same benchmark
 

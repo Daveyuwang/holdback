@@ -42,8 +42,24 @@ impl Kind {
 const SKIP_TOP: &[&str] = &["model", "tools", "tool_choice", "metadata", "response_format", "text", "reasoning", "include", "thinking",
     "service_tier", "user", "prompt_cache_key", "stop", "stop_sequences", "stream_options", "output_config"];
 const SKIP_KEY: &[&str] = &["id", "call_id", "tool_use_id", "tool_call_id", "type", "role", "name", "signature", "encrypted_content",
-    "cache_control", "status", "media_type", "data", "source", "image_url", "file_data", "file_id", "url"];
+    "cache_control", "status", "media_type", "mimeType", "image_url", "file_id"];
 const SIGNED: &[&str] = &["thinking", "redacted_thinking"];
+
+/// True when a JSON object holds a binary media payload (such as an image or PDF block or attachment),
+/// so its `data`/`file_data`/`source` fields should not be fed to the text detector.
+pub(crate) fn is_media_object(m: &Map<String, Value>) -> bool {
+    let kind = type_of(m);
+    if matches!(kind, "image" | "document" | "audio" | "video" | "base64") {
+        return true;
+    }
+    if m.get("encoding").and_then(Value::as_str) == Some("base64") {
+        return true;
+    }
+    ["mimeType", "media_type"]
+        .iter()
+        .filter_map(|k| m.get(*k).and_then(Value::as_str))
+        .any(|mime| !mime.starts_with("text/") && !mime.contains("json") && !mime.contains("xml"))
+}
 
 pub const NOTE: &str = "Holdback, a local privacy layer: some values in this conversation appear as placeholders such as [PRIVATE_EMAIL_2]. Each one stands \
 for a real value that is substituted automatically wherever you write it. Use placeholders exactly as written, \
@@ -97,9 +113,11 @@ fn walk(v: Value, vault: &mut Vault, key: Option<&str>, session: &str, slot: Opt
             if SIGNED.contains(&type_of(&m)) {
                 return Ok(Value::Object(m));
             }
+            let media = is_media_object(&m);
             let mut out = Map::new();
             for (k, x) in m {
-                let x = if SKIP_KEY.contains(&k.as_str()) {
+                let skip_media_field = media && matches!(k.as_str(), "data" | "file_data" | "source");
+                let x = if SKIP_KEY.contains(&k.as_str()) || skip_media_field {
                     x
                 } else {
                     let child = slot.map(|p| format!("{p}.{k}"));
@@ -383,5 +401,36 @@ mod tests {
         )
         .unwrap();
         assert!(other["messages"][0]["content"].as_str().unwrap().contains("CobaltMeadowPhrase"));
+    }
+
+    #[test]
+    fn redacts_non_media_data_and_skips_binary_media_payloads() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let req = json!({
+            "model": "deepseek-flash",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Contact Maria Gonzalez at maria.gonzalez@gmail.com"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+                        {"type": "tool_use", "id": "tu_1", "name": "http_get", "input": {"url": "postgres://admin:S3cr3t-Pa55w0rd!@db.internal:5432/app", "data": {"owner": "Maria Gonzalez"}}}
+                    ]
+                }
+            ],
+            "dsh_session_log": {
+                "events": [
+                    {"seq": 1, "type": "user/message", "data": {"text": "Contact Maria Gonzalez at maria.gonzalez@gmail.com"}}
+                ]
+            }
+        });
+        let out = redact_request(Kind::Anthropic, req, &mut vault).unwrap();
+        let serialized = out.to_string();
+        assert!(!serialized.contains("Maria Gonzalez"), "name leaked: {serialized}");
+        assert!(!serialized.contains("maria.gonzalez@gmail.com"), "email leaked: {serialized}");
+        assert!(!serialized.contains("S3cr3t-Pa55w0rd!"), "password leaked: {serialized}");
+        assert!(serialized.contains("db.internal:5432/app"), "host/port/path must be kept");
+        assert_eq!(out["messages"][0]["content"][1]["source"]["data"].as_str(), Some(img_b64));
     }
 }

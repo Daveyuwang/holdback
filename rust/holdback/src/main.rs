@@ -6,6 +6,7 @@ mod native;
 mod precision;
 mod protocols;
 mod server;
+mod service;
 mod setup;
 mod student;
 mod vault;
@@ -20,8 +21,18 @@ const USAGE: &str = "holdback: keeps personal data and secrets on this machine
 
 usage:
   holdback serve [--port N]                      start the proxy (default 127.0.0.1:8787); status page at /_holdback
-  holdback run claude [--upstream NAME] [args]   start the proxy if needed, then Claude Code pointed at it
-  holdback run codex  [--upstream NAME] [args]   same for Codex, through a \"holdback\" model provider
+  holdback run claude   [--upstream NAME] [args] start the proxy if needed, then Claude Code pointed at it
+  holdback run codex    [--upstream NAME] [args] same for Codex, through a \"holdback\" model provider
+  holdback run opencode [--port N] [args]        same for OpenCode (standalone, routing anthropic/openai/deepseek)
+  holdback run dsh      [--upstream NAME] [args] same for DeepSeek Harness (DEEPSEEK_BASE_URL)
+  holdback init [--harness NAME]... [--proxy] [--port N] [--no-service] [--dry-run] [--json]
+                                                 register holdback with installed harnesses (claude, codex, opencode,
+                                                 dsh, antigravity, generic) and install its background service
+  holdback setup <harness> [--proxy] [--port N] [--no-service] [--dry-run] [--json]
+                                                 configure one harness (alias for `holdback init --harness <harness>`)
+  holdback service <install|uninstall|status> [--port N] [--dry-run] [--json]
+                                                 manage the background `holdback serve` service (launchd / systemd)
+  holdback doctor [--port N] [--json]            check the installation, proxy, service and harness configs
   holdback status [--port N]                     what the running proxy has replaced so far
   holdback review [--port N] [--masked]          each replaced value with its context; prints the real values,
                                                  or with --masked only their shape, which is safe to share
@@ -31,9 +42,6 @@ usage:
                                                  drop retired or old entries from the saved placeholder map
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
   holdback hook                                  answer one Claude Code hook event from standard input (hook mode)
-  holdback setup claude [--proxy]                install the Claude Code plugin and switch holdback on for every
-                                                 session; --proxy also routes terminal sessions through the proxy
-  holdback doctor                                check the installation and say how to fix what is wrong
   holdback --version
 
 upstreams: anthropic, openai, deepseek, deepseek-anthropic, plus HOLDBACK_UPSTREAMS=\"name=https://host/base,...\"
@@ -251,11 +259,48 @@ async fn run(agent: &str, args: &[String]) -> Result<i32> {
             let up = upstream.unwrap_or_else(|| "openai".into());
             let key_env = std::env::var("HOLDBACK_KEY_ENV").unwrap_or_else(|_| "OPENAI_API_KEY".into());
             let provider = format!("model_providers.holdback={{name=\"holdback\",base_url=\"{base}/{up}/v1\",env_key=\"{key_env}\",wire_api=\"responses\"}}");
-            let mut cmd = vec!["codex".to_string(), "-c".into(), "model_provider=holdback".into(), "-c".into(), provider];
+            let bin = setup::find_codex_bin()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "codex".into());
+            let mut cmd = vec![bin, "-c".into(), "model_provider=holdback".into(), "-c".into(), provider];
             cmd.extend(rest);
             (cmd, vec![])
         }
-        other => bail!("unknown agent '{other}' (claude or codex)"),
+        "opencode" => {
+            let mut cfg = std::env::var("OPENCODE_CONFIG_CONTENT")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let providers = cfg
+                .as_object_mut()
+                .unwrap()
+                .entry("providers")
+                .or_insert_with(|| json!({}));
+            if let Some(map) = providers.as_object_mut() {
+                for (prov, suffix) in [("anthropic", "/anthropic/v1"), ("openai", "/openai/v1"), ("deepseek", "/deepseek/v1")] {
+                    let entry = map.entry(prov).or_insert_with(|| json!({}));
+                    if let Some(obj) = entry.as_object_mut() {
+                        let settings = obj.entry("settings").or_insert_with(|| json!({}));
+                        if let Some(sobj) = settings.as_object_mut() {
+                            sobj.insert("baseURL".into(), json!(format!("{base}{suffix}")));
+                        }
+                    }
+                }
+            }
+            let has_server_flag = rest.iter().any(|a| a == "--standalone" || a == "--server" || a.starts_with("--server="));
+            let mut cmd = vec!["opencode".to_string()];
+            if !has_server_flag {
+                cmd.push("--standalone".into());
+            }
+            cmd.extend(rest);
+            (cmd, vec![("OPENCODE_CONFIG_CONTENT".into(), cfg.to_string())])
+        }
+        "dsh" => {
+            let up = upstream.unwrap_or_else(|| "deepseek-anthropic".into());
+            (std::iter::once("dsh".to_string()).chain(rest).collect(), vec![("DEEPSEEK_BASE_URL".into(), format!("{base}/{up}"))])
+        }
+        other => bail!("unknown agent '{other}' (expected: claude, codex, opencode, or dsh)"),
     };
     eprintln!("holdback: {agent} -> {base} (status: {base}/_holdback)");
     let status = Command::new(&cmd[0]).args(&cmd[1..]).envs(env).status().with_context(|| format!("`{}` is not on PATH", cmd[0]))?;
@@ -298,6 +343,40 @@ async fn spans(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<setup::InitOptions> {
+    let (port, _, rest) = take_options(args);
+    let mut harnesses = vec![];
+    if let Some(h) = preset_harness {
+        harnesses.push(h.to_string());
+    }
+    let (mut proxy, mut install_service, mut dry_run, mut as_json) = (false, true, false, false);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--proxy" => proxy = true,
+            "--no-service" => install_service = false,
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            "--harness" => {
+                let raw = it.next().context("--harness needs a name (claude, codex, opencode, dsh, antigravity, generic)")?;
+                harnesses.extend(raw.split(',').filter(|s| !s.is_empty()).map(String::from));
+            }
+            _ if a.starts_with("--harness=") => {
+                harnesses.extend(a[10..].split(',').filter(|s| !s.is_empty()).map(String::from));
+            }
+            other => bail!("unknown init option {other:?} (use --harness NAME, --proxy, --port N, --no-service, --dry-run, --json)"),
+        }
+    }
+    Ok(setup::InitOptions {
+        harnesses,
+        port,
+        proxy,
+        install_service,
+        dry_run,
+        as_json,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -316,11 +395,20 @@ async fn main() -> Result<()> {
             review(port, rest.iter().any(|a| a == "--masked")).await
         }
         Some("hook") => hook(take_options(&args[1..]).0).await,
-        Some("doctor") => setup::doctor(take_options(&args[1..]).0).await,
-        Some("setup") if args.get(1).map(String::as_str) == Some("claude") => {
-            let (port, _, rest) = take_options(&args[2..]);
-            setup::setup_claude(rest.iter().any(|a| a == "--proxy"), port)
+        Some("doctor") => {
+            let (port, _, rest) = take_options(&args[1..]);
+            setup::doctor(port, rest.iter().any(|a| a == "--json")).await
         }
+        Some("init") => setup::init(parse_init_options(&args[1..], None)?).await,
+        Some("service") => service::cmd(&args[1..]).await,
+        Some("setup") => match args.get(1).map(String::as_str) {
+            Some("claude") => {
+                let opts = parse_init_options(&args[2..], Some("claude"))?;
+                setup::setup_claude(opts.proxy, opts.port, opts.install_service, opts.dry_run, opts.as_json).await
+            }
+            Some(harness) if !harness.starts_with('-') => setup::init(parse_init_options(&args[2..], Some(harness))?).await,
+            _ => setup::init(parse_init_options(&args[1..], None)?).await,
+        },
         Some("--version" | "-V") => {
             println!("holdback {}", setup::VERSION);
             Ok(())

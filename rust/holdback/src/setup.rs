@@ -1,38 +1,288 @@
-//! `holdback doctor` and `holdback setup claude`: find out why a session is not protected, and switch
-//! protection on without editing files by hand.
-use anyhow::{Context, Result, bail};
+//! Multi-harness setup (`holdback init`, `holdback setup`) and diagnostics (`holdback doctor`).
+//!
+//! Each harness adapter preserves existing user configuration safely: it resolves symlinks, saves a
+//! timestamped backup before editing, writes atomically with original file permissions (or 0600 for
+//! Codex), never writes API keys, and refuses to overwrite a non-holdback custom gateway URL.
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The oldest plugin whose hooks this binary answers. Older ones have no hook mode.
+/// The oldest Claude Code plugin whose hooks this binary answers.
 const MIN_PLUGIN: &str = "0.3.0";
 /// Where Claude Code finds the plugin. HOLDBACK_MARKETPLACE overrides it, for a local checkout.
 const MARKETPLACE: &str = "Daveyuwang/holdback";
 
-fn home() -> PathBuf {
+pub const HARNESSES: &[&str] = &["claude", "codex", "opencode", "dsh", "antigravity", "generic"];
+
+const CODEX_APP_BINS: &[&str] = &[
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "/Applications/Codex.app/Contents/Resources/codex",
+];
+
+const CLAUDE_EXTRA_BINS: &[&str] = &["/opt/homebrew/bin/claude"];
+
+pub(crate) fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
-fn claude_dir() -> PathBuf {
-    std::env::var("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|_| home().join(".claude"))
+pub(crate) fn which(name: &str, extras: &[&str]) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(name);
+            if is_executable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    for &extra in extras {
+        let cand = PathBuf::from(extra);
+        if is_executable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn find_codex_bin() -> Option<PathBuf> {
+    which("codex", CODEX_APP_BINS)
+}
+
+/// Write `content` to `path` atomically, creating a timestamped backup if the target exists and
+/// differs. Follows symlinks so dotfile links stay intact, and keeps existing permissions (or uses
+/// `default_mode` for new files). Returns `Ok(true)` if the file changed.
+pub(crate) fn safe_write(path: &Path, content: &str, default_mode: u32) -> Result<bool> {
+    if path.exists() && std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    let target = resolve_symlink_target(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existed = target.exists();
+    if existed {
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+        let backup = path.with_file_name(format!("{name}.before-holdback-{ts}"));
+        std::fs::copy(&target, &backup)?;
+    }
+    let tmp_name = format!(
+        ".{}.holdback-tmp-{}",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        std::process::id()
+    );
+    let tmp = target.with_file_name(tmp_name);
+    std::fs::write(&tmp, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = if existed {
+            std::fs::metadata(&target)?.permissions()
+        } else {
+            std::fs::Permissions::from_mode(default_mode)
+        };
+        std::fs::set_permissions(&tmp, perms)?;
+    }
+    #[cfg(not(unix))]
+    let _ = default_mode;
+    std::fs::rename(&tmp, &target)?;
+    Ok(true)
+}
+
+fn resolve_symlink_target(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::read_link(&cur) {
+            Ok(link) => {
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    cur
+}
+
+/// Environment paths for harness detection and config reading. Parameterized so tests never touch
+/// the user's real home directory or mutate global process env vars.
+#[derive(Debug, Clone)]
+pub struct Env {
+    pub cwd: PathBuf,
+    pub claude_dir: PathBuf,
+    pub codex_dir: PathBuf,
+    pub opencode_dir: PathBuf,
+    pub dsh_dir: PathBuf,
+    pub claude_bin: Option<PathBuf>,
+    pub codex_bin: Option<PathBuf>,
+    pub opencode_bin: Option<PathBuf>,
+    pub dsh_bin: Option<PathBuf>,
+    pub antigravity_present: bool,
+}
+
+impl Env {
+    pub fn from_system() -> Result<Self> {
+        let home = home_dir();
+        let cwd = std::env::current_dir()?;
+        let claude_dir = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+        let codex_dir = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+        let opencode_dir = env_path("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("opencode");
+        let dsh_dir = env_path("DSH_HOME").unwrap_or_else(|| home.join(".dsh"));
+        let local_claude = home.join(".local/bin/claude");
+        let local_claude_str = local_claude.to_string_lossy().into_owned();
+        let mut claude_extras: Vec<&str> = CLAUDE_EXTRA_BINS.to_vec();
+        claude_extras.push(&local_claude_str);
+        let claude_bin = which("claude", &claude_extras);
+        let codex_bin = find_codex_bin();
+        let opencode_bin = which("opencode", &[]);
+        let dsh_bin = which("dsh", &[]);
+        let antigravity_present = Path::new("/Applications/Antigravity.app").exists()
+            || which("agy", &[]).is_some()
+            || home.join(".gemini/antigravity").is_dir()
+            || home.join(".gemini/config").is_dir();
+        Ok(Self {
+            cwd,
+            claude_dir,
+            codex_dir,
+            opencode_dir,
+            dsh_dir,
+            claude_bin,
+            codex_bin,
+            opencode_bin,
+            dsh_bin,
+            antigravity_present,
+        })
+    }
+
+    pub fn detected(&self) -> Vec<&'static str> {
+        let mut out = vec![];
+        if self.claude_bin.is_some() || self.claude_dir.is_dir() {
+            out.push("claude");
+        }
+        if self.codex_bin.is_some() || self.codex_dir.is_dir() {
+            out.push("codex");
+        }
+        if self.opencode_bin.is_some() || self.opencode_dir.is_dir() {
+            out.push("opencode");
+        }
+        if self.dsh_bin.is_some() || self.dsh_dir.is_dir() {
+            out.push("dsh");
+        }
+        if self.antigravity_present {
+            out.push("antigravity");
+        }
+        out
+    }
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn read_json(path: &Path) -> Value {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
 }
 
-/// Standard output of `claude <args>`, or None when the command is missing or fails.
-fn claude(args: &[&str]) -> Option<String> {
-    let out = Command::new("claude").args(args).env_remove("CLAUDECODE").output().ok()?;
+/// If `url` points at a local holdback proxy (`http://127.0.0.1:<port>/...` or
+/// `http://localhost:<port>/...`), return `(port, rest_path)` where `rest_path` starts with `/`.
+fn parse_holdback_url(url: &str) -> Option<(u16, &str)> {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"))?;
+    let (port_str, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let port: u16 = port_str.parse().ok()?;
+    Some((port, tail.trim_end_matches('/')))
+}
+
+fn is_holdback_suffix(url: &str, suffix: &str) -> Option<u16> {
+    let (port, tail) = parse_holdback_url(url)?;
+    (tail == suffix.trim_end_matches('/')).then_some(port)
+}
+
+#[derive(Debug, Clone)]
+pub struct HarnessPlan {
+    pub harness: String,
+    pub status: String,
+    pub changed: Vec<String>,
+    pub notes: Vec<String>,
+    pub needs_proxy: bool,
+}
+
+impl HarnessPlan {
+    fn new(harness: &str) -> Self {
+        Self {
+            harness: harness.into(),
+            status: "already".into(),
+            changed: vec![],
+            notes: vec![],
+            needs_proxy: false,
+        }
+    }
+
+    fn to_json(&self, dry_run: bool) -> Value {
+        let status = if dry_run {
+            match self.status.as_str() {
+                "added" => "would add",
+                "updated" => "would update",
+                other => other,
+            }
+        } else {
+            self.status.as_str()
+        };
+        json!({
+            "harness": self.harness,
+            "status": status,
+            "changed": self.changed,
+            "notes": self.notes,
+        })
+    }
+}
+
+/// Run `claude <args>` and return stdout on success.
+fn run_claude(bin: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new(bin).args(args).env_remove("CLAUDECODE").output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The holdback plugin as Claude Code lists it: one entry per place it is installed.
-fn plugins() -> Vec<Value> {
-    let listed: Value = claude(&["plugin", "list", "--json"]).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    listed.as_array().into_iter().flatten().filter(|p| p["id"].as_str().is_some_and(|id| id.starts_with("holdback@"))).cloned().collect()
+fn claude_plugins(bin: &Path) -> Vec<Value> {
+    let listed: Value = run_claude(bin, &["plugin", "list", "--json"])
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["id"].as_str().is_some_and(|id| id.starts_with("holdback@")))
+        .cloned()
+        .collect()
 }
 
 fn older(version: &str, than: &str) -> bool {
@@ -40,74 +290,1286 @@ fn older(version: &str, than: &str) -> bool {
     parts(version) < parts(than)
 }
 
-/// doctor: what holdback needs, one line each, with the fix where something is wrong. Fails when a line
-/// needs fixing, so a script can rely on it.
-pub async fn doctor(port: u16) -> Result<()> {
-    let mut broken = false;
-    let mut say = |mark: &str, text: String| {
-        broken |= mark == "FIX";
-        println!("{mark:4} {text}");
+fn init_claude(env: &Env, port: u16, proxy: bool, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = HarnessPlan::new("claude");
+    let mut changed_any = false;
+    let mut added_any = false;
+
+    if let Some(bin) = &env.claude_bin {
+        let installed = claude_plugins(bin);
+        if !installed.iter().any(|pl| pl["scope"] == "user") {
+            p.changed.push("claude plugin install holdback@holdback".into());
+            added_any = true;
+            if !dry_run {
+                let source = std::env::var("HOLDBACK_MARKETPLACE").unwrap_or_else(|_| MARKETPLACE.into());
+                let _ = run_claude(bin, &["plugin", "marketplace", "add", &source]);
+                if run_claude(bin, &["plugin", "install", "holdback@holdback"]).is_none() {
+                    p.status = "failed".into();
+                    p.notes.push("`claude plugin install holdback@holdback` failed; run it yourself to see why".into());
+                    return Ok(p);
+                }
+            }
+            changed_any = true;
+        }
+    } else {
+        p.notes.push("the claude command was not found on PATH; install the plugin inside Claude Code with `/plugin marketplace add Daveyuwang/holdback` and `/plugin install holdback@holdback`".into());
+    }
+
+    let path = env.claude_dir.join("settings.json");
+    let mut settings = if path.exists() {
+        let raw = std::fs::read_to_string(&path)?;
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(m)) => Value::Object(m),
+            _ => {
+                p.status = "manual".into();
+                p.notes.push(format!("{} is not a JSON object; fix it and run `holdback init --harness claude` again", path.display()));
+                return Ok(p);
+            }
+        }
+    } else {
+        json!({})
     };
+
+    let mut file_dirty = false;
+    let env_obj = settings
+        .as_object_mut()
+        .unwrap()
+        .entry("env")
+        .or_insert_with(|| json!({}));
+    if !env_obj.is_object() {
+        p.status = "manual".into();
+        p.notes.push(format!("env in {} is not a JSON object; add HOLDBACK_HOOKS=1 by hand", path.display()));
+        return Ok(p);
+    }
+    let env_map = env_obj.as_object_mut().unwrap();
+    if env_map.get("HOLDBACK_HOOKS").and_then(Value::as_str) != Some("1") {
+        env_map.insert("HOLDBACK_HOOKS".into(), json!("1"));
+        file_dirty = true;
+        added_any = true;
+    }
+
+    let expected_url = format!("http://127.0.0.1:{port}/anthropic");
+    if proxy {
+        let cur_url = env_map.get("ANTHROPIC_BASE_URL").and_then(Value::as_str).map(String::from);
+        match cur_url.as_deref() {
+            None | Some("") => {
+                env_map.insert("ANTHROPIC_BASE_URL".into(), json!(expected_url));
+                file_dirty = true;
+                added_any = true;
+                p.needs_proxy = true;
+            }
+            Some(cur) if cur == expected_url => {
+                p.needs_proxy = true;
+            }
+            Some(cur) if is_holdback_suffix(cur, "/anthropic").is_some() => {
+                env_map.insert("ANTHROPIC_BASE_URL".into(), json!(expected_url));
+                file_dirty = true;
+                p.needs_proxy = true;
+                p.notes.push(format!("updated ANTHROPIC_BASE_URL from {cur} to {expected_url}"));
+            }
+            Some(cur) if parse_holdback_url(cur).is_some_and(|(pt, _)| pt == port) => {
+                p.needs_proxy = true;
+                p.notes.push(format!("kept existing holdback ANTHROPIC_BASE_URL ({cur})"));
+            }
+            Some(cur) => {
+                p.notes.push(format!("kept existing custom ANTHROPIC_BASE_URL ({cur}); route it via HOLDBACK_UPSTREAMS if you want proxy mode on top of it"));
+            }
+        }
+    } else if env_map
+        .get("ANTHROPIC_BASE_URL")
+        .and_then(Value::as_str)
+        .is_some_and(|u| parse_holdback_url(u).is_some())
+    {
+        p.needs_proxy = true;
+    }
+
+    if file_dirty {
+        p.changed.push(path.display().to_string());
+        if !dry_run {
+            safe_write(&path, &(serde_json::to_string_pretty(&settings)? + "\n"), 0o644)?;
+        }
+        changed_any = true;
+    }
+
+    if changed_any {
+        p.status = if added_any { "added" } else { "updated" }.into();
+    } else if env.claude_bin.is_none() {
+        p.status = "manual".into();
+    } else {
+        p.status = "already".into();
+    }
+
+    if p.status != "manual" {
+        p.notes.push(format!(
+            "new Claude Code sessions use hook mode{}; `holdback run claude` always uses proxy mode",
+            if proxy { " (desktop) and proxy mode (terminal)" } else { " (pass --proxy to also route terminal sessions through the proxy)" }
+        ));
+    }
+    Ok(p)
+}
+
+/// Find the byte span `[start, end)` of a TOML table header line through the next table header.
+fn toml_section_span(text: &str, header: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(s) = start {
+            if trimmed.starts_with('[') {
+                return Some((s, offset));
+            }
+        } else if trimmed == header {
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    start.map(|s| (s, text.len()))
+}
+
+/// Insert a top-level TOML key/value before the first `[table]` header so it remains root-scoped.
+fn insert_toml_top_level(text: &str, line: &str) -> String {
+    let mut offset = 0;
+    for ln in text.split_inclusive('\n') {
+        if ln.trim_start().starts_with('[') {
+            let mut out = String::with_capacity(text.len() + line.len() + 2);
+            out.push_str(&text[..offset]);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+            out.push('\n');
+            if !out.ends_with("\n\n") && offset > 0 {
+                out.push('\n');
+            }
+            out.push_str(&text[offset..]);
+            return out;
+        }
+        offset += ln.len();
+    }
+    if text.is_empty() {
+        format!("{line}\n")
+    } else if text.ends_with('\n') {
+        format!("{text}{line}\n")
+    } else {
+        format!("{text}\n{line}\n")
+    }
+}
+
+/// Replace a top-level `key = ...` line before the first `[table]` header.
+fn replace_toml_top_level(text: &str, key: &str, replacement: &str) -> Option<String> {
+    let mut offset = 0;
+    for ln in text.split_inclusive('\n') {
+        let trimmed = ln.trim_start();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if !trimmed.starts_with('#')
+            && let Some((lhs, _)) = trimmed.split_once('=')
+            && lhs.trim() == key
+        {
+            let mut out = String::with_capacity(text.len() + replacement.len());
+            out.push_str(&text[..offset]);
+            out.push_str(replacement);
+            out.push('\n');
+            out.push_str(&text[offset + ln.len()..]);
+            return Some(out);
+        }
+        offset += ln.len();
+    }
+    None
+}
+
+fn replace_toml_section_key(section: &str, key: &str, replacement: &str) -> Option<String> {
+    let mut out = String::with_capacity(section.len() + replacement.len());
+    let mut replaced = false;
+    for ln in section.split_inclusive('\n') {
+        let trimmed = ln.trim_start();
+        if !replaced
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('[')
+            && let Some((lhs, _)) = trimmed.split_once('=')
+            && lhs.trim() == key
+        {
+            out.push_str(replacement);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(ln);
+        }
+    }
+    replaced.then_some(out)
+}
+
+fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = HarnessPlan::new("codex");
+    let path = env.codex_dir.join("config.toml");
+    let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
+    let parsed: toml::Table = match toml::from_str(&text) {
+        Ok(t) => t,
+        Err(e) => {
+            p.status = "manual".into();
+            p.notes.push(format!("{} is not valid TOML ({e}); configure [model_providers.holdback] by hand", path.display()));
+            return Ok(p);
+        }
+    };
+
+    let expected_url = format!("http://127.0.0.1:{port}/openai/v1");
+    let existing_provider = parsed.get("model_provider").and_then(toml::Value::as_str);
+    let existing_hb = parsed
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .and_then(|m| m.get("holdback"))
+        .and_then(toml::Value::as_table);
+
+    let block = format!(
+        "\n[model_providers.holdback]\nname = \"holdback\"\nbase_url = \"{expected_url}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+    );
+
+    // If user explicitly configured a non-holdback, non-openai custom provider, do not overwrite it.
+    if let Some(other) = existing_provider
+        && other != "holdback"
+        && other != "openai"
+    {
+        p.status = "manual".into();
+        p.notes.push(format!(
+            "{} sets model_provider = \"{other}\"; holdback left it unchanged. To route \"{other}\" through holdback, add it to HOLDBACK_UPSTREAMS and run `holdback run codex --upstream <name>`",
+            path.display()
+        ));
+        return Ok(p);
+    }
+
+    let mut new_text = text.clone();
+    let mut dirty = false;
+    let mut added = false;
+
+    if let Some(hb) = existing_hb {
+        let cur_url = hb.get("base_url").and_then(toml::Value::as_str).unwrap_or("");
+        if cur_url == expected_url {
+            // already pointing at expected URL
+        } else if is_holdback_suffix(cur_url, "/openai/v1").is_some() {
+            let Some((a, b)) = toml_section_span(&new_text, "[model_providers.holdback]") else {
+                p.status = "manual".into();
+                p.notes.push(format!("update base_url to \"{expected_url}\" under [model_providers.holdback] in {}", path.display()));
+                return Ok(p);
+            };
+            let Some(updated_sec) = replace_toml_section_key(&new_text[a..b], "base_url", &format!("base_url = \"{expected_url}\"")) else {
+                p.status = "manual".into();
+                p.notes.push(format!("update base_url to \"{expected_url}\" under [model_providers.holdback] in {}", path.display()));
+                return Ok(p);
+            };
+            new_text = format!("{}{}{}", &new_text[..a], updated_sec, &new_text[b..]);
+            dirty = true;
+            p.notes.push(format!("updated [model_providers.holdback].base_url from {cur_url} to {expected_url}"));
+        } else if parse_holdback_url(cur_url).is_some_and(|(pt, _)| pt == port) {
+            p.notes.push(format!("kept existing holdback upstream ({cur_url})"));
+        } else {
+            p.status = "manual".into();
+            p.notes.push(format!(
+                "[model_providers.holdback] in {} already sets a custom base_url ({cur_url}); left unchanged",
+                path.display()
+            ));
+            return Ok(p);
+        }
+    } else {
+        if !new_text.is_empty() && !new_text.ends_with('\n') {
+            new_text.push('\n');
+        }
+        new_text.push_str(&block);
+        dirty = true;
+        added = true;
+    }
+
+    match existing_provider {
+        Some("holdback") => {}
+        Some("openai") => {
+            if let Some(replaced) = replace_toml_top_level(&new_text, "model_provider", "model_provider = \"holdback\"") {
+                new_text = replaced;
+                dirty = true;
+            } else {
+                p.status = "manual".into();
+                p.notes.push(format!("set model_provider = \"holdback\" at top level in {}", path.display()));
+                return Ok(p);
+            }
+        }
+        None => {
+            new_text = insert_toml_top_level(&new_text, "model_provider = \"holdback\"");
+            dirty = true;
+            added = true;
+        }
+        Some(_) => unreachable!(),
+    }
+
+    if dirty {
+        let verified: toml::Table = match toml::from_str(&new_text) {
+            Ok(t) => t,
+            Err(_) => {
+                p.status = "manual".into();
+                p.notes.push(format!(
+                    "{} sets model_providers inline or uses syntax init cannot extend automatically; add model_provider = \"holdback\" and:{block}",
+                    path.display()
+                ));
+                return Ok(p);
+            }
+        };
+        let ok_prov = verified.get("model_provider").and_then(toml::Value::as_str) == Some("holdback");
+        let ok_url = verified
+            .get("model_providers")
+            .and_then(toml::Value::as_table)
+            .and_then(|m| m.get("holdback"))
+            .and_then(toml::Value::as_table)
+            .and_then(|h| h.get("base_url"))
+            .and_then(toml::Value::as_str)
+            .is_some_and(|u| parse_holdback_url(u).is_some_and(|(pt, _)| pt == port));
+        if !ok_prov || !ok_url {
+            p.status = "manual".into();
+            p.notes.push(format!("could not verify TOML rewrite for {}; add [model_providers.holdback] by hand:{block}", path.display()));
+            return Ok(p);
+        }
+        p.changed.push(path.display().to_string());
+        if !dry_run {
+            safe_write(&path, &new_text, 0o600)?;
+        }
+        p.status = if added { "added" } else { "updated" }.into();
+    } else {
+        p.status = "already".into();
+    }
+
+    p.needs_proxy = true;
+    p.notes.push("new Codex sessions route Responses API calls through holdback using OPENAI_API_KEY (custom model_providers do not wrap ChatGPT OAuth subscription login; Codex hooks do not support tool-output redaction)".into());
+    Ok(p)
+}
+
+const OPENCODE_PROVIDERS: &[(&str, &str)] = &[
+    ("anthropic", "/anthropic/v1"),
+    ("openai", "/openai/v1"),
+    ("deepseek", "/deepseek/v1"),
+];
+
+fn init_opencode(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = HarnessPlan::new("opencode");
+    let path = env.opencode_dir.join("opencode.json");
+    let jsonc = env.opencode_dir.join("opencode.jsonc");
+    let snippet = json!({
+        "providers": {
+            "anthropic": {"settings": {"baseURL": format!("http://127.0.0.1:{port}/anthropic/v1")}},
+            "openai": {"settings": {"baseURL": format!("http://127.0.0.1:{port}/openai/v1")}},
+            "deepseek": {"settings": {"baseURL": format!("http://127.0.0.1:{port}/deepseek/v1")}},
+        }
+    });
+
+    if !path.exists() && jsonc.exists() {
+        p.status = "manual".into();
+        p.notes.push(format!(
+            "{} may hold comments, which init does not rewrite; add: {}",
+            jsonc.display(),
+            snippet
+        ));
+        return Ok(p);
+    }
+
+    let mut cfg = if path.exists() {
+        let raw = std::fs::read_to_string(&path)?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(m)) => Value::Object(m),
+                _ => {
+                    p.status = "manual".into();
+                    p.notes.push(format!("{} is not plain JSON; add: {}", path.display(), snippet));
+                    return Ok(p);
+                }
+            }
+        }
+    } else {
+        json!({})
+    };
+
+    let v1_style = cfg.get("provider").is_some_and(Value::is_object) && cfg.get("providers").is_none();
+    let root_key = if v1_style { "provider" } else { "providers" };
+    let sub_key = if v1_style { "options" } else { "settings" };
+
+    let root = cfg
+        .as_object_mut()
+        .unwrap()
+        .entry(root_key)
+        .or_insert_with(|| json!({}));
+    if !root.is_object() {
+        p.status = "manual".into();
+        p.notes.push(format!("{root_key} in {} is not a JSON object; add: {}", path.display(), snippet));
+        return Ok(p);
+    }
+    let root_map = root.as_object_mut().unwrap();
+
+    let mut added = false;
+    let mut updated = false;
+    let mut protected_any = false;
+
+    for &(prov, suffix) in OPENCODE_PROVIDERS {
+        let target = format!("http://127.0.0.1:{port}{suffix}");
+        let cur = root_map
+            .get(prov)
+            .and_then(|v| v.get(sub_key))
+            .and_then(|v| v.get("baseURL"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        match cur.as_deref() {
+            None | Some("") => {
+                let entry = root_map.entry(prov).or_insert_with(|| json!({}));
+                if !entry.is_object() {
+                    p.notes.push(format!("skipped {prov}: existing entry is not a JSON object"));
+                    continue;
+                }
+                let sub = entry.as_object_mut().unwrap().entry(sub_key).or_insert_with(|| json!({}));
+                if !sub.is_object() {
+                    p.notes.push(format!("skipped {prov}.{sub_key}: existing entry is not a JSON object"));
+                    continue;
+                }
+                sub.as_object_mut().unwrap().insert("baseURL".into(), json!(target));
+                added = true;
+                protected_any = true;
+            }
+            Some(existing) if existing == target => {
+                protected_any = true;
+            }
+            Some(existing) if is_holdback_suffix(existing, suffix).is_some() => {
+                root_map[prov][sub_key]["baseURL"] = json!(target);
+                updated = true;
+                protected_any = true;
+                p.notes.push(format!("updated {prov} baseURL from {existing} to {target}"));
+            }
+            Some(existing) if parse_holdback_url(existing).is_some_and(|(pt, _)| pt == port) => {
+                protected_any = true;
+                p.notes.push(format!("kept existing holdback baseURL for {prov} ({existing})"));
+            }
+            Some(existing) => {
+                p.notes.push(format!("kept existing custom baseURL for {prov} ({existing}); route it via HOLDBACK_UPSTREAMS if you want holdback in front of it"));
+            }
+        }
+    }
+
+    if added || updated {
+        p.changed.push(path.display().to_string());
+        if !dry_run {
+            safe_write(&path, &(serde_json::to_string_pretty(&cfg)? + "\n"), 0o644)?;
+        }
+        p.status = if added { "added" } else { "updated" }.into();
+    } else if protected_any {
+        p.status = "already".into();
+    } else {
+        p.status = "manual".into();
+    }
+
+    p.needs_proxy = protected_any;
+    if protected_any {
+        p.notes.push("if OpenCode's background service is already running, restart it (`opencode service restart`) or run `holdback run opencode` (`--standalone`)".into());
+    }
+    Ok(p)
+}
+
+fn yaml_unquote(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        if s.starts_with('"')
+            && let Ok(parsed) = serde_json::from_str::<String>(s)
+        {
+            return parsed;
+        }
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
+}
+
+/// Find the byte span `[start, end)` of the top-level YAML list item with `id: llm-deepseek`.
+fn dsh_deepseek_block(text: &str) -> Option<(usize, usize)> {
+    let mut starts = vec![];
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("- ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(text.len());
+        let block = &text[start..end];
+        let is_target = block.lines().any(|ln| {
+            let indent = ln.len() - ln.trim_start().len();
+            if indent > 2 {
+                return false;
+            }
+            let trimmed = ln.trim().trim_start_matches("- ").trim();
+            trimmed
+                .strip_prefix("id:")
+                .is_some_and(|rhs| yaml_unquote(rhs.split('#').next().unwrap_or("")) == "llm-deepseek")
+        });
+        if is_target {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn dsh_parse_base_url(block: &str) -> Option<String> {
+    for ln in block.lines() {
+        let trimmed = ln.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rhs) = trimmed.strip_prefix("baseURL:") {
+            let val = rhs.split('#').next().unwrap_or("").trim();
+            if !val.is_empty() {
+                return Some(yaml_unquote(val));
+            }
+        }
+    }
+    None
+}
+
+fn dsh_replace_base_url(block: &str, new_url: &str) -> Option<String> {
+    let mut out = String::with_capacity(block.len() + new_url.len());
+    let mut replaced = false;
+    for ln in block.split_inclusive('\n') {
+        let indent = ln.len() - ln.trim_start().len();
+        let trimmed = ln[indent..].trim();
+        if !replaced && !trimmed.starts_with('#') && trimmed.starts_with("baseURL:") {
+            out.push_str(&ln[..indent]);
+            out.push_str(&format!("baseURL: {}\n", json!(new_url)));
+            replaced = true;
+        } else {
+            out.push_str(ln);
+        }
+    }
+    replaced.then_some(out)
+}
+
+fn init_dsh(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = HarnessPlan::new("dsh");
+    let path = env.dsh_dir.join("cordis.patch.yml");
+    let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
+    let expected = format!("http://127.0.0.1:{port}/deepseek-anthropic");
+    let entry = format!("- id: llm-deepseek\n  config:\n    baseURL: {}\n", json!(expected));
+
+    if let Some((a, b)) = dsh_deepseek_block(&text) {
+        let block = &text[a..b];
+        match dsh_parse_base_url(block).as_deref() {
+            Some(cur) if cur == expected => {
+                p.status = "already".into();
+                p.needs_proxy = true;
+            }
+            Some(cur) if is_holdback_suffix(cur, "/deepseek-anthropic").is_some() => {
+                if let Some(rep) = dsh_replace_base_url(block, &expected) {
+                    let new_text = format!("{}{}{}", &text[..a], rep, &text[b..]);
+                    p.changed.push(path.display().to_string());
+                    if !dry_run {
+                        safe_write(&path, &new_text, 0o644)?;
+                    }
+                    p.status = "updated".into();
+                    p.needs_proxy = true;
+                    p.notes.push(format!("updated llm-deepseek baseURL from {cur} to {expected}"));
+                } else {
+                    p.status = "manual".into();
+                    p.notes.push(format!("set baseURL: {expected} under id: llm-deepseek in {}", path.display()));
+                }
+            }
+            Some(cur) if parse_holdback_url(cur).is_some_and(|(pt, _)| pt == port) => {
+                p.status = "already".into();
+                p.needs_proxy = true;
+                p.notes.push(format!("kept existing holdback baseURL ({cur})"));
+            }
+            Some(cur) => {
+                p.status = "manual".into();
+                p.notes.push(format!(
+                    "id: llm-deepseek in {} already sets a custom baseURL ({cur}); left unchanged",
+                    path.display()
+                ));
+                return Ok(p);
+            }
+            None => {
+                p.status = "manual".into();
+                p.notes.push(format!(
+                    "id: llm-deepseek already exists in {} without a baseURL field; add `baseURL: {}` under its config",
+                    path.display(),
+                    json!(expected)
+                ));
+                return Ok(p);
+            }
+        }
+    } else {
+        let body: Vec<&str> = text
+            .lines()
+            .filter(|ln| !ln.trim().is_empty() && !ln.trim_start().starts_with('#'))
+            .collect();
+        let new_text = if body.is_empty() || (body.len() == 1 && body[0].trim() == "[]") {
+            let comments: String = text
+                .lines()
+                .filter(|ln| ln.trim_start().starts_with('#'))
+                .map(|ln| format!("{ln}\n"))
+                .collect();
+            format!("{comments}{entry}")
+        } else if body[0].starts_with("- ") {
+            if text.ends_with('\n') {
+                format!("{text}{entry}")
+            } else {
+                format!("{text}\n{entry}")
+            }
+        } else {
+            p.status = "manual".into();
+            p.notes.push(format!("{} is not a YAML block list init can append to; add by hand:\n{entry}", path.display()));
+            return Ok(p);
+        };
+        p.changed.push(path.display().to_string());
+        if !dry_run {
+            safe_write(&path, &new_text, 0o644)?;
+        }
+        p.status = "added".into();
+        p.needs_proxy = true;
+    }
+
+    p.notes.push("every dsh profile (tui, web, headless, desktop) routes deepseek-official (API key) through holdback; deepseek-account OAuth login refuses non-official origins".into());
+    Ok(p)
+}
+
+fn init_antigravity() -> HarnessPlan {
+    let mut p = HarnessPlan::new("antigravity");
+    p.status = "unsupported".into();
+    p.notes.push("Antigravity cannot route LLM requests through a custom base URL proxy and its PostToolUse hook cannot rewrite tool output; holdback cannot redact Antigravity sessions yet".into());
+    p
+}
+
+fn init_generic(port: u16) -> HarnessPlan {
+    let mut p = HarnessPlan::new("generic");
+    p.status = "manual".into();
+    p.notes.push(format!(
+        "point any Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses client at http://127.0.0.1:{port}/<upstream> (anthropic, openai, deepseek, deepseek-anthropic; add custom upstreams with HOLDBACK_UPSTREAMS=\"name=https://host/base\")"
+    ));
+    p
+}
+
+pub struct InitOptions {
+    pub harnesses: Vec<String>,
+    pub port: u16,
+    pub proxy: bool,
+    pub install_service: bool,
+    pub dry_run: bool,
+    pub as_json: bool,
+}
+
+pub async fn init(opts: InitOptions) -> Result<()> {
+    let env = Env::from_system()?;
+    let report = run_init(&env, &opts).await?;
+    if opts.as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", format_init_report(&report));
+    }
+    let failed = report["harnesses"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|h| h["status"].as_str() == Some("failed")));
+    if failed {
+        bail!("one or more harness integrations failed");
+    }
+    Ok(())
+}
+
+pub async fn run_init(env: &Env, opts: &InitOptions) -> Result<Value> {
+    let names: Vec<String> = if opts.harnesses.is_empty() {
+        let found: Vec<String> = env.detected().into_iter().map(String::from).collect();
+        if found.is_empty() { vec!["generic".into()] } else { found }
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut out = vec![];
+        for h in &opts.harnesses {
+            if !HARNESSES.contains(&h.as_str()) {
+                bail!("unknown harness {h:?}; expected one of: {}", HARNESSES.join(", "));
+            }
+            if seen.insert(h.clone()) {
+                out.push(h.clone());
+            }
+        }
+        out
+    };
+
+    let mut plans = vec![];
+    for name in &names {
+        let plan = match name.as_str() {
+            "claude" => init_claude(env, opts.port, opts.proxy, opts.dry_run)?,
+            "codex" => init_codex(env, opts.port, opts.dry_run)?,
+            "opencode" => init_opencode(env, opts.port, opts.dry_run)?,
+            "dsh" => init_dsh(env, opts.port, opts.dry_run)?,
+            "antigravity" => init_antigravity(),
+            "generic" => init_generic(opts.port),
+            _ => unreachable!(),
+        };
+        plans.push(plan);
+    }
+
+    let needs_proxy = plans.iter().any(|p| p.needs_proxy);
+    let service = if needs_proxy && opts.install_service {
+        Some(crate::service::install(opts.port, opts.dry_run).await?.to_json())
+    } else if needs_proxy {
+        Some(json!({
+            "platform": "skipped",
+            "status": "skipped (--no-service)",
+            "port": opts.port,
+            "notes": [format!("start the proxy before using proxy-routed harnesses (`holdback serve --port {}` or `holdback service install`)", opts.port)]
+        }))
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "version": VERSION,
+        "port": opts.port,
+        "dry_run": opts.dry_run,
+        "harnesses": plans.iter().map(|p| p.to_json(opts.dry_run)).collect::<Vec<_>>(),
+        "service": service,
+        "next": "run `holdback doctor` to verify the setup; restart harnesses that read config per session",
+    }))
+}
+
+fn format_init_report(r: &Value) -> String {
+    let mut lines = vec![format!(
+        "holdback {} {} (port {})",
+        r["version"].as_str().unwrap_or(VERSION),
+        if r["dry_run"] == true { "init --dry-run" } else { "init" },
+        r["port"].as_u64().unwrap_or(8787)
+    )];
+    if let Some(arr) = r["harnesses"].as_array() {
+        for h in arr {
+            let changed: Vec<&str> = h["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let suffix = if changed.is_empty() { String::new() } else { format!(" ({})", changed.join(", ")) };
+            lines.push(format!("- {}: {}{suffix}", h["harness"].as_str().unwrap_or("?"), h["status"].as_str().unwrap_or("?")));
+            for n in h["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                lines.push(format!("    {n}"));
+            }
+        }
+    }
+    if let Some(svc) = r["service"].as_object() {
+        let path_part = svc
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- service ({}): {}{path_part}",
+            svc.get("platform").and_then(Value::as_str).unwrap_or("?"),
+            svc.get("status").and_then(Value::as_str).unwrap_or("?")
+        ));
+        for n in svc.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            lines.push(format!("    {n}"));
+        }
+    }
+    if let Some(next) = r["next"].as_str() {
+        lines.push(next.into());
+    }
+    lines.join("\n")
+}
+
+/// Backward-compatible `holdback setup claude [--proxy]` entrypoint.
+pub async fn setup_claude(proxy: bool, port: u16, install_service: bool, dry_run: bool, as_json: bool) -> Result<()> {
+    init(InitOptions {
+        harnesses: vec!["claude".into()],
+        port,
+        proxy,
+        install_service,
+        dry_run,
+        as_json,
+    })
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub name: String,
+    /// `Some(true)` = ok, `Some(false)` = FIX/FAIL, `None` = note/warn.
+    pub ok: Option<bool>,
+    pub detail: String,
+    pub fix: String,
+}
+
+impl Check {
+    fn new(name: impl Into<String>, ok: Option<bool>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ok,
+            detail: detail.into(),
+            fix: fix.into(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "ok": self.ok,
+            "detail": self.detail,
+            "fix": self.fix,
+        })
+    }
+}
+
+/// Check every detected harness's config and return `(checks, proxy_required_by_any)`.
+fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, Value>) -> (Vec<Check>, bool) {
+    let mut checks = vec![];
+    let mut proxy_required = false;
+
+    for harness in env.detected() {
+        match harness {
+            "claude" => {
+                if let Some(bin) = &env.claude_bin {
+                    let installed = claude_plugins(bin);
+                    let active: Vec<&Value> = installed
+                        .iter()
+                        .filter(|p| {
+                            p["enabled"] == true
+                                && (p["scope"] == "user"
+                                    || p["projectPath"].as_str().is_some_and(|d| Path::new(d) == env.cwd))
+                        })
+                        .collect();
+                    let hooks_env = claude_env.get("HOLDBACK_HOOKS").and_then(Value::as_str) == Some("1");
+                    let base_url = claude_env.get("ANTHROPIC_BASE_URL").and_then(Value::as_str);
+                    let routed = base_url.is_some_and(|u| parse_holdback_url(u).is_some_and(|(pt, _)| pt == port));
+                    let routed_wrong_port = base_url.and_then(parse_holdback_url).filter(|(pt, _)| *pt != port);
+                    if routed {
+                        proxy_required = true;
+                    }
+
+                    match active.first() {
+                        None if installed.is_empty() && !hooks_env && !routed => {
+                            checks.push(Check::new(
+                                "harness claude",
+                                None,
+                                "installed, holdback not configured",
+                                "holdback init --harness claude",
+                            ));
+                        }
+                        None if installed.is_empty() => {
+                            checks.push(Check::new(
+                                "harness claude",
+                                Some(false),
+                                "Claude Code settings reference holdback, but the plugin is not installed",
+                                "holdback init --harness claude",
+                            ));
+                        }
+                        None => {
+                            checks.push(Check::new(
+                                "harness claude",
+                                None,
+                                "the Claude Code plugin is installed for other folders, not for this one",
+                                "holdback init --harness claude",
+                            ));
+                        }
+                        Some(p) if older(p["version"].as_str().unwrap_or("0"), MIN_PLUGIN) => {
+                            checks.push(Check::new(
+                                "harness claude",
+                                Some(false),
+                                format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}", p["version"]),
+                                "claude plugin marketplace update holdback && claude plugin update holdback@holdback",
+                            ));
+                        }
+                        Some(p) => {
+                            let ver = p["version"].as_str().unwrap_or("?");
+                            let scope = p["scope"].as_str().unwrap_or("?");
+                            if let Some((other_port, _)) = routed_wrong_port {
+                                checks.push(Check::new(
+                                    "harness claude",
+                                    Some(false),
+                                    format!("plugin {ver} ({scope} scope), but ANTHROPIC_BASE_URL points to port {other_port} instead of {port}"),
+                                    format!("holdback init --harness claude --proxy --port {port}"),
+                                ));
+                            } else if !hooks_env && !routed {
+                                checks.push(Check::new(
+                                    "harness claude",
+                                    Some(false),
+                                    format!("plugin {ver} ({scope} scope) is installed, but neither HOLDBACK_HOOKS=1 nor proxy mode is switched on"),
+                                    "holdback init --harness claude",
+                                ));
+                            } else {
+                                let mode = match (hooks_env, routed) {
+                                    (true, true) => "hook mode (desktop) and proxy mode (terminal)",
+                                    (true, false) => "hook mode (desktop and terminal; `holdback run claude` uses proxy mode)",
+                                    (false, true) => "proxy mode (terminal only; desktop app needs HOLDBACK_HOOKS=1)",
+                                    (false, false) => unreachable!(),
+                                };
+                                checks.push(Check::new(
+                                    "harness claude",
+                                    Some(true),
+                                    format!("plugin {ver} ({scope} scope), {mode}"),
+                                    "",
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    checks.push(Check::new(
+                        "harness claude",
+                        None,
+                        format!("{} exists, but the `claude` command is not on PATH", env.claude_dir.display()),
+                        "",
+                    ));
+                }
+            }
+            "codex" => {
+                let path = env.codex_dir.join("config.toml");
+                if !path.exists() {
+                    checks.push(Check::new(
+                        "harness codex",
+                        None,
+                        "installed, holdback not configured",
+                        format!("holdback init --harness codex --port {port}"),
+                    ));
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&path).unwrap_or_default();
+                let Ok(tbl) = toml::from_str::<toml::Table>(&raw) else {
+                    checks.push(Check::new(
+                        "harness codex",
+                        Some(false),
+                        format!("{} is not valid TOML", path.display()),
+                        format!("fix TOML syntax in {}", path.display()),
+                    ));
+                    continue;
+                };
+                let prov = tbl.get("model_provider").and_then(toml::Value::as_str);
+                let hb_url = tbl
+                    .get("model_providers")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("holdback"))
+                    .and_then(toml::Value::as_table)
+                    .and_then(|h| h.get("base_url"))
+                    .and_then(toml::Value::as_str);
+                match (prov, hb_url) {
+                    (Some("holdback"), Some(u)) if parse_holdback_url(u).is_some_and(|(pt, _)| pt == port) => {
+                        proxy_required = true;
+                        checks.push(Check::new(
+                            "harness codex",
+                            Some(true),
+                            format!("model_provider = \"holdback\" -> {u}"),
+                            "",
+                        ));
+                    }
+                    (Some("holdback"), Some(u)) => {
+                        checks.push(Check::new(
+                            "harness codex",
+                            Some(false),
+                            format!("model_provider = \"holdback\" points to {u}, not port {port}"),
+                            format!("holdback init --harness codex --port {port}"),
+                        ));
+                    }
+                    (Some("holdback"), None) => {
+                        checks.push(Check::new(
+                            "harness codex",
+                            Some(false),
+                            "model_provider = \"holdback\" is set, but [model_providers.holdback].base_url is missing",
+                            format!("holdback init --harness codex --port {port}"),
+                        ));
+                    }
+                    (Some(other), _) if other != "openai" => {
+                        checks.push(Check::new(
+                            "harness codex",
+                            None,
+                            format!("uses custom model_provider = \"{other}\" (not routed through holdback)"),
+                            "use `holdback run codex --upstream <name>` or add [model_providers.holdback]",
+                        ));
+                    }
+                    _ => {
+                        checks.push(Check::new(
+                            "harness codex",
+                            None,
+                            "installed, holdback not configured",
+                            format!("holdback init --harness codex --port {port}"),
+                        ));
+                    }
+                }
+            }
+            "opencode" => {
+                let path = env.opencode_dir.join("opencode.json");
+                let jsonc = env.opencode_dir.join("opencode.jsonc");
+                if !path.exists() {
+                    let detail = if jsonc.exists() {
+                        format!("uses {} (manual config required)", jsonc.display())
+                    } else {
+                        "installed, holdback not configured".into()
+                    };
+                    checks.push(Check::new(
+                        "harness opencode",
+                        None,
+                        detail,
+                        format!("holdback init --harness opencode --port {port}"),
+                    ));
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&path).unwrap_or_default();
+                let Ok(cfg) = serde_json::from_str::<Value>(&raw) else {
+                    checks.push(Check::new(
+                        "harness opencode",
+                        Some(false),
+                        format!("{} is not valid JSON", path.display()),
+                        format!("fix JSON syntax in {}", path.display()),
+                    ));
+                    continue;
+                };
+                let v1 = cfg.get("provider").is_some_and(Value::is_object) && cfg.get("providers").is_none();
+                let (root_k, sub_k) = if v1 { ("provider", "options") } else { ("providers", "settings") };
+                let mut ok_provs = vec![];
+                let mut wrong_port = vec![];
+                for &(prov, _) in OPENCODE_PROVIDERS {
+                    if let Some(u) = cfg[root_k][prov][sub_k]["baseURL"].as_str()
+                        && let Some((pt, _)) = parse_holdback_url(u)
+                    {
+                        if pt == port {
+                            ok_provs.push(prov);
+                        } else {
+                            wrong_port.push(format!("{prov}:{pt}"));
+                        }
+                    }
+                }
+                if !wrong_port.is_empty() {
+                    checks.push(Check::new(
+                        "harness opencode",
+                        Some(false),
+                        format!("holdback baseURL points to another port ({}), expected {port}", wrong_port.join(", ")),
+                        format!("holdback init --harness opencode --port {port}"),
+                    ));
+                } else if !ok_provs.is_empty() {
+                    proxy_required = true;
+                    checks.push(Check::new(
+                        "harness opencode",
+                        Some(true),
+                        format!("proxy mode configured for {}", ok_provs.join(", ")),
+                        "",
+                    ));
+                } else {
+                    checks.push(Check::new(
+                        "harness opencode",
+                        None,
+                        "installed, holdback not configured",
+                        format!("holdback init --harness opencode --port {port}"),
+                    ));
+                }
+            }
+            "dsh" => {
+                let path = env.dsh_dir.join("cordis.patch.yml");
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                match dsh_deepseek_block(&text).and_then(|(a, b)| dsh_parse_base_url(&text[a..b])) {
+                    Some(u) if parse_holdback_url(&u).is_some_and(|(pt, _)| pt == port) => {
+                        proxy_required = true;
+                        checks.push(Check::new(
+                            "harness dsh",
+                            Some(true),
+                            format!("llm-deepseek -> {u} (deepseek-official API key)"),
+                            "",
+                        ));
+                    }
+                    Some(u) if parse_holdback_url(&u).is_some() => {
+                        checks.push(Check::new(
+                            "harness dsh",
+                            Some(false),
+                            format!("llm-deepseek baseURL points to {u}, not port {port}"),
+                            format!("holdback init --harness dsh --port {port}"),
+                        ));
+                    }
+                    Some(u) => {
+                        checks.push(Check::new(
+                            "harness dsh",
+                            None,
+                            format!("llm-deepseek uses custom baseURL ({u}); not routed through holdback"),
+                            "use `holdback run dsh` or point llm-deepseek at holdback",
+                        ));
+                    }
+                    None => {
+                        checks.push(Check::new(
+                            "harness dsh",
+                            None,
+                            "installed, holdback not configured",
+                            format!("holdback init --harness dsh --port {port}"),
+                        ));
+                    }
+                }
+            }
+            "antigravity" => {
+                checks.push(Check::new(
+                    "harness antigravity",
+                    None,
+                    "unsupported (no custom LLM proxy base URL and PostToolUse cannot rewrite tool outputs)",
+                    "",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    (checks, proxy_required)
+}
+
+pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
+    let env = Env::from_system()?;
+    let report = run_doctor(&env, port).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for c in report["checks"].as_array().into_iter().flatten() {
+            let mark = match c["ok"] {
+                Value::Bool(true) => "ok",
+                Value::Bool(false) => "FIX",
+                _ => "note",
+            };
+            let detail = c["detail"].as_str().unwrap_or("");
+            let fix = c["fix"].as_str().unwrap_or("");
+            let name = c["name"].as_str().unwrap_or("");
+            if fix.is_empty() || c["ok"] == true {
+                println!("{mark:4} {name}: {detail}");
+            } else {
+                println!("{mark:4} {name}: {detail} ({fix})");
+            }
+        }
+    }
+    if report["ok"] != true {
+        bail!("some lines above need fixing");
+    }
+    Ok(())
+}
+
+pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
+    let mut checks = vec![];
     let exe = std::env::current_exe()?;
-    say("ok", format!("holdback {VERSION} at {}", exe.display()));
+    checks.push(Check::new("binary", Some(true), format!("holdback {VERSION} at {}", exe.display()), ""));
 
-    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("holdback").is_file()));
-    match on_path {
-        true => say("ok", "the holdback command is on PATH".into()),
-        false => say("FIX", format!("the holdback command is not on PATH: add {} to PATH in your shell profile", exe.parent().unwrap().display())),
-    }
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("holdback").is_file()));
+    checks.push(if on_path {
+        Check::new("path", Some(true), "the holdback command is on PATH", "")
+    } else {
+        Check::new(
+            "path",
+            Some(false),
+            "the holdback command is not on PATH",
+            format!("add {} to PATH in your shell profile", exe.parent().unwrap().display()),
+        )
+    });
 
-    // the variables a session in this folder starts holdback with: Claude Code's settings env (user, then project,
-    // then local, later ones winning) over this shell's
-    let here = std::env::current_dir()?;
-    let mut env = serde_json::Map::new();
-    for file in [claude_dir().join("settings.json"), here.join(".claude/settings.json"), here.join(".claude/settings.local.json")] {
-        env.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
+    // Claude Code settings env (user, then project, then local) over this shell's env.
+    let mut claude_env = serde_json::Map::new();
+    for file in [
+        env.claude_dir.join("settings.json"),
+        env.cwd.join(".claude/settings.json"),
+        env.cwd.join(".claude/settings.local.json"),
+    ] {
+        claude_env.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
     }
-    let var = |k: &str| env.get(k).and_then(Value::as_str).map(String::from).or_else(|| std::env::var(k).ok()).filter(|v| !v.is_empty());
+    let var = |k: &str| {
+        claude_env
+            .get(k)
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| std::env::var(k).ok())
+            .filter(|v| !v.is_empty())
+    };
     match crate::models::named(&var("HOLDBACK_DETECTOR").unwrap_or_default()) {
-        Err(e) => say("FIX", e.to_string()),
+        Err(e) => checks.push(Check::new("detector", Some(false), e.to_string(), "set HOLDBACK_DETECTOR=distilled or privacy-filter")),
         Ok(model) => match var(model.dir_var) {
             Some(dir) => match model.absent(Path::new(&dir)) {
-                absent if !absent.is_empty() => say("FIX", format!("{} is {dir}, which has no {}: point it at a complete copy, or unset it to use the download", model.dir_var, absent.join(", "))),
-                _ if model.pinned(Path::new(&dir)) => say("ok", format!("the {} detector is in {dir}, which {} names", model.name, model.dir_var)),
-                _ => say("note", format!("{} is {dir}, which holds another version of the {} detector than this holdback pins: unset it to use the pinned one", model.dir_var, model.name)),
+                absent if !absent.is_empty() => checks.push(Check::new(
+                    "detector",
+                    Some(false),
+                    format!("{} is {dir}, missing {}", model.dir_var, absent.join(", ")),
+                    format!("point {} at a complete copy, or unset it to use the download", model.dir_var),
+                )),
+                _ if model.pinned(Path::new(&dir)) => checks.push(Check::new(
+                    "detector",
+                    Some(true),
+                    format!("the {} detector is in {dir} (from {})", model.name, model.dir_var),
+                    "",
+                )),
+                _ => checks.push(Check::new(
+                    "detector",
+                    None,
+                    format!("{} is {dir}, which holds another version of the {} detector than this holdback pins", model.dir_var, model.name),
+                    format!("unset {} to use the pinned model", model.dir_var),
+                )),
             },
-            None if model.cached() => say("ok", format!("the {} detector is in {}", model.name, model.cache_dir().display())),
-            None => say("note", format!("the first start downloads the {} detector ({}) to {}, keeping files already there that match", model.name, model.size, model.cache_dir().display())),
+            None if model.cached() => checks.push(Check::new(
+                "detector",
+                Some(true),
+                format!("the {} detector is in {}", model.name, model.cache_dir().display()),
+                "",
+            )),
+            None => checks.push(Check::new(
+                "detector",
+                None,
+                format!("first start downloads the {} detector ({}) to {}", model.name, model.size, model.cache_dir().display()),
+                "",
+            )),
         },
     }
     if var("HOLDBACK_DETECTOR").is_none() && var(crate::models::PRIVACY_FILTER.dir_var).is_some() {
-        say("note", "HOLDBACK_MODEL_DIR is set, but the default detector is the distilled model: set HOLDBACK_DETECTOR=privacy-filter to run the Privacy Filter".into());
+        checks.push(Check::new(
+            "detector override",
+            None,
+            "HOLDBACK_MODEL_DIR is set, but the default detector is distilled",
+            "set HOLDBACK_DETECTOR=privacy-filter to run the Privacy Filter",
+        ));
     }
+
+    let (harness_checks, proxy_required) = inspect_harnesses(env, port, &claude_env);
 
     let status = crate::ask(port, "status").await;
     match &status {
-        Some(st) if st["version"] == VERSION => say("ok", format!("the local process is running on port {port} with the {} detector", st["detector"].as_str().unwrap_or("?"))),
-        Some(st) => say("FIX", format!("the local process on port {port} is version {}, this command is {VERSION}: stop it with `pkill -f \"holdback serve\"`; the next session starts the new one", st["version"].as_str().unwrap_or("older than 0.1.0"))),
-        None => say("note", format!("no local process on port {port}; a session or `holdback run` starts it")),
+        Some(st) if st["version"] == VERSION => checks.push(Check::new(
+            "proxy",
+            Some(true),
+            format!(
+                "running on port {port} with the {} detector",
+                st["detector"].as_str().unwrap_or("?")
+            ),
+            "",
+        )),
+        Some(st) => checks.push(Check::new(
+            "proxy",
+            Some(false),
+            format!(
+                "running on port {port} as version {}, this binary is {VERSION}",
+                st["version"].as_str().unwrap_or("older than 0.1.0")
+            ),
+            "stop it with `pkill -f \"holdback serve\"` (or `holdback service install`) so the new version starts",
+        )),
+        None if proxy_required => checks.push(Check::new(
+            "proxy",
+            Some(false),
+            format!("no proxy on port {port}, but one or more configured harnesses route through it and will fail closed"),
+            format!("holdback service install --port {port}   (or: holdback serve --port {port})"),
+        )),
+        None => checks.push(Check::new(
+            "proxy",
+            None,
+            format!("no local proxy on port {port}; a session or `holdback run` starts it"),
+            "",
+        )),
     }
 
-    if claude(&["--version"]).is_none() {
-        say("note", "the claude command is not on PATH, so Claude Code was not checked".into());
-    } else {
-        let installed = plugins();
-        let active: Vec<&Value> = installed.iter().filter(|p| p["enabled"] == true && (p["scope"] == "user" || p["projectPath"].as_str().is_some_and(|d| Path::new(d) == here))).collect();
-        match active.first() {
-            None if installed.is_empty() => say("FIX", "the Claude Code plugin is not installed: run `holdback setup claude`".into()),
-            None => say("note", "the Claude Code plugin is installed for other folders, not for this one".into()),
-            Some(p) if older(p["version"].as_str().unwrap_or("0"), MIN_PLUGIN) => {
-                say("FIX", format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}: run `claude plugin marketplace update holdback` and `claude plugin update holdback@holdback`", p["version"]))
-            }
-            Some(p) => say("ok", format!("the Claude Code plugin {} is on for this folder ({} scope)", p["version"].as_str().unwrap_or("?"), p["scope"].as_str().unwrap_or("?"))),
-        }
-        let hooks = !active.is_empty() && env.get("HOLDBACK_HOOKS").and_then(Value::as_str) == Some("1");
-        let routed = env.get("ANTHROPIC_BASE_URL").and_then(Value::as_str).is_some_and(|u| u.starts_with(&format!("http://127.0.0.1:{port}/")));
-        let unprotected = "not protected: run `holdback setup claude`";
-        say(if hooks { "ok" } else { "FIX" }, format!("a Claude desktop app session in this folder: {}", if hooks { "hook mode" } else { unprotected }));
-        let terminal = if routed { "proxy mode" } else if hooks { "hook mode" } else { unprotected };
-        say(if routed || hooks { "ok" } else { "FIX" }, format!("a terminal session in this folder: {terminal} (`holdback run claude` always uses proxy mode)"));
+    let svc = crate::service::status(port).await;
+    if svc.installed || proxy_required {
+        let svc_ok = if svc.active && svc.notes.is_empty() {
+            Some(true)
+        } else if !svc.notes.is_empty() {
+            Some(false)
+        } else {
+            None
+        };
+        let detail = if svc.notes.is_empty() {
+            format!("{} ({})", svc.status, svc.platform)
+        } else {
+            format!("{} ({}): {}", svc.status, svc.platform, svc.notes.join("; "))
+        };
+        let fix = if svc_ok == Some(true) {
+            String::new()
+        } else {
+            format!("holdback service install --port {port}")
+        };
+        checks.push(Check::new("service", svc_ok, detail, fix));
     }
+
+    checks.extend(harness_checks);
 
     let saved = read_json(&crate::store_file())["values"].as_object().map_or(0, |m| m.len());
     let lists = read_json(&crate::lists_file());
@@ -120,44 +1582,217 @@ pub async fn doctor(port: u16) -> Result<()> {
         }
         None => String::new(),
     };
-    say("ok", format!("hook mode has saved {saved} values{detail}; you keep {} and always replace {}", count("keep"), count("replace")));
-    if broken {
-        bail!("some lines above need fixing");
-    }
-    Ok(())
+    checks.push(Check::new(
+        "vault",
+        Some(true),
+        format!("hook mode saved {saved} values{detail}; keep {}, always replace {}", count("keep"), count("replace")),
+        "",
+    ));
+
+    let ok = checks.iter().all(|c| c.ok != Some(false));
+    let next_actions: Vec<String> = checks
+        .iter()
+        .filter(|c| c.ok != Some(true) && !c.fix.is_empty())
+        .map(|c| c.fix.clone())
+        .collect();
+
+    Ok(json!({
+        "ok": ok,
+        "version": VERSION,
+        "binary": exe.display().to_string(),
+        "port": port,
+        "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
+        "next_actions": next_actions,
+    }))
 }
 
-/// setup claude: install the plugin for every project and switch holdback on in Claude Code's user settings.
-/// Hook mode protects all sessions, the desktop app included; `proxy` also routes terminal sessions through
-/// the proxy, which covers more.
-pub fn setup_claude(proxy: bool, port: u16) -> Result<()> {
-    if claude(&["--version"]).is_none() {
-        bail!("the claude command is not on PATH; install Claude Code first");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_env(label: &str) -> (PathBuf, Env) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("hb-setup-test-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let env = Env {
+            cwd: root.clone(),
+            claude_dir: root.join(".claude"),
+            codex_dir: root.join(".codex"),
+            opencode_dir: root.join(".config/opencode"),
+            dsh_dir: root.join(".dsh"),
+            claude_bin: None,
+            codex_bin: None,
+            opencode_bin: None,
+            dsh_bin: None,
+            antigravity_present: false,
+        };
+        (root, env)
     }
-    if !plugins().iter().any(|p| p["scope"] == "user") {
-        let source = std::env::var("HOLDBACK_MARKETPLACE").unwrap_or_else(|_| MARKETPLACE.into());
-        let _ = claude(&["plugin", "marketplace", "add", &source]); // fails harmlessly when it is already added
-        claude(&["plugin", "install", "holdback@holdback"]).context("`claude plugin install holdback@holdback` failed; run it yourself to see why")?;
-        println!("installed the Claude Code plugin for every project");
+
+    #[test]
+    fn codex_init_preserves_top_level_and_0600_and_handles_port_update() {
+        let (root, env) = temp_env("codex");
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        let cfg_path = env.codex_dir.join("config.toml");
+        std::fs::write(&cfg_path, "# user comment\n[mcp_servers.demo]\ncommand = \"demo\"\n").unwrap();
+
+        let p1 = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p1.status, "added");
+        assert!(p1.needs_proxy);
+        let text = std::fs::read_to_string(&cfg_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(parsed["model_provider"].as_str(), Some("holdback"));
+        assert_eq!(
+            parsed["model_providers"]["holdback"]["base_url"].as_str(),
+            Some("http://127.0.0.1:18787/openai/v1")
+        );
+        assert!(text.contains("# user comment"));
+
+        // Idempotent second run
+        let p2 = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p2.status, "already");
+
+        // Port update rewrites holdback URL without clobbering comments
+        let p3 = init_codex(&env, 19787, false).unwrap();
+        assert_eq!(p3.status, "updated");
+        let parsed3: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed3["model_providers"]["holdback"]["base_url"].as_str(),
+            Some("http://127.0.0.1:19787/openai/v1")
+        );
+
+        std::fs::remove_dir_all(root).ok();
     }
-    let path = claude_dir().join("settings.json");
-    let mut settings = match read_json(&path) {
-        Value::Null if path.exists() => bail!("{} is not valid JSON; fix it and run this again", path.display()),
-        Value::Null => json!({}),
-        other => other,
-    };
-    let backup = path.with_extension("json.before-holdback");
-    if path.exists() && !backup.exists() {
-        std::fs::copy(&path, &backup)?;
+
+    #[test]
+    fn codex_init_creates_0600_and_does_not_clobber_custom_or_inline_toml() {
+        let (root, env) = temp_env("codex-safe");
+        let p = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p.status, "added");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(env.codex_dir.join("config.toml")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Custom model_provider is preserved
+        std::fs::write(env.codex_dir.join("config.toml"), "model_provider = \"bailian\"\n").unwrap();
+        let p_custom = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p_custom.status, "manual");
+        assert!(std::fs::read_to_string(env.codex_dir.join("config.toml")).unwrap().contains("bailian"));
+
+        // Inline model_providers table falls back to manual without corrupting file
+        std::fs::write(env.codex_dir.join("config.toml"), "model_providers = { other = { base_url = \"https://example.com\" } }\n").unwrap();
+        let p_inline = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p_inline.status, "manual");
+
+        std::fs::remove_dir_all(root).ok();
     }
-    settings["env"]["HOLDBACK_HOOKS"] = json!("1");
-    if proxy {
-        settings["env"]["ANTHROPIC_BASE_URL"] = json!(format!("http://127.0.0.1:{port}/anthropic"));
+
+    #[test]
+    fn opencode_init_handles_v2_v1_jsonc_and_custom_gateway() {
+        let (root, env) = temp_env("opencode");
+        // Fresh v2 layout
+        let p1 = init_opencode(&env, 18787, false).unwrap();
+        assert_eq!(p1.status, "added");
+        assert!(p1.needs_proxy);
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(env.opencode_dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(cfg["providers"]["anthropic"]["settings"]["baseURL"], "http://127.0.0.1:18787/anthropic/v1");
+        assert_eq!(cfg["providers"]["openai"]["settings"]["baseURL"], "http://127.0.0.1:18787/openai/v1");
+        assert_eq!(cfg["providers"]["deepseek"]["settings"]["baseURL"], "http://127.0.0.1:18787/deepseek/v1");
+
+        // Idempotent
+        assert_eq!(init_opencode(&env, 18787, false).unwrap().status, "already");
+
+        // Custom baseURL for openai is kept while others update port
+        let mut custom = cfg.clone();
+        custom["providers"]["openai"]["settings"]["baseURL"] = json!("https://corp-gateway.example/v1");
+        std::fs::write(env.opencode_dir.join("opencode.json"), serde_json::to_string_pretty(&custom).unwrap()).unwrap();
+        let p2 = init_opencode(&env, 19787, false).unwrap();
+        assert_eq!(p2.status, "updated");
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(env.opencode_dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(after["providers"]["openai"]["settings"]["baseURL"], "https://corp-gateway.example/v1");
+        assert_eq!(after["providers"]["anthropic"]["settings"]["baseURL"], "http://127.0.0.1:19787/anthropic/v1");
+
+        // jsonc only -> manual
+        std::fs::remove_file(env.opencode_dir.join("opencode.json")).unwrap();
+        std::fs::write(env.opencode_dir.join("opencode.jsonc"), "// keep comment\n{}\n").unwrap();
+        assert_eq!(init_opencode(&env, 18787, false).unwrap().status, "manual");
+
+        std::fs::remove_dir_all(root).ok();
     }
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
-    println!("switched on in {}: hook mode for every session{}", path.display(), if proxy { ", proxy mode for terminal sessions" } else { "" });
-    println!("new sessions are protected; `holdback doctor` shows the state");
-    println!("to undo: remove HOLDBACK_HOOKS{} from the env block of that file, or restore {}", if proxy { " and ANTHROPIC_BASE_URL" } else { "" }, backup.display());
-    Ok(())
+
+    #[test]
+    fn dsh_init_appends_updates_and_respects_custom_url() {
+        let (root, env) = temp_env("dsh");
+        std::fs::create_dir_all(&env.dsh_dir).unwrap();
+        let patch = env.dsh_dir.join("cordis.patch.yml");
+        std::fs::write(&patch, "- insert:\n    - id: mcp-vidx\n      name: '@deepseek-ai/dsh-mcp-client'\n").unwrap();
+
+        let p1 = init_dsh(&env, 18787, false).unwrap();
+        assert_eq!(p1.status, "added");
+        assert!(p1.needs_proxy);
+        let text = std::fs::read_to_string(&patch).unwrap();
+        assert!(text.contains("id: mcp-vidx"));
+        assert!(text.contains("id: llm-deepseek"));
+        assert!(text.contains("http://127.0.0.1:18787/deepseek-anthropic"));
+
+        // Idempotent
+        assert_eq!(init_dsh(&env, 18787, false).unwrap().status, "already");
+
+        // Port update
+        let p2 = init_dsh(&env, 19787, false).unwrap();
+        assert_eq!(p2.status, "updated");
+        assert!(std::fs::read_to_string(&patch).unwrap().contains("http://127.0.0.1:19787/deepseek-anthropic"));
+
+        // Custom URL untouched
+        std::fs::write(&patch, "- id: llm-deepseek\n  config:\n    baseURL: \"https://custom.example/anthropic\"\n").unwrap();
+        let p3 = init_dsh(&env, 18787, false).unwrap();
+        assert_eq!(p3.status, "manual");
+        assert!(std::fs::read_to_string(&patch).unwrap().contains("https://custom.example/anthropic"));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn safe_write_preserves_symlinks_and_creates_backup() {
+        let (root, _) = temp_env("symlink");
+        let real = root.join("dotfiles/opencode.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "{}\n").unwrap();
+        let link = root.join("opencode.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let changed = safe_write(&link, "{\"ok\":true}\n", 0o644).unwrap();
+        assert!(changed);
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"ok\":true}\n");
+        let has_backup = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("opencode.json.before-holdback-"));
+        assert!(has_backup);
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn antigravity_is_honestly_unsupported_and_doctor_fails_when_proxy_harness_has_no_proxy() {
+        let (root, mut env) = temp_env("ag-doc");
+        env.antigravity_present = true;
+        let ag = init_antigravity();
+        assert_eq!(ag.status, "unsupported");
+        assert!(!ag.needs_proxy);
+
+        // Configure dsh to point to dead port 19999 -> inspect_harnesses must require proxy
+        let _ = init_dsh(&env, 19999, false).unwrap();
+        let (checks, proxy_required) = inspect_harnesses(&env, 19999, &serde_json::Map::new());
+        assert!(proxy_required);
+        assert!(checks.iter().any(|c| c.name == "harness dsh" && c.ok == Some(true)));
+        assert!(checks.iter().any(|c| c.name == "harness antigravity" && c.ok.is_none()));
+
+        std::fs::remove_dir_all(root).ok();
+    }
 }

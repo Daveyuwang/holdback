@@ -4,7 +4,7 @@
 
 holdback 让编程 agent 发给云端模型的内容里不带个人信息和密钥。这些值离开你的电脑之前，本机的小模型先把它们换成带编号的占位符，例如 `[PRIVATE_EMAIL_2]`。回复回来时，holdback 再把真实值填回去，流式输出和工具调用参数里的也一样。agent 和你的文件拿到的还是真实值。
 
-它有两种用法。作为本地代理，它处理每一个请求，适用于从终端启动的 Claude Code、Codex，以及任何使用 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接口的客户端。作为 Claude Code 里的钩子，它处理工具返回的内容，适用于走不了代理的会话，比如 Claude 桌面应用。[钩子模式](#钩子模式给桌面应用用)一节列出了它覆盖不到的部分。当前版本 0.3。
+它有两种用法。作为本地代理，它处理每一个请求，适用于 Claude Code、Codex、OpenCode、DeepSeek Harness（`dsh`），以及任何使用 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接口的客户端。作为 Claude Code 里的钩子，它处理工具返回的内容，适用于走不了代理的会话，比如 Claude 桌面应用。[钩子模式](#钩子模式给桌面应用用)一节列出了它覆盖不到的部分。当前版本 0.3。
 
 ## 效果是什么样
 
@@ -32,16 +32,24 @@ printf '%s\n' '{"texts":["Email dev@example.com about port 5432."]}' | ~/.local/
 输出里 `refined` 的 `[6,21,"private_email"]` 对应 `dev@example.com` 的字符范围。端口 `5432` 会保留。
 试用中遇到误遮或漏遮，可以用虚构输入复现，附上它的 `refined` 数组。[提交反馈](https://github.com/Daveyuwang/holdback/issues/new/choose)
 
-要在 Claude Code 中启用 holdback，运行以下命令。
+## 让 agent 自己完成接入
+
+直接告诉本机的任意 agent harness（Claude Code、Codex、OpenCode、DeepSeek Harness 或其他客户端）：
+
+> Set up holdback by following https://github.com/Daveyuwang/holdback/blob/main/AGENT_SETUP.md
+
+agent 会自行安装 `holdback`、用虚构样本测试本地检测模型、执行 `holdback init --json` 为已安装的 harness 写入各自配置、为需要代理常驻的 harness 安装后台服务（macOS 用 `launchd`，Linux 用 `systemd --user`），并用 `holdback doctor --json` 验证状态。
+
+也可以手动运行 `holdback init`（如果只想配 Claude Code，可运行 `holdback setup claude`）：
 
 ```bash
-~/.local/bin/holdback setup claude
+~/.local/bin/holdback init
+~/.local/bin/holdback doctor
 ```
 
-这条命令安装 Claude Code 插件，并以[钩子模式](#钩子模式给桌面应用用)为所有 Claude Code 会话打开 holdback。加上
-`--proxy`，从终端启动的会话还会走代理，覆盖的范围更大。它会先备份你的设置文件，并告诉你怎么撤销。
+`holdback init` 不会往配置文件里写任何 API 密钥，改写前会把原文件备份为 `<file>.before-holdback-<timestamp>`，并且保留已有的自定义网关地址。可以用 `--harness claude|codex|opencode|dsh|generic` 指定单个 harness，用 `--proxy` 让终端 Claude Code 同时走代理，用 `--no-service` 跳过后台服务安装，用 `--dry-run` 预览改动。
 
-`holdback doctor` 检查安装情况，哪里有问题就给出修法。`sh install.sh --uninstall` 删除可执行文件。
+`holdback service status|install|uninstall` 管理后台 `holdback serve` 服务。`holdback doctor [--json]` 检查安装、代理、后台服务和各 harness 配置，并给出修法。`sh install.sh --uninstall` 删除可执行文件。
 
 也可以从源码安装，需要 Rust 1.88 或更高版本：
 
@@ -100,15 +108,53 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 ## Codex
 
 ```bash
+holdback init --harness codex
+```
+
+这条命令会在 `~/.codex/config.toml`（权限 `0600`）写入 `[model_providers.holdback]`（`wire_api = "responses"`）并设置 `model_provider = "holdback"`，同时安装后台服务保持 `holdback serve` 运行。如果只想临时跑一次、不改 `config.toml`：
+
+```bash
 holdback run codex
 ```
 
-这条命令会给 Codex 加一个名为 `holdback` 的模型服务商，指向本地代理。目前 `bench/check_agents.py` 只在兼容 Responses 接口的上游（百炼/Qwen）上验证过 Codex，尚未直接用 OpenAI 的 GPT 模型测试。换用别的兼容 Responses 接口的服务商，要给它起个名字，再说明密钥放在哪个环境变量里：
+自定义 `model_providers` 走 API 密钥认证（`OPENAI_API_KEY` 或 `HOLDBACK_KEY_ENV`）；ChatGPT OAuth 订阅登录不走自定义 `model_providers`，且 Codex 的 hook 不支持改写工具返回内容（无 `updatedToolOutput`）。`bench/check_agents.py` 在兼容 Responses 接口的上游（百炼/Qwen）上验证过 Codex，`bench/check_harnesses.py` 对本机 Codex 二进制在本地 mock Responses 服务上验证了 `holdback init` 和 `holdback run codex` 端到端零泄漏与流式还原。换用别的兼容 Responses 接口的服务商，要给它起个名字，再说明密钥放在哪个环境变量里：
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<你的工作空间域名>/compatible-mode"
 HOLDBACK_KEY_ENV=BAILIAN_API_KEY holdback run codex --upstream bailian -m qwen3.8-flash
 ```
+
+## OpenCode
+
+```bash
+holdback init --harness opencode
+```
+
+这条命令会为 `~/.config/opencode/opencode.json` 中的 `anthropic`、`openai` 和 `deepseek` 设置本地代理 `baseURL`（OpenCode v2 写入 `providers.<name>.settings.baseURL`；若已有 v1 配置则写入 `provider.<name>.options.baseURL`），并保留已有的自定义网关地址。若 OpenCode 后台服务已在运行，执行 `opencode service restart` 生效。若只想临时跑一次独立会话：
+
+```bash
+holdback run opencode
+```
+
+`holdback run opencode` 通过 `OPENCODE_CONFIG_CONTENT` 注入代理并附带 `--standalone`，避免会话连到未走代理的 OpenCode 后台服务。OpenCode 探测 `/openai/v1/responses` 的 WebSocket 升级时，holdback 返回 `426 Upgrade Required` 拒绝未脱敏隧道，促使 OpenCode 立刻回退到已脱敏的 HTTP SSE。
+
+## DeepSeek Harness（`dsh`）
+
+```bash
+holdback init --harness dsh
+```
+
+这条命令会在 `~/.dsh/cordis.patch.yml` 追加 `id: llm-deepseek` 覆盖项，将 `baseURL` 指向 `http://127.0.0.1:8787/deepseek-anthropic`，对 `tui`、`web`、`headless` 和桌面端里使用 `deepseek-official`（API 密钥）的会话全部生效。如果只想单次运行：
+
+```bash
+holdback run dsh tui
+```
+
+DeepSeek 账号 OAuth 登录（`deepseek-account`）会校验目标域名必须为官方域名，拒绝向 localhost 发送账号令牌，因此仅 API 密钥和自定义 `llm-pi-ai` provider 可走 holdback。holdback 会同时脱敏 `messages` 和 `dsh` 顶层附带的 `dsh_session_log`。
+
+## Antigravity
+
+Antigravity 暂不支持，`holdback init` 和 `holdback doctor` 会如实标记为 `unsupported`：它既不提供自定义 LLM 代理地址，其 `PostToolUse` 钩子也只接受 `{}` 而不能在模型看到之前改写工具输出。
 
 ## 其他客户端
 
@@ -229,7 +275,7 @@ uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成�
 
 钩子模式开或关，一个任务平均 5 到 7 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。Haiku 唯一存错的是 itoa 里一个 38 位的常量被当成了账号；Sonnet 和 Opus 没有存错任何值。`bench/real_eval.py --wide` 增加了 4 个非 Rust 任务（Python 和 TypeScript 仓库，包含 18 到 25 KB 日志、JSON 指标和内联 base64 预览）：Haiku 5.5 开关钩子模式均 4/4 通过，发出 0 个预埋密钥和 0 条维护者信息，存下的 4 个值里 0 个错误。Rust 任务本身很短，每个工具结果约 1 KB。规则是对着这套检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
 
-`bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code 和 Codex 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
+`bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code、Codex、OpenCode 和 DeepSeek Harness 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_harnesses.py` 在本地 mock 上游上离线验证已安装的 `claude`、`codex`、`opencode`（Anthropic、带 WebSocket `426` 回退的 OpenAI 与 DeepSeek）和 `dsh` 通过 `holdback init` / `holdback run` 的端到端零泄漏与流式 SSE 还原（9/9 通过）。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
 
 ### 其他工具在同一基准上的结果
 

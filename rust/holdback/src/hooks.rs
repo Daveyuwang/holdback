@@ -5,26 +5,10 @@
 //! values back into what a tool is about to receive, and a MessageDisplay hook puts them back into the text
 //! shown to the user. Not covered: the system prompt, what the user types, and the output of a failed tool
 //! call, which a hook cannot rewrite.
-use crate::protocols::NOTE;
+use crate::protocols::{NOTE, is_media_object};
 use crate::vault::Vault;
 use anyhow::Result;
 use serde_json::{Value, json};
-
-/// True when a JSON object holds a binary media payload (such as an image or PDF returned by Read or an MCP tool),
-/// so its `data` field should not be fed to the text detector.
-fn is_media_object(m: &serde_json::Map<String, Value>) -> bool {
-    let kind = m.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "image" | "document" | "audio" | "video" | "base64") {
-        return true;
-    }
-    if m.get("encoding").and_then(Value::as_str) == Some("base64") {
-        return true;
-    }
-    ["mimeType", "media_type"]
-        .iter()
-        .filter_map(|k| m.get(*k).and_then(Value::as_str))
-        .any(|mime| !mime.starts_with("text/") && !mime.contains("json") && !mime.contains("xml"))
-}
 
 /// Applies `f` to every string in `v`, except under the keys in `skip` (and `data` inside binary media objects).
 /// True when a string changed.

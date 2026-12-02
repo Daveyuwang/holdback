@@ -251,6 +251,9 @@ fn clock() -> String {
 }
 
 async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    if headers.get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+        return error(None, StatusCode::UPGRADE_REQUIRED, "holdback proxy does not support WebSocket upgrades; use HTTP");
+    }
     let path = uri.path().trim_start_matches('/');
     let (name, rest) = path.split_once('/').unwrap_or((path, ""));
     let Some(base) = st.upstreams.get(name) else {
@@ -356,4 +359,35 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DISTILLED;
+
+    #[tokio::test]
+    async fn rejects_websocket_upgrade_with_426() {
+        let vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let store = std::env::temp_dir().join(format!("hb-ws-test-{}.json", std::process::id()));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app(vault, store)).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/openai/v1/responses"))
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+        let raw = resp.bytes().await.unwrap();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(body["error"]["message"].as_str().unwrap_or("").contains("WebSocket"));
+
+        srv.abort();
+    }
 }

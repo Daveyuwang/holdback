@@ -8,7 +8,7 @@ file covers how to work on the code.
 
 | Path | Contents |
 | --- | --- |
-| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex`, `status`, `review`, `keep`, `replace`, `hook`, `setup`, `doctor`, `spans <json>` |
+| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `hook`, `spans <json>` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |
@@ -16,7 +16,8 @@ file covers how to work on the code.
 | `rust/holdback/src/precision.rs` | Rules that keep hosts, ports, paths, dates and IDs and replace only the secret part |
 | `rust/holdback/src/vault.rs` | Placeholder assignment, the known-values pass, the user's keep and replace lists, restore, the saved map for hook mode |
 | `rust/holdback/src/hooks.rs` | Hook mode: Claude Code hook events in, hook answers out |
-| `rust/holdback/src/setup.rs` | `holdback doctor` and `holdback setup claude` |
+| `rust/holdback/src/service.rs` | Background proxy service (`holdback service install\|uninstall\|status`): LaunchAgent on macOS, `systemd --user` on Linux |
+| `rust/holdback/src/setup.rs` | Multi-harness `holdback init`, `holdback setup`, and `holdback doctor [--json]` across Claude Code, Codex, OpenCode, `dsh`, Antigravity (unsupported), and generic |
 | `install.sh`, `.github/workflows/release.yml` | The install script; the tag-triggered build, clean-machine check and draft release |
 | `rust/holdback/src/protocols.rs` | Anthropic Messages, OpenAI Chat Completions and Responses payload walking |
 | `rust/holdback/src/server.rs` | axum proxy, streaming rewrite, status page at `/_holdback` |
@@ -77,7 +78,8 @@ Run the checks that cover what changed.
 | `people()` or the crate lists in `bench/dev_eval.py` | They also decide the distilled model's training labels and the crates it leaves out: rebuild the data and look at the rows that changed |
 | `precision.rs` | `bench/detect_eval.py` (also `--seed 11`), `bench/public_eval.py` and `bench/dev_eval.py` (also `--held-out`), for the default detector and with `HOLDBACK_DETECTOR=privacy-filter` |
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
-| `protocols.rs`, `server.rs` | `bench/check_proxy.py`, then `bench/check_agents.py` with Claude Code and Codex |
+| `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/check_proxy.py`, then `bench/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
+| `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
 | `hooks.rs`, the plugin's hooks | `bench/check_hooks.py` and `bench/real_eval.py`, on more than one model |
 | A rule that changes what hook mode saves | `bench/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
 | A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector. A new task family in `bench/families.py` needs the task tables rerun on every model |
