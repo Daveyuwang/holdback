@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
+
+Includes all `0.3.0` changes below (`v0.2.3` was the previous tagged release). Keeps the pinned `v2` distilled model (`student-v3` is scheduled for `0.4.1`).
 
 - **Multi-harness setup (`AGENT_SETUP.md`, `holdback init`, `holdback doctor --json`, `holdback service`):**
   Added `AGENT_SETUP.md` so any agent harness can install, test, register and verify holdback on its own. Added

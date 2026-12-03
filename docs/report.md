@@ -1,6 +1,6 @@
 # holdback: reversible, structure-aware redaction for coding agents
 
-Technical report for holdback 0.3. Every number comes from a script in this repository; section 6 lists them.
+Technical report for holdback 0.4. Every number comes from a script in this repository; section 6 lists them.
 
 ## Summary
 
@@ -69,9 +69,10 @@ restores displayed text. Hook mode covers less than the proxy (not the system pr
 failed tool call), and it saves its placeholder map to a file only the user can read, because its placeholders stay
 in the conversation.
 
-**Fail closed.** If a request cannot be redacted, the proxy does not send it. In hook mode a replacement that does
-not fit a tool's output format is dropped by the host and the original sent, so holdback denies the tool call before
-it runs when it cannot answer.
+**Fail closed.** If a request cannot be redacted, the proxy does not send it. WebSocket upgrade probes (such as
+OpenCode on `/openai/v1/responses`) are rejected with `426 Upgrade Required` so clients fall back to redacted HTTP
+SSE instead of opening an unredacted tunnel. In hook mode a replacement that does not fit a tool's output format is
+dropped by the host and the original sent, so holdback denies the tool call before it runs when it cannot answer.
 
 ## 3. The detector
 
@@ -180,6 +181,7 @@ uv run python bench/detect_eval.py [--seed 11]   # generated tasks
 uv run python bench/public_eval.py [--compare]   # public sets, other tools
 uv run python bench/dev_eval.py [--held-out]     # false replacements on developer output
 uv run python bench/real_eval.py --model claude-haiku-5-5   # real sessions, needs a logged-in claude
+uv run python bench/check_harnesses.py           # offline multi-harness E2E (claude, codex, opencode, dsh)
 uv run python bench/speed.py                     # start time, memory, time per request
 uv run python bench/task_eval.py --runs 1        # task success, calls model APIs
 uv run --group distill python distill/heldout.py ~/.cache/holdback/holdback-student

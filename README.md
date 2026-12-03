@@ -10,7 +10,7 @@ and your files keep the real values.
 It runs in two ways. As a local proxy it redacts every request, for Claude Code, Codex, OpenCode, DeepSeek
 Harness (`dsh`), and any client that speaks the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses
 API. As hooks inside Claude Code it redacts what tools return, for sessions that cannot go through a proxy, such
-as the Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.3.
+as the Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.4.
 
 ## What it looks like
 
