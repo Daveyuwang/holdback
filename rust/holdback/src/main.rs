@@ -44,6 +44,8 @@ usage:
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
   holdback audit [--session PATH] [--repo DIR] [--json] [--all-turns]
                                                  audit an agent session: semantic units, claim-to-evidence ledger, locks
+  holdback watch [--port N] [--session PATH] [--repo DIR] [--no-open]
+                                                 open the interactive Decision Map & Lock-and-Steer workbench (default :8788)
   holdback lock [FILE...] [--id NAME] [--note TEXT] [--list] [--unlock ID] [--clear]
                                                  lock verified files/units and detect post-lock agent regressions
   holdback steer [--session PATH] [--repo DIR] [--reject TEXT]...
@@ -424,6 +426,7 @@ async fn main() -> Result<()> {
         Some("prune") => prune_cmd(&args[1..]).await,
         Some("reset") => reset_cmd(&args[1..]).await,
         Some("audit") => oversight::audit_cmd(&args[1..]),
+        Some("watch") => oversight::watch::watch_cmd(&args[1..]).await,
         Some("lock") => oversight::lock_cmd(&args[1..]),
         Some("steer") => oversight::steer_cmd(&args[1..]),
         Some("spans") if args.len() == 2 => spans(&args[1]).await,

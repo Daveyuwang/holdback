@@ -4,6 +4,7 @@ pub mod git;
 pub mod ledger;
 pub mod steer;
 pub mod trace;
+pub mod watch;
 
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;

@@ -107,7 +107,7 @@ pub fn strip_heredocs(cmd: &str) -> String {
     out.join("\n")
 }
 
-pub fn classify_checks_in_cmd(cmd: &str) -> Vec<(&'static str, bool)> {
+pub fn classify_checks_in_cmd(cmd: &str) -> Vec<(&'static str, bool, String)> {
     static PY_INLINE: OnceLock<Regex> = OnceLock::new();
     static SCOPED_PYTEST: OnceLock<Regex> = OnceLock::new();
     static SCOPED_UNITTEST: OnceLock<Regex> = OnceLock::new();
@@ -127,6 +127,7 @@ pub fn classify_checks_in_cmd(cmd: &str) -> Vec<(&'static str, bool)> {
 
     let cleaned = strip_heredocs(cmd);
     let mut found = Vec::new();
+    let mut seen: HashSet<(&'static str, String)> = HashSet::new();
     for raw_seg in cleaned.split(['\n', ';']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
         let seg = raw_seg.trim().trim_start_matches('(').trim();
         if seg.is_empty() || py_inline.is_match(seg).unwrap_or(false) {
@@ -140,7 +141,10 @@ pub fn classify_checks_in_cmd(cmd: &str) -> Vec<(&'static str, bool)> {
                         || s_cargo.is_match(seg).unwrap_or(false)
                         || s_js.is_match(seg).unwrap_or(false)
                         || s_go.is_match(seg).unwrap_or(false));
-                found.push((rule.kind, scoped));
+                let seg_short = truncate_chars(seg, 180);
+                if seen.insert((rule.kind, seg_short.clone())) {
+                    found.push((rule.kind, scoped, seg_short));
+                }
                 break;
             }
         }
@@ -581,7 +585,7 @@ fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
                                 if t_name == "Bash" {
                                     let cmd = t_inp.get("command").and_then(Value::as_str).unwrap_or("");
                                     let checks = classify_checks_in_cmd(cmd);
-                                    for (ckind, scoped) in checks {
+                                    for (ckind, scoped, seg_cmd) in checks {
                                         let mut cfail = failed;
                                         if !cfail && ckind == "test" && looks_like_test_pass_output(&out_s) == Some(false) {
                                             cfail = true;
@@ -589,7 +593,7 @@ fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
                                         owner.checks.push(CheckEvent {
                                             step: t_step,
                                             kind: ckind,
-                                            cmd: truncate_chars(&strip_heredocs(cmd), 180),
+                                            cmd: seg_cmd,
                                             scoped,
                                             exit_code: ec,
                                             failed: cfail,
@@ -879,11 +883,11 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
                                     {
                                         failed = true;
                                     }
-                                    for (ckind, scoped) in checks {
+                                    for (ckind, scoped, seg_cmd) in checks {
                                         owner.checks.push(CheckEvent {
                                             step: t_step,
                                             kind: ckind,
-                                            cmd: truncate_chars(&strip_heredocs(cmd), 180),
+                                            cmd: seg_cmd,
                                             scoped,
                                             exit_code: ec,
                                             failed,
@@ -935,12 +939,23 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
     })
 }
 
-/// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
-pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var("HOME").ok()?);
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub path: PathBuf,
+    pub harness: &'static str,
+    pub label: String,
+    pub size_kb: u64,
+    pub modified_unix: u64,
+}
+
+/// Discover Claude Code and Codex transcripts matching `repo_root`, newest first.
+pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
+    let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) else {
+        return Vec::new();
+    };
     let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
     let repo_str = canonical.to_string_lossy().to_string();
-    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(SystemTime, &'static str, PathBuf)> = Vec::new();
 
     // 1. Claude Code: ~/.claude/projects/<encoded-cwd>/*.jsonl
     let encoded = repo_str.replace('/', "-");
@@ -952,24 +967,44 @@ pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
                 && let Ok(meta) = p.metadata()
                 && let Ok(mt) = meta.modified()
             {
-                candidates.push((mt, p));
+                candidates.push((mt, "claude", p));
             }
         }
     }
 
-    // 2. Codex: newest 25 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
+    // 2. Codex: newest 30 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
     let codex_root = home.join(".codex").join("sessions");
     let mut codex_files = Vec::new();
     collect_jsonl_recursive(&codex_root, &mut codex_files);
     codex_files.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (mt, p) in codex_files.into_iter().take(25) {
+    for (mt, p) in codex_files.into_iter().take(30) {
         if codex_session_cwd(&p).is_some_and(|c| c == repo_str || c.starts_with(&format!("{repo_str}/"))) {
-            candidates.push((mt, p));
+            candidates.push((mt, "codex", p));
         }
     }
 
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    candidates.into_iter().next().map(|(_, p)| p)
+    candidates
+        .into_iter()
+        .take(25)
+        .map(|(mt, harness, path)| {
+            let size_kb = path.metadata().map_or(0, |m| m.len() / 1024);
+            let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string();
+            SessionInfo {
+                path,
+                harness,
+                label: truncate_chars(&label, 36),
+                size_kb,
+                modified_unix,
+            }
+        })
+        .collect()
+}
+
+/// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
+pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
+    list_sessions(repo_root).into_iter().next().map(|s| s.path)
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
@@ -1042,7 +1077,7 @@ mod tests {
         let cmd = "python3 - <<'EOF'\n# cargo clippy --release\nopen('a.txt','w').write('pytest')\nEOF\n";
         assert!(classify_checks_in_cmd(cmd).is_empty());
         let real = "cargo clippy --release && cargo test --release";
-        let kinds: Vec<_> = classify_checks_in_cmd(real).into_iter().map(|(k, _)| k).collect();
+        let kinds: Vec<_> = classify_checks_in_cmd(real).into_iter().map(|(k, _, _)| k).collect();
         assert_eq!(kinds, vec!["lint", "test"]);
     }
 }

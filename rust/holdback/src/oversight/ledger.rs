@@ -22,9 +22,21 @@ pub struct Alert {
 }
 
 #[derive(Debug, Clone)]
+pub struct TimelineStep {
+    pub step: usize,
+    pub kind: &'static str, // "edit" | "test" | "lint" | "typecheck" | "build"
+    pub label: String,
+    pub detail: String,
+    pub failed: bool,
+    pub scoped: bool,
+    pub after_last_test: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct TurnSummary {
     pub turn_idx: usize,
     pub prompt_preview: String,
+    pub summary_preview: String,
     pub tool_calls: usize,
     pub failed_calls: usize,
     pub compactions: usize,
@@ -32,6 +44,7 @@ pub struct TurnSummary {
     pub checks_passed: usize,
     pub checks_failed: usize,
     pub status: &'static str, // "verified" | "stale" | "unverified" | "failed" | "no_code_edits"
+    pub timeline: Vec<TimelineStep>,
     pub alerts: Vec<Alert>,
 }
 
@@ -51,6 +64,7 @@ pub struct AuditReport {
     pub compression_pct: f64,
     pub high_churn_files: BTreeMap<String, usize>,
     pub semantic_units: Vec<SemanticUnit>,
+    pub file_diffs: BTreeMap<String, Vec<String>>,
     pub alerts: Vec<Alert>,
     pub turns: Vec<TurnSummary>,
     pub outbound_sightings: usize,
@@ -204,6 +218,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
     let mut turn_summaries: Vec<TurnSummary> = Vec::new();
     let mut all_file_edits: BTreeMap<String, usize> = BTreeMap::new();
     let mut file_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut file_diffs: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (f, syms) in repo.current_diff_symbols() {
         file_symbols.entry(f).or_default().extend(syms);
@@ -226,7 +241,23 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
                 *all_file_edits.entry(rel.clone()).or_default() += 1;
                 let syms = extract_symbols_from_lines(&e.added);
                 if !syms.is_empty() {
-                    file_symbols.entry(rel).or_default().extend(syms);
+                    file_symbols.entry(rel.clone()).or_default().extend(syms);
+                }
+                if !e.removed.is_empty() || !e.added.is_empty() {
+                    let entry = file_diffs.entry(rel).or_default();
+                    if entry.len() < 120 {
+                        entry.push(format!("@@ T{:02} S{} ({}) @@", t.turn_idx, e.step, e.source));
+                        for l in e.removed.iter().take(24) {
+                            if entry.len() < 120 {
+                                entry.push(format!("-{l}"));
+                            }
+                        }
+                        for l in e.added.iter().take(24) {
+                            if entry.len() < 120 {
+                                entry.push(format!("+{l}"));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -434,9 +465,38 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
 
         alerts.extend(turn_alerts.iter().cloned());
         if !code_edits.is_empty() || !t.checks.is_empty() || !turn_alerts.is_empty() {
+            let mut timeline: Vec<TimelineStep> = Vec::new();
+            for (rel, e) in &code_edits {
+                timeline.push(TimelineStep {
+                    step: e.step,
+                    kind: "edit",
+                    label: rel.clone(),
+                    detail: format!("{} (-{}/+{})", e.source, e.removed.len(), e.added.len()),
+                    failed: false,
+                    scoped: false,
+                    after_last_test: is_logic_rel(rel) && last_test_pass.is_some_and(|ts| e.step > ts),
+                });
+            }
+            for c in &t.checks {
+                timeline.push(TimelineStep {
+                    step: c.step,
+                    kind: c.kind,
+                    label: truncate_chars(&c.cmd.replace('\n', " "), 110),
+                    detail: match c.exit_code {
+                        Some(ec) => format!("exit {ec}{}", if c.scoped { " (subset)" } else { "" }),
+                        None => if c.scoped { "subset".into() } else { String::new() },
+                    },
+                    failed: c.failed,
+                    scoped: c.scoped,
+                    after_last_test: false,
+                });
+            }
+            timeline.sort_by_key(|s| s.step);
+
             turn_summaries.push(TurnSummary {
                 turn_idx: t.turn_idx,
-                prompt_preview: truncate_chars(&t.user_prompt.replace('\n', " "), 90),
+                prompt_preview: truncate_chars(&t.user_prompt.replace('\n', " "), 120),
+                summary_preview: truncate_chars(&final_text.replace('\n', " "), 260),
                 tool_calls: t.tool_calls,
                 failed_calls: t.failed_calls,
                 compactions: t.compactions,
@@ -444,6 +504,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
                 checks_passed: passing_checks.len(),
                 checks_failed: failing_checks.len(),
                 status,
+                timeline,
                 alerts: turn_alerts,
             });
         }
@@ -474,6 +535,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
         compression_pct,
         high_churn_files,
         semantic_units,
+        file_diffs,
         alerts,
         turns: turn_summaries,
         outbound_sightings: count_masked_sightings(),
@@ -518,11 +580,13 @@ impl AuditReport {
             },
             "high_churn_files": self.high_churn_files,
             "semantic_units": self.semantic_units.iter().map(SemanticUnit::to_json).collect::<Vec<_>>(),
+            "file_diffs": self.file_diffs,
             "alert_counts": counts,
             "alerts": self.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
             "turns": self.turns.iter().map(|t| json!({
                 "turn": t.turn_idx,
                 "prompt": t.prompt_preview,
+                "summary": t.summary_preview,
                 "tool_calls": t.tool_calls,
                 "failed_calls": t.failed_calls,
                 "compactions": t.compactions,
@@ -530,6 +594,15 @@ impl AuditReport {
                 "checks_passed": t.checks_passed,
                 "checks_failed": t.checks_failed,
                 "status": t.status,
+                "timeline": t.timeline.iter().map(|s| json!({
+                    "step": s.step,
+                    "kind": s.kind,
+                    "label": s.label,
+                    "detail": s.detail,
+                    "failed": s.failed,
+                    "scoped": s.scoped,
+                    "after_last_test": s.after_last_test,
+                })).collect::<Vec<_>>(),
                 "alerts": t.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
