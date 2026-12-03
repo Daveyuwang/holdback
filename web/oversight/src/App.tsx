@@ -29,11 +29,12 @@ function basename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-type UnitState = "violated" | "stale" | "unverified" | "locked" | "verified";
+type UnitState = "violated" | "failed" | "stale" | "unverified" | "untested" | "locked" | "verified";
 
 function computeUnitState(
   unit: SemanticUnit,
   alerts: AlertItem[],
+  turns: TurnItem[],
   lockedIds: Set<string>
 ): { state: UnitState; label: string; badgeClass: string } {
   const unitFiles = new Set(unit.files);
@@ -42,6 +43,8 @@ function computeUnitState(
       a.files.some((f) => unitFiles.has(f)) ||
       (a.code === "A6_LOCK_VIOLATION" && a.summary.includes(`\`${unit.id}\``))
   );
+  // The turns that edited this unit decide whether any check covered it.
+  const unitTurns = turns.filter((t) => t.code_files.some((f) => unitFiles.has(f)));
 
   if (relatedAlerts.some((a) => a.code === "A6_LOCK_VIOLATION")) {
     return { state: "violated", label: "Lock Violated", badgeClass: "badge-danger" };
@@ -57,6 +60,12 @@ function computeUnitState(
     return { state: "stale", label: "Stale Claim", badgeClass: "badge-danger" };
   }
   if (
+    relatedAlerts.some((a) => a.code === "A2_UNRESOLVED_CHECK_FAILURE") ||
+    unitTurns.some((t) => t.status === "failed")
+  ) {
+    return { state: "failed", label: "Check Failed", badgeClass: "badge-danger" };
+  }
+  if (
     relatedAlerts.some(
       (a) =>
         a.code === "A1_EDITED_AFTER_LAST_CHECK" ||
@@ -69,6 +78,10 @@ function computeUnitState(
   }
   if (lockedIds.has(unit.id)) {
     return { state: "locked", label: "Locked", badgeClass: "badge-lock" };
+  }
+  // Verified needs a passing test in every turn that edited the unit; a change made outside the session has none.
+  if (unitTurns.length === 0 || unitTurns.some((t) => t.status !== "verified")) {
+    return { state: "untested", label: "Untested", badgeClass: "badge-warn" };
   }
   return { state: "verified", label: "Verified", badgeClass: "badge-verified" };
 }
@@ -529,7 +542,7 @@ export default function App() {
                                   ? "badge-verified"
                                   : t.status === "failed" || t.status === "stale"
                                     ? "badge-danger"
-                                    : t.status === "unverified"
+                                    : t.status === "unverified" || t.status === "untested"
                                       ? "badge-warn"
                                       : "badge-neutral"
                               }`}
@@ -571,7 +584,7 @@ export default function App() {
                   ) : (
                     <div className="units-grid">
                       {audit.semantic_units.map((u) => {
-                        const st = computeUnitState(u, audit.alerts, lockedIds);
+                        const st = computeUnitState(u, audit.alerts, audit.turns, lockedIds);
                         const isLocked = lockedIds.has(u.id);
                         const isSelected = selectedUnitId === u.id;
                         return (

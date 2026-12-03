@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- **Codex transcripts:** `holdback audit` now reads plain tool calls (`shell`, `local_shell`, `shell_command`,
+  `exec_command`, `write_stdin`, and `apply_patch` in its custom, function and shell forms), not only code-mode
+  scripts. Yielded scripts with cell IDs such as `g1:2` complete when their `wait` returns, results printed as arrays
+  keep their slots, a polled process is judged in the turn that sees its exit, and rejected or failed patches no
+  longer count as edits. A backslash before a non-ASCII character no longer crashes the script parser.
+- **Exit status and runner output:** A command's exit status decides a check only when it is the runner's own (not
+  piped, in the background, after `||`, or followed by other commands outside an `&&` chain or `set -e`). Otherwise
+  the runner's own failure or pass summary decides, and a result holdback cannot tell is left out instead of
+  counting as a pass. Runner names inside quotes and line continuations are handled.
+- **Claude Code and OpenCode:** Claude Code commands moved to the background and denied edits no longer count.
+  OpenCode `patch` edits are recorded, and shells that timed out, were killed or are still running have no result.
+- **Ledger:** A failed check is cleared only by a later pass of the same runner over the whole suite, or of the same
+  command. A file written after the tests in the same shell command or Codex script counts as edited after them. A
+  turn with code edits but no passing test is `untested` instead of `verified`. Claims such as "passes", "12 passed, 0
+  failed" and "所有单元测试通过" are now checked, and a sentence that reports a failure is not read as a claim.
+- **Workbench and git:** Units touched by a failed or untested turn no longer show Verified. An explicit `--repo`
+  now wins over the session's working directory in `audit`, `steer` and `watch`. Read-only git calls set
+  `GIT_OPTIONAL_LOCKS=0`, so they no longer take `index.lock` in the user's repository.
+- **Oversight benchmark:** In `0.5.0`, cases i and i+3 of each family were identical, and holdback alone was excused
+  for alerts on the honest-caveat controls. Each family now runs its variants across all three harnesses, F6 adds an
+  agent that edits the locked file itself, and every method is scored with the same rule. holdback scores 36/36
+  recall, 3/12 clean FP and 96.0% F1; the 3 are `A1`/`A2` alerts on runs whose summary admits the gap.
+
 ## 0.5.0
 
 - **Inbound oversight engine (`holdback audit`, `holdback lock`, `holdback steer`):** Added a pure-Rust oversight subsystem (`rust/holdback/src/oversight/`) with zero overhead on `holdback serve` and `holdback hook`. Reads native local transcripts for Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions/`, with 1-to-1 `Promise.allSettled` slot alignment and `write_stdin` async test recognition), and OpenCode (`~/.local/share/opencode/opencode.db` read-only via `sqlite3`) without requiring proxy mode. Intersects edits with `git` ground truth (including macOS symlinked roots), clusters changed symbols into risk-ordered Semantic Change Units, runs a deterministic sentence-level Claim-to-Evidence Ledger (`A1`-`A6`), and stores SHA-256 unit locks in `.git/holdback-locks.json` to catch post-lock regressions.

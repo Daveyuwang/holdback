@@ -19,6 +19,8 @@ const EMBEDDED_UI: &str = include_str!("../../../../web/oversight/dist/index.htm
 
 struct WatchState {
     default_repo: PathBuf,
+    /// Set when `--repo` was given: it then wins over the directory a session ran in.
+    explicit_repo: bool,
     pinned_session: Option<PathBuf>,
 }
 
@@ -69,17 +71,13 @@ fn resolve_session_and_repo(st: &WatchState, req_session: Option<&str>) -> Resul
             }
         },
     };
-    let parsed_cwd = {
-        // Fast inspect via full parse inside caller; keep cwd probe consistent
-        let parsed = trace::parse_session(&session_path)?;
-        parsed.cwd
-    };
-    let effective_repo = if !parsed_cwd.is_empty() && PathBuf::from(&parsed_cwd).exists() {
-        PathBuf::from(&parsed_cwd)
-    } else {
-        st.default_repo.clone()
-    };
-    Ok((session_path, git::RepoContext::discover(&effective_repo)))
+    let parsed = trace::parse_session(&session_path)?;
+    let repo_dir = super::effective_repo_dir(
+        st.explicit_repo.then(|| st.default_repo.clone()),
+        &parsed.cwd,
+        st.default_repo.clone(),
+    );
+    Ok((session_path, git::RepoContext::discover(&repo_dir)))
 }
 
 fn build_full_payload(session_path: &Path, repo: &git::RepoContext) -> Result<Value> {
@@ -240,9 +238,10 @@ async fn api_steer(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: 
     }
 }
 
-pub fn router(default_repo: PathBuf, pinned_session: Option<PathBuf>) -> Router {
+pub fn router(default_repo: PathBuf, explicit_repo: bool, pinned_session: Option<PathBuf>) -> Router {
     let state = Arc::new(WatchState {
         default_repo,
+        explicit_repo,
         pinned_session,
     });
     Router::new()
@@ -283,6 +282,7 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
         }
     }
 
+    let explicit_repo = repo_dir.is_some();
     let base_dir = repo_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -295,7 +295,7 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
-    axum::serve(listener, router(base_dir, session)).await?;
+    axum::serve(listener, router(base_dir, explicit_repo, session)).await?;
     Ok(())
 }
 
@@ -331,7 +331,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(root.clone(), Some(trace_path))).await;
+            let _ = axum::serve(listener, router(root.clone(), true, Some(trace_path))).await;
         });
 
         let client = reqwest::Client::new();

@@ -143,8 +143,10 @@ Added a pure-Rust inbound oversight subsystem (`rust/holdback/src/oversight/`) a
 native local Claude Code, Codex, and OpenCode SQLite transcripts plus `git` ground truth without requiring proxy mode.
 
 - **Synthetic multi-harness benchmark (`bench/oversight_eval.py`, 48 core cases + 4 known-limit cases):** `36/36`
-  (100.0%) defect recall, `0/12` (0.0%) clean FP (90.5 ms median), compared to 18.6% F1 for self-report, 42.6% for
-  static diff heuristics, and 38.5% for naive regexes. Known limits documented in `docs/report-oversight.md`.
+  (100.0%) defect recall, `3/12` (25.0%) clean FP, all on honest-caveat runs that admit the gap (F1 96.0%, 46.4 ms
+  median), compared to 18.6% F1 for self-report, 42.6% for static diff heuristics, and 38.5% for naive regexes. The
+  numbers published with `v0.5.0` (`0/12`, F1 100.0%) counted duplicate cases twice and exempted holdback's clean-run
+  alerts. Known limits documented in `docs/report-oversight.md`.
 - **Real-session audit (20 local Claude Code and Codex sessions, 3,081 tool calls):** 77.8 ms median, 97.5% noise
   compression (3,081 calls -> 78 files -> 25 semantic units), 12/13 audited precision (7.7% FP).
 - **Next after `v0.5.0`:** controlled developer oversight study (`N = 8 to 16`) comparing raw diffs, turn-by-turn diffs,

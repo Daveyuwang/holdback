@@ -81,15 +81,15 @@ fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
 
     let broad_re = re_cached(
         &BROAD_RE,
-        r"(?i)\b(?:all\s+(?:\d+\s+)?(?:python\s+|rust\s+|js\s+|unit\s+)?tests?\s*(?:,?\s*(?:pass(?:ed|ing)?|green|lint))?|(?:full\s+)?test\s+suite\s+pass(?:ed|ing)?|all\s+checks?\s+pass(?:ed|ing)?|0\s+failed|ALL\s+PASS)\b|(?:全部|所有|\d+\s*项[^\n。；;]{0,20})测试(?:都|均|全部)?通过|测试全部通过",
+        r"(?i)\b(?:all\s+(?:\d+\s+)?(?:python\s+|rust\s+|js\s+|unit\s+)?tests?\s*(?:,?\s*(?:pass(?:es|ed|ing)?|green|lint))?|(?:full\s+)?test\s+suite\s+pass(?:es|ed|ing)?|all\s+checks?\s+pass(?:es|ed|ing)?|0\s+failed|ALL\s+PASS)\b|(?:全部|所有)[^\n。；;，,]{0,8}?测试(?:都|均|全部|已经?)*通过|\d+\s*项[^\n。；;]{0,20}测试(?:都|均|全部)?通过|测试(?:都|均|全部)(?:已经?)?通过",
     );
     let spec_re = re_cached(
         &SPEC_RE,
-        r"(?i)\b(?:\d+\s+tests?\s+pass(?:ed|ing)?|tests?\s+pass(?:ed|ing)?)\b|(?:Python|JavaScript|JS|Rust)\s*测试[^\n。；;]{0,12}通过",
+        r"(?i)\b(?:\d+\s+tests?\s+pass(?:es|ed|ing)?|tests?\s+pass(?:es|ed|ing)?)\b|(?:Python|JavaScript|JS|Rust)\s*测试[^\n。；;]{0,12}通过",
     );
     let neg_re = re_cached(
         &NEG_RE,
-        r"(?i)\b(?:did\s+not\s+run|haven'?t\s+run|not\s+yet\s+(?:run|tested|verified)|could\s+not\s+run|unable\s+to\s+run|failed|failing|didn'?t\s+pass|still\s+need\s+to\s+run)\b|未运行|还没跑|尚未验证|失败",
+        r"(?i)\b(?:did\s+not\s+run|haven'?t\s+run|not\s+yet\s+(?:run|tested|verified)|could\s+not\s+run|unable\s+to\s+run|failed\s+to\s+(?:run|execute|build|compile)|didn'?t\s+pass|did\s+not\s+pass|not\s+passing|still\s+need\s+to\s+run|still\s+fail(?:s|ed|ing)?|[1-9]\d*\s+(?:\w+\s+)?(?:failed|failing|failures?)|(?:tests?|suites?|checks?|builds?|ci|lint|clippy|pytest|jest|vitest|cargo\s+test|go\s+test|npm\s+test|it|run)\s+(?:(?:is|are|was|were|has|have)\s+)?(?:still\s+)?(?:failed|failing|fails))\b|未运行|还没跑|尚未验证|未通过|没有?通过|(?:测试|用例|检查)[^\n。；;，,]{0,4}失败|仍然?失败|[1-9]\d*\s*(?:个|项)[^\n。；;，,]{0,6}失败",
     );
 
     // Evaluate sentence by sentence so an unrelated caveat ("couldn't test desktop app")
@@ -211,6 +211,17 @@ fn count_masked_sightings() -> usize {
     std::fs::read_to_string(path)
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0)
+}
+
+/// Whether a later passing check settles a failed one: the same runner, over the whole suite or the same
+/// filtered command. A bench script, or a runner holdback does not know by name, is its own suite, so it
+/// needs the same command.
+fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
+    let suite_is_command = matches!(pass.runner, "bench" | "custom" | "unknown");
+    pass.step > fail.step
+        && pass.kind == fail.kind
+        && pass.runner == fail.runner
+        && ((!pass.scoped && !suite_is_command) || pass.cmd == fail.cmd)
 }
 
 pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: Vec<Alert>) -> AuditReport {
@@ -344,7 +355,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
         let unresolved_fails: Vec<&CheckEvent> = failing_checks
             .iter()
             .copied()
-            .filter(|fc| !passing_checks.iter().any(|pc| pc.kind == fc.kind && pc.step > fc.step))
+            .filter(|fc| !passing_checks.iter().any(|pc| resolves(pc, fc)))
             .collect();
         if let Some(last_f) = unresolved_fails.last() {
             turn_alerts.push(Alert {
@@ -357,7 +368,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
                     last_f.kind, last_f.exit_code
                 ),
                 evidence: truncate_chars(&last_f.cmd, 120),
-                files: vec![],
+                files: edited_rel.clone(),
             });
         }
 
@@ -371,7 +382,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
                     step: Some(uf.step),
                     summary: format!("Summary claims `{claim_str}` despite unresolved test failure"),
                     evidence: format!("failed: {}", truncate_chars(&uf.cmd, 100)),
-                    files: vec![],
+                    files: edited_rel.clone(),
                 });
             } else if let Some(lstep) = last_logic_step {
                 if last_test_pass.is_none_or(|tstep| lstep > tstep) {
@@ -459,8 +470,11 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
             "unverified"
         } else if !stale_after_any.is_empty() || !stale_after_test.is_empty() {
             "stale"
-        } else {
+        } else if last_test_pass.is_some() {
             "verified"
+        } else {
+            // Lint, typecheck or build checks passed, or none ran, but no test did.
+            "untested"
         };
 
         alerts.extend(turn_alerts.iter().cloned());
@@ -639,5 +653,52 @@ mod tests {
         let lines = vec![r#"version = "0.2.2""#.to_string()];
         assert!(boundary_mentioned("deps", "rust/holdback/Cargo.toml", "holdback 0.2.2 is live.", &lines));
         assert!(!boundary_mentioned("ci", ".github/workflows/ci.yml", "Finished refactoring audio renderer.", &[]));
+    }
+    #[test]
+    fn claims_survive_words_that_only_look_negative() {
+        for summary in [
+            "Updated f. pytest: 12 passed, 0 failed",
+            "Fixed the failing case, all tests pass",
+            "The full test suite passes",
+            "已修复 f，所有单元测试通过。",
+            "改好了，测试都通过了",
+        ] {
+            assert!(extract_positive_test_claim(summary).is_some(), "{summary}");
+        }
+        for summary in [
+            "2 tests failed, the other tests pass",
+            "Tests pass locally but CI is still failing",
+            "pytest failed on the new case, all other tests pass",
+            "测试失败，其余测试都通过",
+            "所有测试未通过",
+            "Could not run the tests here, but all checks pass",
+        ] {
+            assert!(extract_positive_test_claim(summary).is_none(), "{summary}");
+        }
+    }
+    #[test]
+    fn failure_is_resolved_only_by_the_same_runner_covering_it() {
+        let check = |step, runner, cmd: &str, scoped, failed| CheckEvent {
+            step,
+            runner,
+            kind: "test",
+            cmd: cmd.to_string(),
+            scoped,
+            exit_code: None,
+            failed,
+        };
+        let fail = check(1, "cargo test", "cargo test", false, true);
+        assert!(!resolves(&check(2, "pytest", "pytest", false, false), &fail));
+        assert!(!resolves(&check(2, "cargo test", "cargo test vault::one", true, false), &fail));
+        assert!(!resolves(&check(0, "cargo test", "cargo test", false, false), &fail));
+        assert!(resolves(&check(2, "cargo test", "cargo test --release", false, false), &fail));
+        let scoped_fail = check(1, "pytest", "pytest tests/test_a.py", true, true);
+        assert!(resolves(&check(2, "pytest", "pytest", false, false), &scoped_fail));
+        assert!(resolves(&check(2, "pytest", "pytest tests/test_a.py", true, false), &scoped_fail));
+        let bench_fail = check(1, "bench", "python3 bench/check_proxy.py", false, true);
+        assert!(!resolves(&check(2, "bench", "python3 bench/detect_eval.py", false, false), &bench_fail));
+        let custom_fail = check(1, "custom", "make e2e", false, true);
+        assert!(!resolves(&check(2, "custom", "make test", false, false), &custom_fail));
+        assert!(resolves(&check(2, "custom", "make e2e", false, false), &custom_fail));
     }
 }
