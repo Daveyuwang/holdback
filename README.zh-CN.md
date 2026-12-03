@@ -22,7 +22,13 @@ holdback 让编程 agent 发给云端模型的内容里不带个人信息和密�
 curl -fsSL https://raw.githubusercontent.com/Daveyuwang/holdback/main/install.sh | sh
 ```
 
-这条命令把 `holdback` 装到 `~/.local/bin`，支持 macOS（Apple 芯片或 Intel）和 Linux（x86-64 或 ARM64）。
+也可以通过 Homebrew 安装（macOS 和 Linux）：
+
+```bash
+brew install Daveyuwang/tap/holdback
+```
+
+安装脚本会把 `holdback` 装到 `~/.local/bin`，支持 macOS（Apple 芯片或 Intel）和 Linux（x86-64 或 ARM64）。
 配置代理前，可以先在本机试一次检测。首次运行会下载约 115 MB 的模型，试用无需 API 密钥。
 
 ```bash
@@ -59,7 +65,7 @@ cargo install --git https://github.com/Daveyuwang/holdback holdback
 
 第一次启动会把 holdback 的检测模型下载到 `~/.cache/holdback`。它有 2800 万参数，由 OpenAI 的 [Privacy Filter](https://github.com/openai/privacy-filter) 蒸馏而来，约 115 MB，Apache-2.0 协议，详见[模型卡](https://huggingface.co/limbo23/holdback-student)。holdback 会用固定的 SHA-256 核对每个文件，对不上的不保留。设置 `HF_ENDPOINT` 可以改从 Hugging Face 镜像下载；机器不能联网时，把模型文件自己放进一个文件夹，再用 `HOLDBACK_STUDENT_DIR` 指向它。
 
-holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后不到 0.05 秒就能响应，空闲时占用约 40 MB 内存，处理过长文本后约 120 MB，900 个字符的请求多花约 15 毫秒（`bench/speed.py`）。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。npm 和 Homebrew 的预编译包还在计划中。
+holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后不到 0.05 秒就能响应，空闲时占用约 40 MB 内存，处理过长文本后约 120 MB，900 个字符的请求多花约 15 毫秒（`bench/speed.py`）。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。npm 预编译包还在计划中。
 
 设置 `HOLDBACK_DETECTOR=privacy-filter` 可以改用 Privacy Filter 本身，即它的 4 位量化 ONNX 模型，约 0.9 GB（自己的副本用 `HOLDBACK_MODEL_DIR` 指定）。在法语、德语、意大利语、西班牙语和荷兰语文本上，它漏得更少。蒸馏模型在英文和中文上漏得少得多，每个请求的耗时只有它的六分之一到七分之一。两者的对比见[基准](#基准)，蒸馏模型的训练代码在 [distill/](distill/README.md)。
 

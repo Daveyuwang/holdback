@@ -36,7 +36,13 @@ reached 100% on all three. [Benchmark](#benchmark) has the full tables and the c
 curl -fsSL https://raw.githubusercontent.com/Daveyuwang/holdback/main/install.sh | sh
 ```
 
-This installs `holdback` to `~/.local/bin` on macOS (Apple silicon or Intel) and Linux (x86-64 or ARM64).
+Or with Homebrew (macOS and Linux):
+
+```bash
+brew install Daveyuwang/tap/holdback
+```
+
+The install script puts `holdback` in `~/.local/bin` on macOS (Apple silicon or Intel) and Linux (x86-64 or ARM64).
 Try the detector before configuring an agent. The first run downloads the 115 MB model. The sample runs locally
 and needs no API key.
 
@@ -90,7 +96,7 @@ holdback runs the model with its own code and maps the weight file into memory i
 file counts as file cache, which the system can reclaim. The proxy answers less than 0.05 seconds after it starts,
 uses about 40 MB of memory when idle and about 120 MB after long inputs, and adds about 15 ms to a request of 900
 characters (`bench/speed.py`). On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust
-library. Homebrew and npm packages are planned.
+library. An npm package is planned.
 
 `HOLDBACK_DETECTOR=privacy-filter` runs the Privacy Filter itself instead, in its 4-bit ONNX form (about 0.9 GB;
 `HOLDBACK_MODEL_DIR` names your own copy). It misses fewer values in French, German, Italian, Spanish and Dutch
