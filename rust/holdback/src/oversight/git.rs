@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone)]
 pub struct RepoContext {
     pub root: PathBuf,
+    pub canon_root: Option<PathBuf>,
     pub git_dir: Option<PathBuf>,
     pub tracked_files: HashSet<String>,
     pub dirty_files: HashSet<String>,
@@ -45,8 +46,10 @@ impl RepoContext {
                     .collect()
             })
             .unwrap_or_default();
+        let canon_root = root.canonicalize().ok();
         Self {
             root,
+            canon_root,
             git_dir,
             tracked_files,
             dirty_files,
@@ -59,20 +62,32 @@ impl RepoContext {
         if norm.is_empty() || norm.contains('$') {
             return None;
         }
-        let root_str = self.root.to_string_lossy().replace('\\', "/");
-        let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
-        let rel = if let Some(stripped) = norm.strip_prefix(&root_prefix) {
-            stripped.to_string()
-        } else if norm.starts_with('/') {
-            // Try canonical prefix match (handles macOS /private/var vs /var or symlinks)
-            let canon_root = self.root.canonicalize().ok().map(|p| format!("{}/", p.to_string_lossy().trim_end_matches('/')));
-            if let Some(cp) = canon_root
-                && let Some(stripped) = norm.strip_prefix(&cp)
-            {
-                stripped.to_string()
-            } else {
-                return None;
+        let strip_prefix_from = |candidate: &str| -> Option<String> {
+            let root_str = self.root.to_string_lossy().replace('\\', "/");
+            let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
+            if let Some(stripped) = candidate.strip_prefix(&root_prefix) {
+                return Some(stripped.to_string());
             }
+            if let Some(cr) = &self.canon_root {
+                let cp = format!("{}/", cr.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
+                if let Some(stripped) = candidate.strip_prefix(&cp) {
+                    return Some(stripped.to_string());
+                }
+            }
+            None
+        };
+        let rel = if let Some(s) = strip_prefix_from(&norm) {
+            s
+        } else if norm.starts_with('/') {
+            // Canonicalize file (or its parent if deleted) so logical symlink paths
+            // like macOS /var/folders -> /private/var/folders or symlinked worktrees match cleanly.
+            let p = Path::new(&norm);
+            let resolved = p.canonicalize().ok().or_else(|| {
+                let parent = p.parent()?.canonicalize().ok()?;
+                Some(parent.join(p.file_name()?))
+            });
+            let resolved_str = resolved?.to_string_lossy().replace('\\', "/");
+            strip_prefix_from(&resolved_str)?
         } else {
             norm.trim_start_matches("./").to_string()
         };
@@ -374,6 +389,7 @@ mod tests {
     fn clusters_by_risk_and_links_related_tests() {
         let repo = RepoContext {
             root: PathBuf::from("/tmp/nonexistent-hb-test"),
+            canon_root: None,
             git_dir: None,
             tracked_files: HashSet::new(),
             dirty_files: HashSet::new(),
@@ -387,5 +403,34 @@ mod tests {
         assert_eq!(units[0].category, "boundary");
         let core = units.iter().find(|u| u.category == "core").unwrap();
         assert!(core.related_units.iter().any(|r| r.starts_with("tests:")));
+    }
+
+    #[test]
+    fn resolves_symlinked_repo_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hb-sym-test-{}-{nanos}", std::process::id()));
+        let real_repo = base.join("real");
+        let link_repo = base.join("link");
+        std::fs::create_dir_all(real_repo.join("src")).unwrap();
+        std::fs::write(real_repo.join("src/app.py"), "x = 1\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+
+        let repo = RepoContext {
+            root: real_repo.canonicalize().unwrap(),
+            canon_root: real_repo.canonicalize().ok(),
+            git_dir: None,
+            tracked_files: HashSet::from(["src/app.py".to_string()]),
+            dirty_files: HashSet::new(),
+        };
+        #[cfg(unix)]
+        {
+            let logical = link_repo.join("src/app.py");
+            assert_eq!(repo.repo_relative(&logical.to_string_lossy()).as_deref(), Some("src/app.py"));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -32,6 +32,12 @@ fn allowed_session(st: &WatchState, candidate: &Path) -> bool {
         return true;
     }
     let s = candidate.to_string_lossy();
+    if let Some(id) = s.strip_prefix("opencode://")
+        && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return true;
+    }
     if let Ok(home) = std::env::var("HOME") {
         let claude_root = format!("{home}/.claude/projects/");
         let codex_root = format!("{home}/.codex/sessions/");

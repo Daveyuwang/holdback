@@ -8,7 +8,9 @@ file covers how to work on the code.
 
 | Path | Contents |
 | --- | --- |
-| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `hook`, `spans <json>` |
+| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `audit`, `watch`, `lock`, `steer`, `hook`, `spans <json>` |
+| `rust/holdback/src/oversight/` | Inbound oversight engine (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`): Claude Code, Codex and OpenCode transcript ingestion, git ground-truth symbol clustering, Claim-to-Evidence Ledger, Lock-and-Steer state and localhost-only `axum` workbench server |
+| `web/oversight/` | Embedded React/TypeScript single-file UI (`dist/index.html`) served by `holdback watch` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |
@@ -80,6 +82,7 @@ Run the checks that cover what changed.
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
 | `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/check_proxy.py`, then `bench/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
+| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if UI changed, `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, and `uv run python bench/oversight_eval.py` |
 | `hooks.rs`, the plugin's hooks | `bench/check_hooks.py` and `bench/real_eval.py`, on more than one model |
 | A rule that changes what hook mode saves | `bench/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
 | A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector. A new task family in `bench/families.py` needs the task tables rerun on every model |

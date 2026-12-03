@@ -197,6 +197,7 @@ mod tests {
         std::fs::write(root.join("lib.rs"), "fn ok() -> i32 { 1 }\n").unwrap();
         let repo = RepoContext {
             root: root.clone(),
+            canon_root: root.canonicalize().ok(),
             git_dir: Some(root.join(".git")),
             tracked_files: HashSet::from(["lib.rs".to_string()]),
             dirty_files: HashSet::new(),

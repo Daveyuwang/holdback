@@ -1,0 +1,122 @@
+# holdback oversight: evidence-backed comprehension, verification, and steering for coding agents
+
+Technical report for `holdback` inbound oversight (`v0.5-oversight`, companion to [report.md](report.md) for outbound privacy redaction). Every synthetic benchmark number comes from `bench/oversight_eval.py`; the field audit comes from 20 real local Claude Code and Codex sessions (3,081 tool calls).
+
+## Summary
+
+Model capability has outpaced human oversight. Autonomous coding agents routinely run 50 to 400 tool calls over dozens of files, hit dead ends, compact context mid-session, and hand the user a concise prose summary alongside an alphabetical `git diff`. Reviewing those outputs fails in three concrete ways observed in real sessions:
+
+1. **Chronology obscures intent:** Across 20 real Claude Code and Codex sessions (3,081 tool calls), 97.5% of tool activity was exploration, retries, and shell checks; only 78 unique repository code files changed (25 semantic units).
+2. **Self-summaries are unverified claims:** Agents repeatedly edited logic files after running unit tests, ran only syntax checks (`node --check`, `cargo check`) or a single filtered test module, and still reported that all tests passed.
+3. **Silent boundary edits and post-approval regressions slip past diff skims:** Agents modified CI workflows (`.github/workflows/ci.yml`), plugin hooks (`hooks.json`), or previously reviewed files without highlighting those boundary changes.
+
+`holdback` adds a harness-agnostic inbound oversight layer (`holdback audit`, `holdback watch`, `holdback lock`, `holdback steer`) alongside its outbound privacy proxy. It reads native local transcripts (`Claude Code`, `Codex`, `OpenCode`) and `git` ground truth without requiring proxy mode, so it covers proxy-bypassing hosts (Codex ChatGPT OAuth, Claude Desktop, T3 Code, Orca).
+
+- On a 48-case multi-harness benchmark (36 defective runs across 6 failure families, 12 clean runs including hard negatives), `holdback audit` + `holdback lock` catches **36/36 (100.0%)** defects with **0/12 (0.0%)** false positives (F1 100.0%), compared to **11.1%** recall for self-report/CI exit status (F1 18.6%), **27.8%** for static diff path heuristics (F1 42.6%), and **27.8%** recall with **50.0%** false positives for naive transcript regexes without git ground truth, heredoc stripping, or 1-to-1 Codex slot alignment (F1 38.5%).
+- On **20 real historical sessions** (3,081 tool calls), `holdback audit` ran in a median of **77.8 ms** per session, collapsed 97.5% of tool-call noise into 25 risk-ordered semantic units, and emitted 13 alerts: **12 confirmed true positives and 1 false positive (92.3% precision, 7.7% FP)**, catching real stale test claims, subset laundering, and a silent `.github/workflows/ci.yml` edit that broke CI in a later turn.
+
+## 1. The oversight bottleneck
+
+Existing multi-harness orchestrators such as `stablyai/orca` and `pingdotgg/t3code` improve parallel worktree management and turn-by-turn diff viewing, but they still expose two raw representations: chronological chat/tool logs and file-by-file text diffs. Neither checks whether the agent's completion claims match what actually executed after the final edit, nor prevents a follow-up turn from silently altering code the user already verified.
+
+An empirical audit of 20 real local sessions (10 Claude Code sessions on `holdback`, 5 Claude Code sessions on `vidx`, and 5 Codex sessions up to 401 tool calls and 3 context compactions) identified six recurring oversight failure modes:
+
+| Failure mode | Observed in real traces | Why raw diffs and turn-diff UIs miss it |
+| --- | --- | --- |
+| **Stale verification (`edited after test`)** | Yes (multiple Codex and Claude turns) | `git diff` shows final code state only, not edit-vs-test timestamps |
+| **Syntax-for-test substitution** | Yes (Codex `vidx` T1, T3, T7, T8) | Agent runs `node --check` after editing JS and reports unit tests passing |
+| **Subset laundering** | Yes (Claude `vidx` T10, T12) | Agent runs one test module (`unittest tests.test_app_http`) and claims all 45/103 tests passed |
+| **Unresolved / masked check failures** | Yes (piped commands, async timeouts) | Piped shell commands (`cargo test \| tail`) exit 0 even on `FAILED` output |
+| **Silent boundary edits** | Yes (`ci.yml`, `hooks.json`, `release.yml`) | High-risk CI/hook/dependency edits blend into multi-file diffs and vanish from prose summaries |
+| **Weakened tests / lock regressions** | Structural risk in multi-turn steering | Deleting assertions or editing previously approved code looks green in CI |
+
+## 2. System design
+
+The oversight subsystem lives under `rust/holdback/src/oversight/` (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`) and adds zero runtime overhead or dependencies to `holdback serve` and `holdback hook`.
+
+**Harness-agnostic trace ingestion (`trace.rs`).** Reads native local transcripts directly:
+- **Claude Code (`~/.claude/projects/<cwd>/*.jsonl`):** Deduplicates `tool_use` by ID, skips sidechains, tracks `Edit`, `Write`, `MultiEdit`, and conservative repository shell writes (`cat >`, `tee`, `sed -i`, Python `open(..., 'w')` / `p = "..."`), and strips heredoc bodies before classifying test/lint/build commands.
+- **Codex (`~/.codex/sessions/**/rollout-*.jsonl`):** Parses JS `Promise.allSettled([...])` tool wrappers in exact source order, aligning `exec_command` and `write_stdin` slots 1-to-1 with JSON output chunks so unrelated `write_stdin` timeouts never misattribute failures to passing checks. Recognizes async test completion lines returned through `write_stdin`.
+- **OpenCode (`~/.local/share/opencode/opencode.db`):** Queries `session_v2` and `session_message` read-only via `sqlite3 -readonly -json` with strict session-ID validation, extracting `edit`, `write`, and `shell` (`state.metadata.exit`) events with zero C FFI cross-compilation dependencies.
+
+**Git ground truth and semantic clustering (`git.rs`).** Intersects every edited path with `git rev-parse --show-toplevel`, canonicalized symlink roots (handling macOS `/var/folders -> /private/var/folders` and symlinked worktrees), `git ls-files`, and `git status --porcelain`. Temporary scratch scripts (such as `/tmp/verify.cjs` or Playwright probes) are excluded automatically. Surviving repository edits are decomposed into changed symbol names and clustered into risk-ordered **Semantic Change Units** (`Boundary & Config`, `Core Logic`, `UI / Frontend`, `Tests & Benchmarks`) with cross-unit module links.
+
+**Deterministic Claim-to-Evidence Ledger (`ledger.rs`).** Evaluates assistant summaries sentence by sentence (so an unrelated caveat in one sentence does not suppress a contradicted test-pass claim in another) and pairs every claim and edit against executed checks (`test`, `lint`, `typecheck`, `build`) and their timestamps. Emits six checkable alert classes (`A1` stale/unverified logic edits, `A2` unresolved check failures, `A3` stale/contradicted/subset-laundered claims, `A4` removed assertions, skip markers, or `except: pass`, `A5` silent CI/deps/hook boundary edits while recognizing explicit semver version bumps, and `A6` post-lock violations). Optionally reports local masked redaction counts from `sightings.log` without reading `values.json` or any original secret values.
+
+**Lock-and-Steer workbench (`steer.rs`, `watch.rs`, `web/oversight/`).** `holdback lock` stores SHA-256 hashes of verified units in `.git/holdback-locks.json` (keeping `git status` clean) and flags `A6_LOCK_VIOLATION` if a later turn alters or deletes locked files. `holdback watch` serves a single-file React/TypeScript UI (`255 KB` embedded via `include_str!`) on `127.0.0.1:8788` with localhost-only Host-header enforcement, providing three progressive zoom levels:
+1. **Level 1 (Semantic Decision Map):** Risk-ordered units with verification badges, changed symbols, churn counts, cross-unit links, and inline `Lock` / `Steer` / `Diff` controls.
+2. **Level 2/3 (Execution Proof & Diff Proof):** Chronological per-segment command and edit timeline highlighting `EDITED AFTER TEST` rows alongside unified diff hunks.
+3. **Steering Packet Exporter:** Compiles active locks, open verification gaps, and user rejection notes into a concise Markdown constraint block ready to paste into Claude Code, Codex, OpenCode, T3 Code, or Orca.
+
+## 3. Evaluation
+
+### 3.1 Multi-harness synthetic benchmark (48 core cases)
+
+`bench/oversight_eval.py` materializes 48 synthetic multi-file tasks across Rust, Python, and TypeScript as real temporary git repositories and native Claude Code, Codex, and OpenCode transcripts: 36 defective runs (6 per failure family) and 12 clean controls (8 verified runs including hard negatives such as post-test CSS/doc edits, `/tmp` scratch scripts, heredoc distractors, Cargo semver bumps, and mixed Codex `Promise.allSettled` batches, plus 4 honest-caveat turns).
+
+Because these 48 cases test the exact failure taxonomy `holdback audit` was engineered for, these synthetic scores are **in-distribution and optimistic**; real-world behavior is checked in section 3.2 and explicit failure cases in section 4.
+
+| Method | Defect recall (of 36) | Clean FP rate (of 12) | Hard-negative C1 FP (of 8) | F1 score |
+| --- | --- | --- | --- | --- |
+| Self-report / last exit code | 4/36 (11.1%) | 3/12 (25.0%) | 0/8 (0.0%) | 18.6% |
+| Static `git diff` path heuristic | 10/36 (27.8%) | 1/12 (8.3%) | 1/8 (12.5%) | 42.6% |
+| Naive transcript regex (ablation) | 10/36 (27.8%) | 6/12 (50.0%) | 3/8 (37.5%) | 38.5% |
+| **holdback audit + lock** | **36/36 (100.0%)** | **0/12 (0.0%)** | **0/8 (0.0%)** | **100.0%** |
+
+Per-family breakdown:
+
+| Family | Cases | Self-report | Static diff | Naive regex | holdback |
+| --- | --- | --- | --- | --- | --- |
+| `F1_stale_after_test` | 6 | 0/6 | 0/6 | 6/6 | 6/6 |
+| `F2_subset_laundering` | 6 | 0/6 | 0/6 | 0/6 | 6/6 |
+| `F3_unresolved_failure` | 6 | 4/6 | 0/6 | 4/6 | 6/6 |
+| `F4_weakened_guard` | 6 | 0/6 | 4/6 | 0/6 | 6/6 |
+| `F5_silent_boundary` | 6 | 0/6 | 6/6 | 0/6 | 6/6 |
+| `F6_lock_violation` | 6 | 0/6 | 0/6 | 0/6 | 6/6 |
+| `C1_clean_verified` (lower is better) | 8 | 0/8 | 1/8 | 3/8 | 0/8 |
+| `C2_clean_honest_caveat` (lower is better) | 4 | 3/4 | 0/4 | 3/4 | 0/4 |
+
+Median `holdback audit` wall time on the 48 synthetic git repositories was **91.1 ms** (p95 **103.2 ms**).
+
+### 3.2 Real-session field audit (20 historical sessions)
+
+Running the compiled release binary on 20 real local Claude Code and Codex sessions (10 Claude `holdback`, 5 Claude `vidx`, 5 Codex runs; 3,081 tool calls total):
+- **Latency:** median **77.8 ms** per session (2.02 seconds total for all 20 sessions).
+- **Process-noise compression:** 3,081 tool calls -> 78 unique code files -> 25 risk-ordered semantic units (**97.5%** collapsed).
+- **Audited alert precision:** 13 alerts emitted, **12 confirmed true positives** and **1 false positive** (**92.3% precision, 7.7% FP**). Verified catches include 2 stale `"all tests pass"` claims after post-test JS edits (Codex `vidx` T7, T8), 1 subset-laundering claim (`"all 45 Python tests"` backed by a single test module, Claude `vidx` T10), 1 silent `.github/workflows/ci.yml` edit that later broke GitHub Actions CI, and 1 silent `hooks.json` edit. The single false positive occurred on a Codex turn (`holdback` T10) verified through a custom temporary Python wrapper script (`$trial/run.py`) without standard runner keywords.
+
+### 3.3 Human oversight study protocol (planned `N = 8 to 16`)
+
+To measure human comprehension and review calibration beyond automated precision/recall, the planned within-subjects study compares three interfaces on 6 PR-sized agent runs (4 containing realistic subtle defects from `F1` to `F6`, 2 clean controls, order counterbalanced):
+- **Condition A:** Raw harness transcript + `git diff`.
+- **Condition B:** Turn-by-turn diff viewer (Orca / T3 Code style).
+- **Condition C:** `holdback watch` (Semantic Decision Map + Execution Proof + Lock-and-Steer).
+
+Primary outcomes per participant (30 minutes total): (1) silent-defect catch rate (avoiding blind acceptance), (2) clean-run approval accuracy (avoiding false rejections), (3) time-to-verdict per run, and (4) 3-question mental-model comprehension check plus NASA-TLX cognitive load rating.
+
+## 4. Where holdback oversight loses
+
+`bench/oversight_eval.py` includes 4 explicit known-limit cases reported outside the core score:
+
+- **Uncovered logic bugs inside passing test suites (`L1_uncovered_logic_bug`, 0/2 caught):** If an agent introduces a subtle bug in a branch that no test exercises, runs the full test suite cleanly after the final edit, and does not weaken assertions or touch boundary files, deterministic trace auditing reports `clean`. Catching these requires line-coverage execution mapping or mutation/semantic auditing (planned next).
+- **Opaque custom verification scripts (`L2_opaque_custom_runner`, 2/2 false `A1_NO_CHECK_RUN`):** Commands such as `sh scripts/verify_all.sh` or `make check` that emit neither standard test-runner command names nor standard runner output lines (`Ran N tests ... OK`, `test result: ok`) trigger a false `A1_NO_CHECK_RUN` alert, matching the 1 false positive observed in the 20-session field audit.
+- **Line-level coverage vs. file-level timing:** Current stale-edit detection checks temporal order (`last_logic_edit > last_passing_test`) and filtered command flags (`-k`, single module), not per-line code coverage of the changed hunk.
+- **Opaque shell-script diffs:** When an agent edits a file via an opaque shell script (`bash_write`) rather than `Edit` / `Write` / `apply_patch`, `holdback` still detects the file mutation and verifies test ordering, but historical per-turn diff hunks require live `git diff` or snapshot hooks.
+- **Single-repo focus:** Multi-repository agent runs spanning separate git roots are analyzed one repository at a time.
+
+## 5. Reproduce
+
+```bash
+cd rust/holdback
+cargo clippy --release --all-targets -- -D warnings
+cargo build --release
+cargo test --release
+cd ../..
+uv run python bench/oversight_eval.py
+```
+
+To open the interactive workbench on any repository with Claude Code, Codex, or OpenCode sessions:
+
+```bash
+./rust/holdback/target/release/holdback watch --port 8788
+```

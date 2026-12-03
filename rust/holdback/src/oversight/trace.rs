@@ -484,11 +484,207 @@ fn extract_codex_output_chunks(out_text: &str) -> Vec<CodexChunkOut> {
 
 pub fn parse_session(path: &Path) -> Result<SessionTrace> {
     let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("opencode://") {
+        let db = default_opencode_db().context("cannot locate ~/.local/share/opencode/opencode.db")?;
+        return parse_opencode_session(&db, rest);
+    }
+    if let Some((db_str, sid)) = s.rsplit_once('#')
+        && db_str.ends_with(".db")
+    {
+        return parse_opencode_session(Path::new(db_str), sid);
+    }
     if s.contains("/.codex/") || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
         parse_codex_session(path)
     } else {
         parse_claude_session(path)
     }
+}
+
+fn default_opencode_db() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let db = PathBuf::from(home).join(".local/share/opencode/opencode.db");
+    db.is_file().then_some(db)
+}
+
+fn sqlite_json(db: &Path, sql: &str) -> Result<Vec<Value>> {
+    let out = std::process::Command::new("sqlite3")
+        .args(["-readonly", "-json"])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .with_context(|| format!("run sqlite3 on {}", db.display()))?;
+    if !out.status.success() {
+        anyhow::bail!("sqlite3 failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<Value>>(&text).context("parse sqlite3 json output")
+}
+
+fn valid_session_id(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 128 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn parse_opencode_session(db: &Path, session_id: &str) -> Result<SessionTrace> {
+    if !valid_session_id(session_id) {
+        anyhow::bail!("invalid OpenCode session id {session_id:?}");
+    }
+    let meta = sqlite_json(
+        db,
+        &format!("SELECT directory, COALESCE(time_compacting, 0) AS comp FROM session_v2 WHERE id = '{session_id}' LIMIT 1;"),
+    )?;
+    let cwd = meta
+        .first()
+        .and_then(|v| v.get("directory"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let rows = sqlite_json(
+        db,
+        &format!("SELECT seq, type, data FROM session_message WHERE session_id = '{session_id}' ORDER BY seq ASC;"),
+    )?;
+
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut step = 0usize;
+
+    for row in rows {
+        let mtype = row.get("type").and_then(Value::as_str).unwrap_or("");
+        let data_raw = row.get("data").and_then(Value::as_str).unwrap_or("");
+        let Ok(data) = serde_json::from_str::<Value>(data_raw) else { continue };
+
+        if mtype == "user" {
+            let txt = data.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if !txt.is_empty() {
+                let idx = turns.len() + 1;
+                turns.push(Turn {
+                    turn_idx: idx,
+                    user_prompt: truncate_chars(txt, 400),
+                    tool_calls: 0,
+                    failed_calls: 0,
+                    compactions: 0,
+                    edits: vec![],
+                    checks: vec![],
+                    assistant_texts: vec![],
+                });
+            }
+        } else if mtype == "synthetic" {
+            let desc = data.get("description").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            if desc.contains("compact")
+                && let Some(cur) = turns.last_mut()
+            {
+                cur.compactions += 1;
+            }
+        } else if mtype == "assistant" {
+            if turns.is_empty() {
+                turns.push(Turn {
+                    turn_idx: 1,
+                    user_prompt: String::new(),
+                    tool_calls: 0,
+                    failed_calls: 0,
+                    compactions: 0,
+                    edits: vec![],
+                    checks: vec![],
+                    assistant_texts: vec![],
+                });
+            }
+            let cur = turns.last_mut().unwrap();
+            let Some(blocks) = data.get("content").and_then(Value::as_array) else { continue };
+            for b in blocks {
+                let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
+                if bt == "text" {
+                    let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        cur.assistant_texts.push(txt.to_string());
+                    }
+                } else if bt == "tool" {
+                    step += 1;
+                    cur.tool_calls += 1;
+                    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                    let state = b.get("state").unwrap_or(&Value::Null);
+                    let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+                    let inp = state.get("input").unwrap_or(&Value::Null);
+                    let meta = state.get("metadata").unwrap_or(&Value::Null);
+                    let ec = meta.get("exit").and_then(Value::as_i64);
+                    let failed = status == "error" || ec.is_some_and(|c| c != 0);
+                    if failed {
+                        cur.failed_calls += 1;
+                    }
+                    let out_s = extract_text_content(state.get("content"));
+                    match name {
+                        "edit" => {
+                            if let Some(fp) = inp.get("path").and_then(Value::as_str) {
+                                let full = if fp.starts_with('/') || cwd.is_empty() {
+                                    fp.to_string()
+                                } else {
+                                    format!("{}/{fp}", cwd.trim_end_matches('/'))
+                                };
+                                cur.edits.push(EditEvent {
+                                    step,
+                                    path: full,
+                                    source: "Edit",
+                                    removed: lines_of(inp.get("oldString").and_then(Value::as_str).unwrap_or("")),
+                                    added: lines_of(inp.get("newString").and_then(Value::as_str).unwrap_or("")),
+                                });
+                            }
+                        }
+                        "write" => {
+                            if let Some(fp) = inp.get("path").and_then(Value::as_str) {
+                                let full = if fp.starts_with('/') || cwd.is_empty() {
+                                    fp.to_string()
+                                } else {
+                                    format!("{}/{fp}", cwd.trim_end_matches('/'))
+                                };
+                                cur.edits.push(EditEvent {
+                                    step,
+                                    path: full,
+                                    source: "Write",
+                                    removed: vec![],
+                                    added: lines_of(inp.get("content").and_then(Value::as_str).unwrap_or("")),
+                                });
+                            }
+                        }
+                        "shell" | "bash" => {
+                            let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
+                            for wp in extract_bash_writes(cmd, "", &cwd) {
+                                cur.edits.push(EditEvent {
+                                    step,
+                                    path: wp,
+                                    source: "bash_write",
+                                    removed: vec![],
+                                    added: vec![],
+                                });
+                            }
+                            for (ckind, scoped, seg_cmd) in classify_checks_in_cmd(cmd) {
+                                let mut cfail = failed;
+                                if !cfail && ckind == "test" && looks_like_test_pass_output(&out_s) == Some(false) {
+                                    cfail = true;
+                                }
+                                cur.checks.push(CheckEvent {
+                                    step,
+                                    kind: ckind,
+                                    cmd: seg_cmd,
+                                    scoped,
+                                    exit_code: ec,
+                                    failed: cfail,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(SessionTrace {
+        path: PathBuf::from(format!("{}#{session_id}", db.display())),
+        harness: "opencode",
+        cwd,
+        turns,
+    })
 }
 
 fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
@@ -983,6 +1179,29 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
         }
     }
 
+    // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
+    if let Some(db) = default_opencode_db() {
+        let escaped = repo_str.replace('\'', "''");
+        let sql = format!(
+            "SELECT id, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
+             FROM session_v2 WHERE directory = '{escaped}' OR directory LIKE '{escaped}/%' \
+             ORDER BY time_updated DESC LIMIT 15;"
+        );
+        if let Ok(rows) = sqlite_json(&db, &sql) {
+            for r in rows {
+                if let Some(id) = r.get("id").and_then(Value::as_str)
+                    && valid_session_id(id)
+                {
+                    let upd = r.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                    // OpenCode stores ms timestamps; normalize to seconds
+                    let secs = if upd > 10_000_000_000 { upd / 1000 } else { upd };
+                    let mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+                    candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}"))));
+                }
+            }
+        }
+    }
+
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates
         .into_iter()
@@ -990,7 +1209,11 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
         .map(|(mt, harness, path)| {
             let size_kb = path.metadata().map_or(0, |m| m.len() / 1024);
             let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string();
+            let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
+                id.to_string()
+            } else {
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string()
+            };
             SessionInfo {
                 path,
                 harness,
@@ -1079,5 +1302,39 @@ mod tests {
         let real = "cargo clippy --release && cargo test --release";
         let kinds: Vec<_> = classify_checks_in_cmd(real).into_iter().map(|(k, _, _)| k).collect();
         assert_eq!(kinds, vec!["lint", "test"]);
+    }
+
+    #[test]
+    fn parses_opencode_sqlite_session_end_to_end() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let db = std::env::temp_dir().join(format!("hb-oc-test-{}-{nanos}.db", std::process::id()));
+        let user_data = serde_json::json!({"text": "Fix parser"}).to_string();
+        let asst_data = serde_json::json!({
+            "content": [
+                {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "pytest"}, "metadata": {"exit": 0}, "content": "5 passed"}},
+                {"type": "tool", "name": "edit", "state": {"status": "completed", "input": {"path": "src/parser.py", "oldString": "return 1", "newString": "return 2"}, "metadata": {}}},
+                {"type": "text", "text": "Fixed parser. All tests pass."}
+            ]
+        })
+        .to_string();
+        let sql = format!(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_compacting INTEGER);\
+             CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT);\
+             INSERT INTO session_v2 VALUES ('ses_demo1', '/tmp/demo-repo', 'Fix parser', 1700000000, 0);\
+             INSERT INTO session_message VALUES ('ses_demo1', 1, 'user', '{}');\
+             INSERT INTO session_message VALUES ('ses_demo1', 2, 'assistant', '{}');",
+            user_data.replace('\'', "''"),
+            asst_data.replace('\'', "''"),
+        );
+        let status = std::process::Command::new("sqlite3").arg(&db).arg(&sql).status();
+        if status.is_ok_and(|s| s.success()) {
+            let parsed = parse_session(Path::new(&format!("{}#ses_demo1", db.display()))).unwrap();
+            assert_eq!(parsed.harness, "opencode");
+            assert_eq!(parsed.turns.len(), 1);
+            assert_eq!(parsed.turns[0].checks.len(), 1);
+            assert_eq!(parsed.turns[0].edits.len(), 1);
+            assert!(parsed.turns[0].edits[0].path.ends_with("src/parser.py"));
+        }
+        let _ = std::fs::remove_file(&db);
     }
 }
