@@ -9,6 +9,15 @@ pub mod watch;
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
+/// The repository to audit: an explicit `--repo`, else the directory the session ran in while it still
+/// exists, else `fallback`.
+fn effective_repo_dir(explicit: Option<PathBuf>, session_cwd: &str, fallback: PathBuf) -> PathBuf {
+    explicit.unwrap_or_else(|| {
+        let cwd = PathBuf::from(session_cwd);
+        if !session_cwd.is_empty() && cwd.exists() { cwd } else { fallback }
+    })
+}
+
 pub fn audit_cmd(args: &[String]) -> Result<()> {
     let mut session: Option<PathBuf> = None;
     let mut repo_dir: Option<PathBuf> = None;
@@ -28,7 +37,7 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         }
     }
 
-    let base_dir = repo_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let base_dir = repo_dir.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let session_path = match session {
         Some(p) => p,
         None => {
@@ -43,12 +52,7 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
     };
 
     let parsed = trace::parse_session(&session_path)?;
-    let effective_repo_dir = if !parsed.cwd.is_empty() && PathBuf::from(&parsed.cwd).exists() {
-        PathBuf::from(&parsed.cwd)
-    } else {
-        base_dir
-    };
-    let repo = git::RepoContext::discover(&effective_repo_dir);
+    let repo = git::RepoContext::discover(&effective_repo_dir(repo_dir, &parsed.cwd, base_dir));
     let violations = steer::check_lock_violations(&repo);
     let report = ledger::build_report(&parsed, &repo, violations);
 
@@ -221,7 +225,7 @@ pub fn steer_cmd(args: &[String]) -> Result<()> {
         }
     }
 
-    let base_dir = repo_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let base_dir = repo_dir.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let session_path = match session {
         Some(p) => p,
         None => {
@@ -231,12 +235,7 @@ pub fn steer_cmd(args: &[String]) -> Result<()> {
         }
     };
     let parsed = trace::parse_session(&session_path)?;
-    let effective_repo_dir = if !parsed.cwd.is_empty() && PathBuf::from(&parsed.cwd).exists() {
-        PathBuf::from(&parsed.cwd)
-    } else {
-        base_dir
-    };
-    let repo = git::RepoContext::discover(&effective_repo_dir);
+    let repo = git::RepoContext::discover(&effective_repo_dir(repo_dir, &parsed.cwd, base_dir));
     let violations = steer::check_lock_violations(&repo);
     let report = ledger::build_report(&parsed, &repo, violations);
     print!("{}", steer::build_steering_packet(&repo, &report, &rejections));

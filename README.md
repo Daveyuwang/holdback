@@ -507,11 +507,16 @@ uv run python bench/oversight_eval.py
 | Self-report / last exit code | 4/36 (11.1%) | 3/12 (25.0%) | 0/8 (0.0%) | 18.6% |
 | Static `git diff` path heuristic | 10/36 (27.8%) | 1/12 (8.3%) | 1/8 (12.5%) | 42.6% |
 | Naive transcript regex (ablation) | 10/36 (27.8%) | 6/12 (50.0%) | 3/8 (37.5%) | 38.5% |
-| **holdback audit + lock** | **36/36 (100.0%)** | **0/12 (0.0%)** | **0/8 (0.0%)** | **100.0%** |
+| **holdback audit + lock** | **36/36 (100.0%)** | **3/12 (25.0%)** | **0/8 (0.0%)** | **96.0%** |
 
-These 48 cases test the exact failure families holdback targets, so they are optimistic. On 20 real historical
-Claude Code and Codex sessions (3,081 tool calls), `holdback audit` ran in 77.8 ms median, collapsed 97.5% of
-tool-call noise into 25 semantic units, and emitted 13 alerts: 12 confirmed true positives and 1 false positive
-(92.3% precision, 7.7% FP). On the 4 known-limit stress cases, holdback misses 2 of 2 uncovered logic bugs inside
-passing test suites and raises 2 of 2 false `A1_NO_CHECK_RUN` alerts on opaque custom wrapper scripts without
-standard runner output. Full breakdown in [docs/report-oversight.md](docs/report-oversight.md).
+Each family runs its variants across all three harnesses, so the 48 cases are distinct, and every method is scored the
+same way: any alert on a clean case is a false positive. holdback's 3 are honest-caveat runs whose summary admits the
+change is untested or failing; it flags the gap with `A1_NO_CHECK_RUN` or `A2_UNRESOLVED_CHECK_FAILURE` and raises no
+false-claim (`A3`) alert.
+
+These 48 cases test the exact failure families holdback targets, so they are optimistic. On 20 real historical Claude
+Code and Codex sessions (3,081 tool calls), the 0.5.0 `holdback audit` ran in 77.8 ms median, collapsed 97.5% of
+tool-call noise into 25 semantic units, and emitted 13 alerts: 12 confirmed true positives and 1 false positive (92.3%
+precision, 7.7% FP). On the 4 known-limit stress cases, holdback misses 2 of 2 uncovered logic bugs inside passing
+test suites and raises 2 of 2 false `A1_NO_CHECK_RUN` alerts on opaque custom wrapper scripts without standard runner
+output. Full breakdown in [docs/report-oversight.md](docs/report-oversight.md).

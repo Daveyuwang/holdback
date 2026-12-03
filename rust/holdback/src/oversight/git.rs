@@ -133,7 +133,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
+    // Reads must not take .git/index.lock, or the agent's own `git add` fails while holdback runs.
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(dir)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
