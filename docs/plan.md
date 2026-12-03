@@ -136,7 +136,21 @@ Two training runs of `student-v3` have been evaluated against published `v2` (`0
   (rows `100..1000` and `7300..8000`, disjoint from benchmark pages) to bring `PII Bench ZH` FP back to `~17%` while
   keeping the European and dev-output wins.
 
-Waiting until after 0.4: restore-side egress guard against prompt-injection exfiltration in shell commands; npm
+## 0.5: inbound oversight workbench (`holdback watch`, `audit`, `lock`, `steer`)
+
+Added a pure-Rust inbound oversight subsystem (`rust/holdback/src/oversight/`) and embedded React/TypeScript workbench
+(`web/oversight/dist/index.html`) without changing `holdback serve` or `holdback hook` latency or idle memory. Reads
+native local Claude Code, Codex, and OpenCode SQLite transcripts plus `git` ground truth without requiring proxy mode.
+
+- **Synthetic multi-harness benchmark (`bench/oversight_eval.py`, 48 core cases + 4 known-limit cases):** `36/36`
+  (100.0%) defect recall, `0/12` (0.0%) clean FP (90.5 ms median), compared to 18.6% F1 for self-report, 42.6% for
+  static diff heuristics, and 38.5% for naive regexes. Known limits documented in `docs/report-oversight.md`.
+- **Real-session audit (20 local Claude Code and Codex sessions, 3,081 tool calls):** 77.8 ms median, 97.5% noise
+  compression (3,081 calls -> 78 files -> 25 semantic units), 12/13 audited precision (7.7% FP).
+- **Next after `v0.5.0`:** controlled developer oversight study (`N = 8 to 16`) comparing raw diffs, turn-by-turn diffs,
+  and `holdback watch`; line-coverage mapping for uncovered changed branches; `student-v3` model publish.
+
+Waiting until after 0.5: restore-side egress guard against prompt-injection exfiltration in shell commands; npm
 packaging; additional harnesses beyond Claude Code, Codex, OpenCode and `dsh`.
 
 Reports of wrong replacements are welcome. `holdback review --masked` output is safe to attach to an issue.

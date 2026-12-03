@@ -2,15 +2,35 @@
 
 [English](README.md)
 
-holdback 让编程 agent 发给云端模型的内容里不带个人信息和密钥。这些值离开你的电脑之前，本机的小模型先把它们换成带编号的占位符，例如 `[PRIVATE_EMAIL_2]`。回复回来时，holdback 再把真实值填回去，流式输出和工具调用参数里的也一样。agent 和你的文件拿到的还是真实值。
+holdback 是面向编程 agent 的本地双向控制与监督层，同时守住人机边界的两端：
 
-它有两种用法。作为本地代理，它处理每一个请求，适用于 Claude Code、Codex、OpenCode、DeepSeek Harness（`dsh`），以及任何使用 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接口的客户端。作为 Claude Code 里的钩子，它处理工具返回的内容，适用于走不了代理的会话，比如 Claude 桌面应用。[钩子模式](#钩子模式给桌面应用用)一节列出了它覆盖不到的部分。当前版本 0.4。
+- **出站隐私保护（`holdback serve`、`hook`、`init`）：** 让编程 agent 发给云端模型的内容里不带个人信息和密钥。本机 2800 万参数小模型在离开电脑前把隐私值换成带编号的占位符（如 `[PRIVATE_EMAIL_2]`），回复回来时再原样填回（含流式输出和工具调用参数）。支持作为本地代理接入 Claude Code、Codex、OpenCode、DeepSeek Harness（`dsh`）及任意 Anthropic/OpenAI 客户端，也可作为 Claude Code 钩子保护桌面应用等走不了代理的会话（覆盖范围见[钩子模式](#钩子模式给桌面应用用)）。
+- **入站理解、核验与纠偏（`holdback watch`、`audit`、`lock`、`steer`）：** 让用户能看懂、核验并纠偏长程 agent 任务，避免失焦后盲目接受改动。直接读取 Claude Code、Codex 和 OpenCode 的本地会话记录与 `git` 真值（无需代理模式，兼容 Codex OAuth、Claude 桌面应用、T3 Code、Orca），把过程噪音压缩成按风险排序的语义决策图，用确定性执行记录核对 agent 宣称，并通过 SHA-256 锁定已审单元防止后续轮次悄悄改坏。
+
+当前版本 0.5。
 
 ## 效果是什么样
+
+### 出站脱敏（`holdback run claude`）
 
 ![通过 holdback 运行 Claude Code：终端里是真实的姓名和邮箱，模型服务商收到的是占位符](docs/demo.svg)
 
 这是一次真实运行的录制，用 `holdback run claude` 和 Claude Haiku。磁盘上的 CSV 里是真实的姓名和邮箱。模型服务商收到的工具结果里是占位符，它发出的工具调用里也是占位符；holdback 把真实值放回去，所以 `welcome.txt` 和屏幕上的回答里都是真实值。
+
+### 入站监督工作台（`holdback watch`）
+
+![holdback 监督工作台：按风险排序的语义决策图、Locked 锁定单元，以及标出测后改代码的执行证据表](docs/oversight-demo.png)
+
+这是一次合成会话在 `holdback watch`（默认 `127.0.0.1:8788`，React/TypeScript 单文件 UI 直接内嵌于单一 Rust 二进制）里的视图：85 次工具调用压缩 95.3% 为 3 个风险排序语义单元，已审测试单元以 SHA-256 锁定在 `.git/holdback-locks.json`，执行证据表在 agent 过期宣称 `"All 14 billing tests pass"` 正下方标出 `src/billing/invoice.py` 和 `.github/workflows/ci.yml` 的 `EDITED AFTER TEST`。
+
+```bash
+holdback watch                    # 在 :8788 打开交互式决策图与 Lock-and-Steer 工作台
+holdback audit                    # 终端快速输出语义决策图与声明-证据账本（约 80 ms）
+holdback lock tests/test_core.py  # 锁定已审文件，下轮自动检测锁冲突回归
+holdback steer --reject "Re-run unit tests after editing invoice.py"
+```
+
+入站监督的设计细节、48 用例基准、20 个真实会话审计和失效边界见[入站监督技术报告](docs/report-oversight.md)（英文）。
 
 ## 用占位符，别直接遮掉
 
@@ -321,3 +341,20 @@ Codex 规则下任务照常完成，因为 92% 的隐私值它没有替换。Pre
 在 CredData 上，只用蒸馏模型时泄露 24.2%，加上 holdback 的规则后升到 30.1%，主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。
 
 `bench/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
+
+### 入站监督基准（`bench/oversight_eval.py`）
+
+`bench/oversight_eval.py` 在真实临时 git 仓库与 Claude Code / Codex / OpenCode 原生轨迹上构造了 48 个多文件合成会话（36 个静默缺陷用例，覆盖测后改代码、子集测试冒充全量、未解决/管道吞掉的失败、弱化断言/吞异常、静默 CI/依赖/Hook 修改与锁违背；12 个含硬负样本的干净对照），另附 4 个显式已知边界用例：
+
+```bash
+uv run python bench/oversight_eval.py
+```
+
+| 方法 | 缺陷召回（共 36） | 干净对照误报（共 12） | 硬负样本误报（共 8） | F1 |
+| --- | --- | --- | --- | --- |
+| 自述与末条退出码 | 4/36（11.1%） | 3/12（25.0%） | 0/8（0.0%） | 18.6% |
+| 静态 `git diff` 路径规则 | 10/36（27.8%） | 1/12（8.3%） | 1/8（12.5%） | 42.6% |
+| 朴素日志正则（消融） | 10/36（27.8%） | 6/12（50.0%） | 3/8（37.5%） | 38.5% |
+| **holdback audit + lock** | **36/36（100.0%）** | **0/12（0.0%）** | **0/8（0.0%）** | **100.0%** |
+
+这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，`holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug，并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`。详见 [docs/report-oversight.md](docs/report-oversight.md)。

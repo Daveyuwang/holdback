@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- **Inbound oversight engine (`holdback audit`, `holdback lock`, `holdback steer`):** Added a pure-Rust oversight subsystem (`rust/holdback/src/oversight/`) with zero overhead on `holdback serve` and `holdback hook`. Reads native local transcripts for Claude Code (`~/.claude/projects/`), Codex (`~/.codex/sessions/`, with 1-to-1 `Promise.allSettled` slot alignment and `write_stdin` async test recognition), and OpenCode (`~/.local/share/opencode/opencode.db` read-only via `sqlite3`) without requiring proxy mode. Intersects edits with `git` ground truth (including macOS symlinked roots), clusters changed symbols into risk-ordered Semantic Change Units, runs a deterministic sentence-level Claim-to-Evidence Ledger (`A1`-`A6`), and stores SHA-256 unit locks in `.git/holdback-locks.json` to catch post-lock regressions.
+- **Embedded interactive workbench (`holdback watch`):** Added a localhost-only `axum` server (`127.0.0.1:8788` by default) serving a single-file React/TypeScript UI (`web/oversight/dist/index.html`, 255 KB embedded into the Rust binary). Provides a 3-level progressive zoom workflow: risk-ordered Semantic Decision Map with inline `Lock`/`Steer`/`Diff` actions, chronological per-segment Execution Proof highlighting `EDITED AFTER TEST` rows alongside unified diffs, outbound masked-sightings count, and one-click Steering Packet export for Claude Code, Codex, OpenCode, T3 Code, and Orca.
+- **Agent Oversight Benchmark & technical report (`bench/oversight_eval.py`, `docs/report-oversight.md`):** Added a 48-case multi-harness benchmark (36 defective runs across 6 failure families + 12 clean runs including hard negatives) plus 4 explicit known-limit stress cases: `holdback audit + lock` achieves 36/36 (100.0%) recall and 0/12 (0.0%) clean FP (90.5 ms median) versus 18.6% F1 for self-report, 42.6% for static diff heuristics, and 38.5% for naive transcript regexes. On 20 real historical Claude Code and Codex sessions (3,081 tool calls), `holdback audit` ran in 77.8 ms median, collapsed 97.5% of tool-call noise, and achieved 12/13 audited precision (7.7% FP).
+
 ## 0.4.0
 
 Includes all `0.3.0` changes below (`v0.2.3` was the previous tagged release). Keeps the pinned `v2` distilled model (`student-v3` is scheduled for `0.4.1`).

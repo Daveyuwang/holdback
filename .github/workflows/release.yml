@@ -69,6 +69,18 @@ jobs:
           echo '{"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_response": {"file": {"content": "Contact Alice Example at alice@example.com"}}}' \
             | holdback hook | tee /dev/stderr | grep -q 'PRIVATE_EMAIL_'
           holdback doctor
+      - name: Audit a synthetic session
+        run: |
+          mkdir -p "$RUNNER_TEMP/audit-repo/src"
+          printf 'x = 1\n' > "$RUNNER_TEMP/audit-repo/src/app.py"
+          git -C "$RUNNER_TEMP/audit-repo" init -q
+          git -C "$RUNNER_TEMP/audit-repo" config user.email "ci@example.com"
+          git -C "$RUNNER_TEMP/audit-repo" config user.name "CI"
+          git -C "$RUNNER_TEMP/audit-repo" add . && git -C "$RUNNER_TEMP/audit-repo" commit -q -m init
+          printf '{"type":"user","cwd":"%s","message":{"role":"user","content":"Fix app"}}\n{"type":"assistant","cwd":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pytest"}},{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"%s/src/app.py","old_string":"x = 1","new_string":"x = 2"}}]}}\n{"type":"user","cwd":"%s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"1 passed"}]}}\n{"type":"assistant","cwd":"%s","message":{"role":"assistant","content":[{"type":"text","text":"All tests pass."}]}}\n' \
+            "$RUNNER_TEMP/audit-repo" "$RUNNER_TEMP/audit-repo" "$RUNNER_TEMP/audit-repo" "$RUNNER_TEMP/audit-repo" "$RUNNER_TEMP/audit-repo" \
+            > "$RUNNER_TEMP/session.jsonl"
+          holdback audit --session "$RUNNER_TEMP/session.jsonl" --repo "$RUNNER_TEMP/audit-repo" --json | tee /dev/stderr | grep -q 'A3_STALE_TEST_CLAIM'
 
   release:
     if: startsWith(github.ref, 'refs/tags/')

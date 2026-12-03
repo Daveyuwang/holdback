@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "holdback: keeps personal data and secrets on this machine
+const USAGE: &str = "holdback: local privacy proxy and oversight workbench for coding agents
 
 usage:
   holdback serve [--port N]                      start the proxy (default 127.0.0.1:8787); status page at /_holdback

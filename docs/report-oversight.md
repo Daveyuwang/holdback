@@ -1,6 +1,6 @@
 # holdback oversight: evidence-backed comprehension, verification, and steering for coding agents
 
-Technical report for `holdback` inbound oversight (`v0.5-oversight`, companion to [report.md](report.md) for outbound privacy redaction). Every synthetic benchmark number comes from `bench/oversight_eval.py`; the field audit comes from 20 real local Claude Code and Codex sessions (3,081 tool calls).
+Technical report for `holdback` inbound oversight (`0.5.0`, companion to [report.md](report.md) for outbound privacy redaction). Every synthetic benchmark number comes from `bench/oversight_eval.py`; the field audit comes from 20 real local Claude Code and Codex sessions (3,081 tool calls).
 
 ## Summary
 

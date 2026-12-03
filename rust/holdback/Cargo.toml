@@ -1,8 +1,8 @@
 [package]
 name = "holdback"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Local proxy that keeps personal data and secrets out of requests to cloud LLMs"
+description = "Local privacy proxy and oversight workbench for coding agents"
 license = "Apache-2.0"
 
 [dependencies]

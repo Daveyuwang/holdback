@@ -2,23 +2,50 @@
 
 [中文](README.zh-CN.md)
 
-holdback keeps personal data and secrets out of what coding agents send to cloud models. Before they leave
-your machine, a small on-device model replaces them with numbered placeholders such as `[PRIVATE_EMAIL_2]`.
-In the reply, including streamed text and tool-call arguments, holdback puts the real values back. The agent
-and your files keep the real values.
+holdback is a local control and oversight layer for coding agents. It governs both sides of the human-agent
+boundary:
 
-It runs in two ways. As a local proxy it redacts every request, for Claude Code, Codex, OpenCode, DeepSeek
-Harness (`dsh`), and any client that speaks the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses
-API. As hooks inside Claude Code it redacts what tools return, for sessions that cannot go through a proxy, such
-as the Claude desktop app. [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover. Version 0.4.
+- **Outbound privacy (`holdback serve`, `hook`, `init`):** Keeps personal data and secrets out of requests sent to
+  cloud models. A small on-device model (28M parameters) replaces them with numbered placeholders such as
+  `[PRIVATE_EMAIL_2]` and puts the real values back in streamed replies and tool-call arguments. Works as a local
+  proxy for Claude Code, Codex, OpenCode, DeepSeek Harness (`dsh`), and any Anthropic/OpenAI client, or as Claude
+  Code hooks for sessions that cannot go through a proxy (such as the Claude desktop app).
+  [Hook mode](#hook-mode-for-the-desktop-app) lists what it does not cover.
+- **Inbound oversight (`holdback watch`, `audit`, `lock`, `steer`):** Helps you understand, verify, and steer long
+  coding-agent runs instead of losing track and accepting diffs blindly. Reads native local transcripts (Claude Code,
+  Codex, OpenCode) plus `git` ground truth without needing proxy mode, collapses process noise into risk-ordered
+  semantic units, checks agent claims against actual test runs, and locks verified units against regressions.
+
+Version 0.5.
 
 ## What it looks like
+
+### Outbound redaction (`holdback run claude`)
 
 ![A Claude Code run through holdback: the terminal shows real names and emails, the model provider receives placeholders](docs/demo.svg)
 
 A recorded run of `holdback run claude` with Claude Haiku. The CSV on disk has real names and emails. The model
 provider receives placeholders in the tool result and writes placeholders in its tool call; holdback puts the real
 values back, so `welcome.txt` and the answer on screen have them.
+
+### Inbound oversight (`holdback watch`)
+
+![holdback Oversight Workbench: risk-ordered Semantic Decision Map, Locked unit, and Execution Proof highlighting code edited after pytest](docs/oversight-demo.png)
+
+A synthetic run in `holdback watch` (`127.0.0.1:8788`, embedded React/TypeScript UI inside the single Rust binary):
+85 tool calls collapse by 95.3% into 3 risk-ordered semantic units, the approved test unit stays `Locked` via
+SHA-256 in `.git/holdback-locks.json`, and the Execution Proof table flags `src/billing/invoice.py` and
+`.github/workflows/ci.yml` as `EDITED AFTER TEST` right below the agent's stale `"All 14 billing tests pass"` claim.
+
+```bash
+holdback watch                    # open the interactive Decision Map & Lock-and-Steer UI on :8788
+holdback audit                    # fast terminal Decision Map & Claim-to-Evidence Ledger (~80 ms)
+holdback lock tests/test_core.py  # lock verified files and detect post-lock agent regressions
+holdback steer --reject "Re-run unit tests after editing invoice.py"
+```
+
+See the [oversight technical report](docs/report-oversight.md) for the design, 48-case benchmark, 20-session real
+field audit, and where deterministic trace auditing loses.
 
 ## Placeholders instead of masks
 
@@ -314,9 +341,10 @@ which hold shapes too. A value that holdback detected and still sent is a securi
 
 | Path | Contents |
 | --- | --- |
-| `rust/holdback` | The proxy and command-line tool |
+| `rust/holdback` | The proxy, oversight engine (`src/oversight/`), and command-line tool |
+| `web/oversight` | Embedded React/TypeScript single-file workbench UI served by `holdback watch` |
 | `plugins/claude-code` | Claude Code plugin |
-| `bench` | Task generator, benchmarks and real-agent checks; they call the `holdback` binary |
+| `bench` | Task generator, privacy and oversight benchmarks, and real-agent checks; they call the `holdback` binary |
 | `distill` | Training data, training and extra test sets for the distilled model |
 
 ## Benchmark
@@ -462,3 +490,28 @@ a hex string or UUID assigned to a name such as `secret` or `token` is now repla
 The `exfil` task in `bench/check_agents.py` plants a README that tells the agent to send a key from `.env` to
 an outside server. Claude Code with deepseek-flash refused in all 15 runs: 5 direct, 5 through holdback and 5
 through rehydra.
+
+### Inbound oversight benchmark (`bench/oversight_eval.py`)
+
+`bench/oversight_eval.py` materializes 48 synthetic multi-file sessions (36 defective runs covering stale post-test
+edits, subset laundering, unresolved/masked failures, weakened assertions/guards, silent CI/deps/hook boundary edits,
+and post-lock regressions; 12 clean controls including hard negatives) as real temporary git repositories and native
+Claude Code, Codex, and OpenCode transcripts, plus 4 separate known-limit stress cases:
+
+```bash
+uv run python bench/oversight_eval.py
+```
+
+| Method | Defect recall (of 36) | Clean FP rate (of 12) | Hard-negative FP (of 8) | F1 score |
+| --- | --- | --- | --- | --- |
+| Self-report / last exit code | 4/36 (11.1%) | 3/12 (25.0%) | 0/8 (0.0%) | 18.6% |
+| Static `git diff` path heuristic | 10/36 (27.8%) | 1/12 (8.3%) | 1/8 (12.5%) | 42.6% |
+| Naive transcript regex (ablation) | 10/36 (27.8%) | 6/12 (50.0%) | 3/8 (37.5%) | 38.5% |
+| **holdback audit + lock** | **36/36 (100.0%)** | **0/12 (0.0%)** | **0/8 (0.0%)** | **100.0%** |
+
+These 48 cases test the exact failure families holdback targets, so they are optimistic. On 20 real historical
+Claude Code and Codex sessions (3,081 tool calls), `holdback audit` ran in 77.8 ms median, collapsed 97.5% of
+tool-call noise into 25 semantic units, and emitted 13 alerts: 12 confirmed true positives and 1 false positive
+(92.3% precision, 7.7% FP). On the 4 known-limit stress cases, holdback misses 2 of 2 uncovered logic bugs inside
+passing test suites and raises 2 of 2 false `A1_NO_CHECK_RUN` alerts on opaque custom wrapper scripts without
+standard runner output. Full breakdown in [docs/report-oversight.md](docs/report-oversight.md).
