@@ -3,6 +3,7 @@ mod detect;
 mod hooks;
 mod models;
 mod native;
+mod oversight;
 mod precision;
 mod protocols;
 mod server;
@@ -41,6 +42,12 @@ usage:
   holdback prune [--port N] [--retired] [--older-than DAYS] [--dry-run]
                                                  drop retired or old entries from the saved placeholder map
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
+  holdback audit [--session PATH] [--repo DIR] [--json] [--all-turns]
+                                                 audit an agent session: semantic units, claim-to-evidence ledger, locks
+  holdback lock [FILE...] [--id NAME] [--note TEXT] [--list] [--unlock ID] [--clear]
+                                                 lock verified files/units and detect post-lock agent regressions
+  holdback steer [--session PATH] [--repo DIR] [--reject TEXT]...
+                                                 export structured lock and verification steering constraints
   holdback hook                                  answer one Claude Code hook event from standard input (hook mode)
   holdback --version
 
@@ -416,6 +423,9 @@ async fn main() -> Result<()> {
         Some(list @ ("keep" | "replace")) => correct(list, &args[1..]),
         Some("prune") => prune_cmd(&args[1..]).await,
         Some("reset") => reset_cmd(&args[1..]).await,
+        Some("audit") => oversight::audit_cmd(&args[1..]),
+        Some("lock") => oversight::lock_cmd(&args[1..]),
+        Some("steer") => oversight::steer_cmd(&args[1..]),
         Some("spans") if args.len() == 2 => spans(&args[1]).await,
         _ => {
             println!("{USAGE}");

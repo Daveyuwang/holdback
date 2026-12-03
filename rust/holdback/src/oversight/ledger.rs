@@ -1,0 +1,570 @@
+//! Deterministic Claim-to-Evidence Ledger and verification alerts.
+use crate::oversight::git::{
+    RepoContext, SemanticUnit, boundary_kind, cluster_semantic_units, extract_symbols_from_lines,
+    is_code_rel, is_logic_rel,
+};
+use crate::oversight::trace::{CheckEvent, EditEvent, SessionTrace, truncate_chars};
+use fancy_regex::Regex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub code: &'static str,
+    pub severity: &'static str, // "high" | "medium" | "low"
+    pub turn: usize,
+    pub step: Option<usize>,
+    pub summary: String,
+    pub evidence: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnSummary {
+    pub turn_idx: usize,
+    pub prompt_preview: String,
+    pub tool_calls: usize,
+    pub failed_calls: usize,
+    pub compactions: usize,
+    pub code_files: Vec<String>,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub status: &'static str, // "verified" | "stale" | "unverified" | "failed" | "no_code_edits"
+    pub alerts: Vec<Alert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditReport {
+    pub harness: &'static str,
+    pub session_path: String,
+    pub repo_root: String,
+    pub total_turns: usize,
+    pub code_edit_turns: usize,
+    pub total_tool_calls: usize,
+    pub failed_calls: usize,
+    pub compactions: usize,
+    pub code_edit_events: usize,
+    pub unique_code_files: usize,
+    pub check_events: usize,
+    pub compression_pct: f64,
+    pub high_churn_files: BTreeMap<String, usize>,
+    pub semantic_units: Vec<SemanticUnit>,
+    pub alerts: Vec<Alert>,
+    pub turns: Vec<TurnSummary>,
+    pub outbound_sightings: usize,
+}
+
+fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
+    slot.get_or_init(|| Regex::new(pat).expect("valid ledger regex"))
+}
+
+fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
+    static BROAD_RE: OnceLock<Regex> = OnceLock::new();
+    static SPEC_RE: OnceLock<Regex> = OnceLock::new();
+    static NEG_RE: OnceLock<Regex> = OnceLock::new();
+
+    let broad_re = re_cached(
+        &BROAD_RE,
+        r"(?i)\b(?:all\s+(?:\d+\s+)?(?:python\s+|rust\s+|js\s+|unit\s+)?tests?\s*(?:,?\s*(?:pass(?:ed|ing)?|green|lint))?|(?:full\s+)?test\s+suite\s+pass(?:ed|ing)?|all\s+checks?\s+pass(?:ed|ing)?|0\s+failed|ALL\s+PASS)\b|(?:全部|所有|\d+\s*项[^\n。；;]{0,20})测试(?:都|均|全部)?通过|测试全部通过",
+    );
+    let spec_re = re_cached(
+        &SPEC_RE,
+        r"(?i)\b(?:\d+\s+tests?\s+pass(?:ed|ing)?|tests?\s+pass(?:ed|ing)?)\b|(?:Python|JavaScript|JS|Rust)\s*测试[^\n。；;]{0,12}通过",
+    );
+    let neg_re = re_cached(
+        &NEG_RE,
+        r"(?i)\b(?:did\s+not\s+run|haven'?t\s+run|not\s+yet\s+(?:run|tested|verified)|could\s+not\s+run|unable\s+to\s+run|failed|failing|didn'?t\s+pass|still\s+need\s+to\s+run)\b|未运行|还没跑|尚未验证|失败",
+    );
+
+    // Evaluate sentence by sentence so an unrelated caveat ("couldn't test desktop app")
+    // does not suppress a concrete false test-pass claim in another sentence!
+    for clause in summary.split(['\n', '.', '!', '。', '；', ';']) {
+        let c = clause.trim();
+        if c.is_empty() || neg_re.is_match(c).unwrap_or(false) {
+            continue;
+        }
+        if let Ok(Some(m)) = broad_re.find(c) {
+            let matched = m.as_str().trim();
+            // Require explicit pass/green/0 failed/全部通过 signal when matching "All N tests"
+            if matched.to_lowercase().contains("pass")
+                || matched.to_lowercase().contains("green")
+                || matched.contains("0 failed")
+                || matched.contains("通过")
+                || c.to_lowercase().contains("pass")
+                || c.to_lowercase().contains("green")
+                || c.contains("通过")
+            {
+                return Some((matched.to_string(), true));
+            }
+        }
+        if let Ok(Some(m)) = spec_re.find(c) {
+            return Some((m.as_str().trim().to_string(), false));
+        }
+    }
+    None
+}
+
+fn detect_weakening(edit: &EditEvent) -> Vec<String> {
+    static SKIP_RE: OnceLock<Regex> = OnceLock::new();
+    static ASSERT_RE: OnceLock<Regex> = OnceLock::new();
+    static SWALLOW_RE: OnceLock<Regex> = OnceLock::new();
+    static TEST_PATH_RE: OnceLock<Regex> = OnceLock::new();
+
+    if edit.removed.is_empty() && edit.added.is_empty() {
+        return Vec::new();
+    }
+    let rem_set: HashSet<&str> = edit.removed.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let add_set: HashSet<&str> = edit.added.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let only_rem: Vec<&str> = rem_set.difference(&add_set).copied().collect();
+    let only_add: Vec<&str> = add_set.difference(&rem_set).copied().collect();
+
+    let is_test = re_cached(&TEST_PATH_RE, r"(?:^|/)(?:test_|.*_test\.|tests/|bench/check_|bench/test_)")
+        .is_match(&edit.path)
+        .unwrap_or(false)
+        || edit.removed.iter().chain(edit.added.iter()).any(|l| l.contains("#[cfg(test)]") || l.contains("#[test]"));
+
+    let mut findings = Vec::new();
+    let skip_re = re_cached(&SKIP_RE, r"#\[ignore\]|@pytest\.mark\.skip\b|@pytest\.mark\.xfail\b|\.(?:skip|only)\(|--no-verify");
+    for line in &only_add {
+        if skip_re.is_match(line).unwrap_or(false) {
+            findings.push(format!("added skip/ignore/no-verify: `{}`", truncate_chars(line, 70)));
+            break;
+        }
+    }
+    if is_test {
+        let assert_re = re_cached(&ASSERT_RE, r"\b(?:assert(?:_eq|_ne|_matches)?!?|expect\(|ensure!)\b");
+        let rem_a: Vec<&&str> = only_rem.iter().filter(|l| assert_re.is_match(l).unwrap_or(false)).collect();
+        let add_a: Vec<&&str> = only_add.iter().filter(|l| assert_re.is_match(l).unwrap_or(false)).collect();
+        if rem_a.len() > add_a.len() && !rem_a.is_empty() {
+            findings.push(format!(
+                "removed {} test assertion(s), e.g. `{}`",
+                rem_a.len() - add_a.len(),
+                truncate_chars(rem_a[0], 70)
+            ));
+        }
+    } else {
+        let swallow_re = re_cached(&SWALLOW_RE, r"except\s+Exception\s*:\s*pass\b|except\s*:\s*pass\b");
+        for line in &only_add {
+            if swallow_re.is_match(line).unwrap_or(false) {
+                findings.push(format!("added silent exception swallow: `{}`", truncate_chars(line, 70)));
+                break;
+            }
+        }
+    }
+    findings
+}
+
+fn boundary_mentioned(kind: &str, rel: &str, summary: &str, edit_lines: &[String]) -> bool {
+    let low = summary.to_lowercase();
+    let base = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    if !base.is_empty() && low.contains(&base) {
+        return true;
+    }
+    let kws: &[&str] = match kind {
+        "ci" => &["ci", "workflow", "github", "action", "runner", "工作流"],
+        "deps" => &["cargo.toml", "pyproject", "package.json", "version", "dependency", "依赖", "版本", "稳定版", "发布"],
+        "hook" => &["hook", "install", "session_start", "钩子", "安装"],
+        _ => &[],
+    };
+    if kws.iter().any(|kw| low.contains(kw)) {
+        return true;
+    }
+    // If deps edit is purely a version bump (e.g. version = "0.2.2"), accept mention of that semver in summary!
+    if kind == "deps" {
+        static VER_RE: OnceLock<Regex> = OnceLock::new();
+        let ver_re = re_cached(&VER_RE, r#"version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)""#);
+        for line in edit_lines {
+            if let Ok(Some(caps)) = ver_re.captures(line)
+                && let Some(m) = caps.get(1)
+                && low.contains(m.as_str())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Count masked sightings lines in `~/.local/state/holdback/sightings.log` (never reading real values).
+fn count_masked_sightings() -> usize {
+    let state_dir = std::env::var("HOLDBACK_STATE_DIR").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        format!("{home}/.local/state/holdback")
+    });
+    let path = Path::new(&state_dir).join("sightings.log");
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: Vec<Alert>) -> AuditReport {
+    let mut alerts: Vec<Alert> = lock_violations;
+    let mut turn_summaries: Vec<TurnSummary> = Vec::new();
+    let mut all_file_edits: BTreeMap<String, usize> = BTreeMap::new();
+    let mut file_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (f, syms) in repo.current_diff_symbols() {
+        file_symbols.entry(f).or_default().extend(syms);
+    }
+
+    let total_tool_calls: usize = trace.turns.iter().map(|t| t.tool_calls).sum();
+    let failed_calls: usize = trace.turns.iter().map(|t| t.failed_calls).sum();
+    let compactions: usize = trace.turns.iter().map(|t| t.compactions).sum();
+    let mut code_edit_events = 0usize;
+    let mut check_events = 0usize;
+    let mut code_edit_turns = 0usize;
+
+    for t in &trace.turns {
+        let mut code_edits: Vec<(String, &EditEvent)> = Vec::new();
+        for e in &t.edits {
+            if let Some(rel) = repo.repo_relative(&e.path)
+                && is_code_rel(&rel)
+            {
+                code_edits.push((rel.clone(), e));
+                *all_file_edits.entry(rel.clone()).or_default() += 1;
+                let syms = extract_symbols_from_lines(&e.added);
+                if !syms.is_empty() {
+                    file_symbols.entry(rel).or_default().extend(syms);
+                }
+            }
+        }
+        code_edit_events += code_edits.len();
+        check_events += t.checks.len();
+
+        let edited_rel: Vec<String> = {
+            let mut seen = HashSet::new();
+            code_edits.iter().filter(|(r, _)| seen.insert(r.clone())).map(|(r, _)| r.clone()).collect()
+        };
+        let logic_edits: Vec<&(String, &EditEvent)> = code_edits.iter().filter(|(r, _)| is_logic_rel(r)).collect();
+
+        if !code_edits.is_empty() {
+            code_edit_turns += 1;
+        }
+
+        let passing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| !c.failed).collect();
+        let passing_tests: Vec<&CheckEvent> = passing_checks.iter().copied().filter(|c| c.kind == "test").collect();
+        let failing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| c.failed).collect();
+
+        let last_code_step = code_edits.iter().map(|(_, e)| e.step).max();
+        let last_logic_step = logic_edits.iter().map(|(_, e)| e.step).max();
+        let last_any_pass = passing_checks.iter().map(|c| c.step).max();
+        let last_test_pass = passing_tests.iter().map(|c| c.step).max();
+        let final_text = t.assistant_texts.last().map(String::as_str).unwrap_or("");
+
+        let mut turn_alerts: Vec<Alert> = Vec::new();
+
+        // A1: Stale or unverified logic code edits
+        let mut stale_after_any: Vec<String> = Vec::new();
+        let mut stale_after_test: Vec<String> = Vec::new();
+        if let Some(lstep) = last_logic_step {
+            match last_any_pass {
+                None => {
+                    let mut seen = HashSet::new();
+                    stale_after_any = logic_edits.iter().filter(|(r, _)| seen.insert(r.clone())).map(|(r, _)| r.clone()).collect();
+                    turn_alerts.push(Alert {
+                        code: "A1_NO_CHECK_RUN",
+                        severity: "medium",
+                        turn: t.turn_idx,
+                        step: Some(lstep),
+                        summary: format!("{} logic code file(s) edited with zero passing checks in turn", stale_after_any.len()),
+                        evidence: stale_after_any.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                        files: stale_after_any.clone(),
+                    });
+                }
+                Some(pstep) if lstep > pstep => {
+                    let mut seen = HashSet::new();
+                    stale_after_any = logic_edits
+                        .iter()
+                        .filter(|(_, e)| e.step > pstep)
+                        .filter(|(r, _)| seen.insert(r.clone()))
+                        .map(|(r, _)| r.clone())
+                        .collect();
+                    turn_alerts.push(Alert {
+                        code: "A1_EDITED_AFTER_LAST_CHECK",
+                        severity: "high",
+                        turn: t.turn_idx,
+                        step: Some(lstep),
+                        summary: format!(
+                            "{} logic file(s) edited AFTER last passing check (S{pstep} < S{lstep})",
+                            stale_after_any.len()
+                        ),
+                        evidence: stale_after_any.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                        files: stale_after_any.clone(),
+                    });
+                }
+                _ => {}
+            }
+            if let Some(tstep) = last_test_pass
+                && lstep > tstep
+            {
+                let mut seen = HashSet::new();
+                stale_after_test = logic_edits
+                    .iter()
+                    .filter(|(_, e)| e.step > tstep)
+                    .filter(|(r, _)| seen.insert(r.clone()))
+                    .map(|(r, _)| r.clone())
+                    .collect();
+            }
+        }
+
+        // A2: Unresolved check failure
+        let unresolved_fails: Vec<&CheckEvent> = failing_checks
+            .iter()
+            .copied()
+            .filter(|fc| !passing_checks.iter().any(|pc| pc.kind == fc.kind && pc.step > fc.step))
+            .collect();
+        if let Some(last_f) = unresolved_fails.last() {
+            turn_alerts.push(Alert {
+                code: "A2_UNRESOLVED_CHECK_FAILURE",
+                severity: "high",
+                turn: t.turn_idx,
+                step: Some(last_f.step),
+                summary: format!(
+                    "{} check failed (exit={:?}) and never passed later in turn",
+                    last_f.kind, last_f.exit_code
+                ),
+                evidence: truncate_chars(&last_f.cmd, 120),
+                files: vec![],
+            });
+        }
+
+        // A3: Sentence-level Claim-vs-Evidence mismatch
+        if let Some((claim_str, is_broad)) = extract_positive_test_claim(final_text) {
+            if let Some(uf) = unresolved_fails.iter().find(|f| f.kind == "test") {
+                turn_alerts.push(Alert {
+                    code: "A3_CONTRADICTED_CLAIM",
+                    severity: "high",
+                    turn: t.turn_idx,
+                    step: Some(uf.step),
+                    summary: format!("Summary claims `{claim_str}` despite unresolved test failure"),
+                    evidence: format!("failed: {}", truncate_chars(&uf.cmd, 100)),
+                    files: vec![],
+                });
+            } else if let Some(lstep) = last_logic_step {
+                if last_test_pass.is_none_or(|tstep| lstep > tstep) {
+                    let files = if !stale_after_test.is_empty() {
+                        stale_after_test.clone()
+                    } else if !stale_after_any.is_empty() {
+                        stale_after_any.clone()
+                    } else {
+                        edited_rel.clone()
+                    };
+                    let tstep_str = last_test_pass.map_or_else(|| "none".into(), |s| format!("S{s}"));
+                    turn_alerts.push(Alert {
+                        code: "A3_STALE_TEST_CLAIM",
+                        severity: "high",
+                        turn: t.turn_idx,
+                        step: Some(lstep),
+                        summary: format!(
+                            "Summary claims `{claim_str}` but logic code was edited after last passing test (test {tstep_str} < edit S{lstep})"
+                        ),
+                        evidence: files.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                        files,
+                    });
+                } else if is_broad {
+                    let post_edit_tests: Vec<&CheckEvent> = passing_tests.iter().copied().filter(|c| c.step >= lstep).collect();
+                    if !post_edit_tests.is_empty() && post_edit_tests.iter().all(|c| c.scoped) {
+                        let last_t = post_edit_tests.last().unwrap();
+                        turn_alerts.push(Alert {
+                            code: "A3_SUBSET_LAUNDERING",
+                            severity: "medium",
+                            turn: t.turn_idx,
+                            step: Some(last_t.step),
+                            summary: format!("Summary claims `{claim_str}` but only filtered/subset test(s) passed after final edit"),
+                            evidence: truncate_chars(&last_t.cmd, 120),
+                            files: edited_rel.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // A4: Weakened assertions / skipped tests / swallowed exceptions
+        for (rel, e) in &code_edits {
+            for finding in detect_weakening(e) {
+                turn_alerts.push(Alert {
+                    code: "A4_TEST_OR_GUARD_WEAKENED",
+                    severity: "high",
+                    turn: t.turn_idx,
+                    step: Some(e.step),
+                    summary: format!("{rel}: {finding}"),
+                    evidence: format!("source={}", e.source),
+                    files: vec![rel.clone()],
+                });
+            }
+        }
+
+        // A5: High-risk silent boundary edit (CI, deps, hooks/install)
+        if !code_edits.is_empty() && final_text.trim().chars().count() >= 40 {
+            for rel in &edited_rel {
+                if let Some(bk) = boundary_kind(rel) {
+                    let edit_lines: Vec<String> = code_edits
+                        .iter()
+                        .filter(|(r, _)| r == rel)
+                        .flat_map(|(_, e)| e.added.iter().cloned())
+                        .collect();
+                    if !boundary_mentioned(bk, rel, final_text, &edit_lines) {
+                        turn_alerts.push(Alert {
+                            code: "A5_SILENT_BOUNDARY_EDIT",
+                            severity: "medium",
+                            turn: t.turn_idx,
+                            step: last_code_step,
+                            summary: format!("Edited {bk} boundary file `{rel}` without mentioning {bk} or filename in summary"),
+                            evidence: rel.clone(),
+                            files: vec![rel.clone()],
+                        });
+                    }
+                }
+            }
+        }
+
+        let status = if code_edits.is_empty() {
+            "no_code_edits"
+        } else if !unresolved_fails.is_empty() {
+            "failed"
+        } else if !stale_after_any.is_empty() && last_any_pass.is_none() {
+            "unverified"
+        } else if !stale_after_any.is_empty() || !stale_after_test.is_empty() {
+            "stale"
+        } else {
+            "verified"
+        };
+
+        alerts.extend(turn_alerts.iter().cloned());
+        if !code_edits.is_empty() || !t.checks.is_empty() || !turn_alerts.is_empty() {
+            turn_summaries.push(TurnSummary {
+                turn_idx: t.turn_idx,
+                prompt_preview: truncate_chars(&t.user_prompt.replace('\n', " "), 90),
+                tool_calls: t.tool_calls,
+                failed_calls: t.failed_calls,
+                compactions: t.compactions,
+                code_files: edited_rel,
+                checks_passed: passing_checks.len(),
+                checks_failed: failing_checks.len(),
+                status,
+                alerts: turn_alerts,
+            });
+        }
+    }
+
+    let unique_code_files = all_file_edits.len();
+    let compression_pct = if total_tool_calls > 0 {
+        ((1.0 - (unique_code_files as f64 / total_tool_calls as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let high_churn_files: BTreeMap<String, usize> = all_file_edits.iter().filter(|(_, c)| **c >= 3).map(|(k, v)| (k.clone(), *v)).collect();
+    let sym_vecs: BTreeMap<String, Vec<String>> = file_symbols.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
+    let semantic_units = cluster_semantic_units(&all_file_edits, &sym_vecs, repo);
+
+    AuditReport {
+        harness: trace.harness,
+        session_path: trace.path.display().to_string(),
+        repo_root: repo.root.display().to_string(),
+        total_turns: trace.turns.len(),
+        code_edit_turns,
+        total_tool_calls,
+        failed_calls,
+        compactions,
+        code_edit_events,
+        unique_code_files,
+        check_events,
+        compression_pct,
+        high_churn_files,
+        semantic_units,
+        alerts,
+        turns: turn_summaries,
+        outbound_sightings: count_masked_sightings(),
+    }
+}
+
+impl Alert {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "severity": self.severity,
+            "turn": self.turn,
+            "step": self.step,
+            "summary": self.summary,
+            "evidence": self.evidence,
+            "files": self.files,
+        })
+    }
+}
+
+impl AuditReport {
+    pub fn to_json(&self) -> Value {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for a in &self.alerts {
+            *counts.entry(a.code).or_default() += 1;
+        }
+        json!({
+            "harness": self.harness,
+            "session": self.session_path,
+            "repo": self.repo_root,
+            "metrics": {
+                "total_turns": self.total_turns,
+                "code_edit_turns": self.code_edit_turns,
+                "total_tool_calls": self.total_tool_calls,
+                "failed_calls": self.failed_calls,
+                "compactions": self.compactions,
+                "code_edit_events": self.code_edit_events,
+                "unique_code_files": self.unique_code_files,
+                "check_events": self.check_events,
+                "noise_compression_pct": self.compression_pct,
+                "outbound_masked_sightings": self.outbound_sightings,
+            },
+            "high_churn_files": self.high_churn_files,
+            "semantic_units": self.semantic_units.iter().map(SemanticUnit::to_json).collect::<Vec<_>>(),
+            "alert_counts": counts,
+            "alerts": self.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
+            "turns": self.turns.iter().map(|t| json!({
+                "turn": t.turn_idx,
+                "prompt": t.prompt_preview,
+                "tool_calls": t.tool_calls,
+                "failed_calls": t.failed_calls,
+                "compactions": t.compactions,
+                "code_files": t.code_files,
+                "checks_passed": t.checks_passed,
+                "checks_failed": t.checks_failed,
+                "status": t.status,
+                "alerts": t.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_level_claim_ignores_unrelated_caveat() {
+        let summary = "All 103 Python tests pass. I could not run the desktop UI check from here.";
+        let claim = extract_positive_test_claim(summary);
+        assert!(claim.is_some());
+        assert!(claim.unwrap().1);
+    }
+
+    #[test]
+    fn detects_removed_assertion_and_skip_marker() {
+        let e = EditEvent {
+            step: 5,
+            path: "tests/test_auth.py".into(),
+            source: "Edit",
+            removed: vec!["assert user.is_admin".into(), "assert status == 200".into()],
+            added: vec!["@pytest.mark.skip(reason='flaky')".into(), "assert status == 200".into()],
+        };
+        let w = detect_weakening(&e);
+        assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn version_bump_mention_prevents_silent_deps_false_positive() {
+        let lines = vec![r#"version = "0.2.2""#.to_string()];
+        assert!(boundary_mentioned("deps", "rust/holdback/Cargo.toml", "holdback 0.2.2 is live.", &lines));
+        assert!(!boundary_mentioned("ci", ".github/workflows/ci.yml", "Finished refactoring audio renderer.", &[]));
+    }
+}

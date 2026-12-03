@@ -1,0 +1,391 @@
+//! Git ground-truth path verification, file hashing, and symbol-level semantic clustering.
+use aws_lc_rs::digest;
+use fancy_regex::Regex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone)]
+pub struct RepoContext {
+    pub root: PathBuf,
+    pub git_dir: Option<PathBuf>,
+    pub tracked_files: HashSet<String>,
+    pub dirty_files: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SemanticUnit {
+    pub id: String,
+    pub title: String,
+    pub category: &'static str,
+    pub risk: &'static str, // "high" | "medium" | "low"
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+    pub edit_count: usize,
+    pub related_units: Vec<String>,
+    pub fingerprint: String,
+}
+
+impl RepoContext {
+    pub fn discover(dir: &Path) -> Self {
+        let root = git_out(dir, &["rev-parse", "--show-toplevel"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.to_path_buf());
+        let git_dir = git_out(&root, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from);
+        let tracked_files: HashSet<String> = git_out(&root, &["ls-files"])
+            .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default();
+        let dirty_files: HashSet<String> = git_out(&root, &["status", "--porcelain"])
+            .map(|s| {
+                s.lines()
+                    .filter_map(|l| l.get(3..))
+                    .map(|p| p.split(" -> ").last().unwrap_or(p).trim().trim_matches('"').to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            root,
+            git_dir,
+            tracked_files,
+            dirty_files,
+        }
+    }
+
+    /// Normalize an absolute or relative path into a repo-relative path if it belongs to this repo.
+    pub fn repo_relative(&self, raw: &str) -> Option<String> {
+        let norm = raw.replace('\\', "/");
+        if norm.is_empty() || norm.contains('$') {
+            return None;
+        }
+        let root_str = self.root.to_string_lossy().replace('\\', "/");
+        let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
+        let rel = if let Some(stripped) = norm.strip_prefix(&root_prefix) {
+            stripped.to_string()
+        } else if norm.starts_with('/') {
+            // Try canonical prefix match (handles macOS /private/var vs /var or symlinks)
+            let canon_root = self.root.canonicalize().ok().map(|p| format!("{}/", p.to_string_lossy().trim_end_matches('/')));
+            if let Some(cp) = canon_root
+                && let Some(stripped) = norm.strip_prefix(&cp)
+            {
+                stripped.to_string()
+            } else {
+                return None;
+            }
+        } else {
+            norm.trim_start_matches("./").to_string()
+        };
+
+        // Ignore obvious non-repo / generated / scratch locations
+        if is_ignored_rel(&rel) {
+            return None;
+        }
+        // If we have git tracked files, require the path to be tracked, dirty, or exist in the repo
+        // (eliminates temp Playwright/verification scripts like final-run.cjs or verify.cjs written outside repo)
+        if !self.tracked_files.is_empty() {
+            if self.tracked_files.contains(&rel) || self.dirty_files.contains(&rel) || self.root.join(&rel).exists() {
+                return Some(rel);
+            }
+            // Allow newly edited files inside known repo subdirectories even if later deleted/renamed on another branch
+            if rel.contains('/') && self.tracked_files.iter().any(|t| {
+                t.split('/').next() == rel.split('/').next()
+            }) {
+                return Some(rel);
+            }
+            return None;
+        }
+        Some(rel)
+    }
+
+    pub fn file_sha256(&self, rel: &str) -> Option<String> {
+        let data = std::fs::read(self.root.join(rel)).ok()?;
+        Some(sha256_hex(&data))
+    }
+
+    /// Extract changed symbol names per file from current uncommitted `git diff`.
+    pub fn current_diff_symbols(&self) -> BTreeMap<String, Vec<String>> {
+        let Some(diff) = git_out(&self.root, &["diff", "-U0", "HEAD"]) else {
+            return BTreeMap::new();
+        };
+        parse_diff_symbols(&diff)
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = digest::digest(&digest::SHA256, bytes);
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+pub fn is_ignored_rel(rel: &str) -> bool {
+    const IGNORED_PARTS: &[&str] = &[
+        "bench/results/",
+        "target/",
+        "node_modules/",
+        ".git/",
+        "Cargo.lock",
+        "uv.lock",
+        "package-lock.json",
+        ".github/ISSUE_TEMPLATE/",
+        ".claude/skills/",
+        ".claude/worktrees/",
+        "scratchpad/",
+        "/memory/",
+    ];
+    IGNORED_PARTS.iter().any(|p| rel.contains(p)) || rel.starts_with(".claude/settings.local.json")
+}
+
+pub fn is_code_rel(rel: &str) -> bool {
+    if is_ignored_rel(rel) {
+        return false;
+    }
+    let p = Path::new(rel);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "md" | "txt" | "rst" | "svg" | "png" | "jpg" | "pdf" | "lock") {
+        return false;
+    }
+    matches!(
+        ext.as_str(),
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+            | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp"
+            | "rb" | "sh" | "bash" | "zsh" | "sql" | "toml" | "yaml" | "yml"
+            | "json" | "css" | "html" | "swift"
+    ) || matches!(p.file_name().and_then(|n| n.to_str()), Some("Makefile" | "Dockerfile"))
+}
+
+pub fn is_logic_rel(rel: &str) -> bool {
+    if !is_code_rel(rel) {
+        return false;
+    }
+    let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    !matches!(ext.as_str(), "css" | "html")
+}
+
+pub fn boundary_kind(rel: &str) -> Option<&'static str> {
+    if rel.starts_with(".github/workflows/") {
+        Some("ci")
+    } else if matches!(
+        Path::new(rel).file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml" | "pyproject.toml" | "package.json")
+    ) {
+        Some("deps")
+    } else if rel.contains("hooks/") || rel.ends_with("/install.sh") || rel == "install.sh" {
+        Some("hook")
+    } else {
+        None
+    }
+}
+
+pub fn parse_diff_symbols(diff: &str) -> BTreeMap<String, Vec<String>> {
+    static SYM_RE: OnceLock<Regex> = OnceLock::new();
+    let sym_re = SYM_RE.get_or_init(|| {
+        Regex::new(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cur_file = String::new();
+    for line in diff.lines() {
+        if let Some(f) = line.strip_prefix("+++ b/") {
+            cur_file = f.trim().to_string();
+        } else if !cur_file.is_empty() && (line.starts_with("@@") || line.starts_with('+')) {
+            let body = if line.starts_with("@@") {
+                line.rsplit("@@").next().unwrap_or("")
+            } else {
+                &line[1..]
+            };
+            if let Ok(Some(caps)) = sym_re.captures(body)
+                && let Some(m) = caps.get(1)
+            {
+                map.entry(cur_file.clone()).or_default().insert(m.as_str().to_string());
+            }
+        }
+    }
+    map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
+}
+
+pub fn extract_symbols_from_lines(lines: &[String]) -> Vec<String> {
+    static SYM_RE: OnceLock<Regex> = OnceLock::new();
+    let sym_re = SYM_RE.get_or_init(|| {
+        Regex::new(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    let mut set = BTreeSet::new();
+    for line in lines {
+        if let Ok(Some(caps)) = sym_re.captures(line)
+            && let Some(m) = caps.get(1)
+        {
+            set.insert(m.as_str().to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Group touched repo files into risk-ordered Semantic Change Units (instead of alphabetical A-Z diffs).
+pub fn cluster_semantic_units(
+    file_edits: &BTreeMap<String, usize>,
+    file_symbols: &BTreeMap<String, Vec<String>>,
+    repo: &RepoContext,
+) -> Vec<SemanticUnit> {
+    let mut buckets: BTreeMap<(&'static str, String), Vec<String>> = BTreeMap::new();
+    for file in file_edits.keys() {
+        let (cat, group) = classify_semantic_bucket(file);
+        buckets.entry((cat, group)).or_default().push(file.clone());
+    }
+
+    let mut units: Vec<SemanticUnit> = Vec::new();
+    for ((cat, group), files) in buckets {
+        let edit_count: usize = files.iter().map(|f| *file_edits.get(f).unwrap_or(&0)).sum();
+        let mut syms = BTreeSet::new();
+        for f in &files {
+            if let Some(s) = file_symbols.get(f) {
+                for sym in s {
+                    syms.insert(sym.clone());
+                }
+            }
+        }
+        let risk = match cat {
+            "boundary" => "high",
+            "core" | "ui" => "medium",
+            _ => "low",
+        };
+        let mut fp_input = String::new();
+        for f in &files {
+            fp_input.push_str(f);
+            fp_input.push(':');
+            fp_input.push_str(&repo.file_sha256(f).unwrap_or_else(|| "missing".into()));
+            fp_input.push('\n');
+        }
+        let id = format!("{cat}:{}", slugify(&group));
+        let title = match cat {
+            "boundary" => format!("Boundary & Config ({group})"),
+            "tests" => format!("Tests & Benchmarks ({group})"),
+            "ui" => format!("UI / Frontend ({group})"),
+            _ => format!("Core Logic ({group})"),
+        };
+        units.push(SemanticUnit {
+            id,
+            title,
+            category: cat,
+            risk,
+            files,
+            symbols: syms.into_iter().take(12).collect(),
+            edit_count,
+            related_units: vec![],
+            fingerprint: sha256_hex(fp_input.as_bytes())[..16].to_string(),
+        });
+    }
+
+    // Link test units to core/ui units sharing a module stem
+    let stems: Vec<(String, HashSet<String>)> = units
+        .iter()
+        .map(|u| {
+            let set = u
+                .files
+                .iter()
+                .filter_map(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+                .map(|s| s.trim_start_matches("test_").trim_end_matches("_test").to_ascii_lowercase())
+                .filter(|s| s.len() >= 3)
+                .collect();
+            (u.id.clone(), set)
+        })
+        .collect();
+    for i in 0..units.len() {
+        let mut rel = BTreeSet::new();
+        for j in 0..units.len() {
+            if i != j && !stems[i].1.is_disjoint(&stems[j].1) {
+                rel.insert(stems[j].0.clone());
+            }
+        }
+        units[i].related_units = rel.into_iter().collect();
+    }
+
+    // Sort by risk (high -> medium -> low), then edit_count descending
+    units.sort_by(|a, b| risk_rank(a.risk).cmp(&risk_rank(b.risk)).then_with(|| b.edit_count.cmp(&a.edit_count)));
+    units
+}
+
+fn risk_rank(r: &str) -> u8 {
+    match r {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    }
+}
+
+fn classify_semantic_bucket(rel: &str) -> (&'static str, String) {
+    if let Some(bk) = boundary_kind(rel) {
+        return ("boundary", bk.to_string());
+    }
+    if rel.starts_with("tests/")
+        || rel.starts_with("bench/")
+        || rel.contains("/tests/")
+        || Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("test_") || n.contains("_test.") || n.contains(".test.") || n.contains(".spec."))
+    {
+        let dir = Path::new(rel).parent().and_then(|p| p.to_str()).filter(|s| !s.is_empty()).unwrap_or("tests");
+        return ("tests", dir.to_string());
+    }
+    let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if rel.contains("/ui/") || rel.starts_with("web/") || matches!(ext, "tsx" | "jsx" | "css" | "html") {
+        let dir = Path::new(rel).parent().and_then(|p| p.to_str()).filter(|s| !s.is_empty()).unwrap_or("ui");
+        return ("ui", dir.to_string());
+    }
+    let dir = Path::new(rel).parent().and_then(|p| p.to_str()).filter(|s| !s.is_empty()).unwrap_or("root");
+    ("core", dir.to_string())
+}
+
+fn slugify(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+impl SemanticUnit {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "category": self.category,
+            "risk": self.risk,
+            "files": self.files,
+            "symbols": self.symbols,
+            "edit_count": self.edit_count,
+            "related_units": self.related_units,
+            "fingerprint": self.fingerprint,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clusters_by_risk_and_links_related_tests() {
+        let repo = RepoContext {
+            root: PathBuf::from("/tmp/nonexistent-hb-test"),
+            git_dir: None,
+            tracked_files: HashSet::new(),
+            dirty_files: HashSet::new(),
+        };
+        let mut edits = BTreeMap::new();
+        edits.insert("src/vault.rs".into(), 4);
+        edits.insert("tests/test_vault.py".into(), 1);
+        edits.insert(".github/workflows/ci.yml".into(), 1);
+        let syms = BTreeMap::new();
+        let units = cluster_semantic_units(&edits, &syms, &repo);
+        assert_eq!(units[0].category, "boundary");
+        let core = units.iter().find(|u| u.category == "core").unwrap();
+        assert!(core.related_units.iter().any(|r| r.starts_with("tests:")));
+    }
+}
