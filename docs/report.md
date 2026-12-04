@@ -1,6 +1,7 @@
 # holdback: reversible, structure-aware redaction for coding agents
 
-Technical report for holdback 0.4. Every number comes from a script in this repository; section 6 lists them.
+Technical report for holdback 0.6 outbound privacy redaction (companion to [report-oversight.md](report-oversight.md)
+for inbound oversight). Every number comes from a script in this repository; section 6 lists them.
 
 ## Summary
 
@@ -14,9 +15,10 @@ path around a user name.
 holdback therefore replaces only the private part of a value, with a numbered placeholder that stays the same for a
 session, keeps the structure around it with rules, and puts the real values back in the model's reply and tool
 calls. With these rules, task success returned to 100% on three models.
-holdback runs as a local proxy or as Claude Code hooks. Its detector is a 28M-parameter model distilled from OpenAI's 1.5B-parameter Privacy Filter: it
-handles a request 6 to 7 times faster, idles at about 40 MB of memory, and misses fewer values on held-out English
-and Chinese data than the model it learned from.
+holdback runs as a local proxy or as Claude Code hooks. Its detector (`student-v3`) is a 28.7M-parameter model
+distilled from OpenAI's 1.5B-parameter Privacy Filter: it handles a request 6 to 7 times faster, idles at about
+40 MB of memory, and misses fewer values on held-out English, Chinese, and 4 of 5 European languages than the model
+it learned from.
 
 ![A Claude Code run through holdback: the terminal shows real names and emails, the model provider receives placeholders](demo.svg)
 
@@ -83,9 +85,10 @@ agents it protects. A native Rust runtime that maps the weights into memory and 
 itself brought idle memory to 53 MB with identical spans on 2,444 benchmark texts. The cost per token stayed at
 about 2 ms of CPU, which the model's size sets.
 
-**The student.** The distilled model takes 6 of the 12 layers of multilingual-e5-small, keeps the 45,338 vocabulary
-pieces its training text uses, and labels the same eight categories as BIO tags in windows of up to 254 tokens: 28.3M
-parameters and a 113 MB file. It learns from 30,903 rows:
+**The student (`student-v3`).** The distilled model takes 6 of the 12 layers of multilingual-e5-small, keeps the
+46,568 vocabulary pieces its training text uses, and labels the same eight categories as BIO tags in windows of up to
+254 tokens: 28.7M parameters and a 115 MB file (`limbo23/holdback-student`, revision `d4ff4ac`, built from `distill/`
+commit `121ab90`). It learns from 36,203 rows:
 
 | Rows | Text | Labels |
 | --- | --- | --- |
@@ -93,14 +96,17 @@ parameters and a 113 MB file. It learns from 30,903 rows:
 | 2,408 | source, lockfiles and checksums of public packages, with values planted | planted values, and in the source the real people's names and emails |
 | 5,000 | generated code, configuration, agent output and secrets as code writes them | exact |
 | 1,495 | Chinese documentation of MIT-licensed projects, with values planted | the teacher's spans after holdback's rules, plus the planted values |
+| 1,600 | messy developer blobs (base64, grep ranges, logs, metrics) and varied author lists | exact |
+| 2,500 | rebalanced European prose (DE, ES, FR, IT, NL: 250 PII + 250 zero-PII per language) | exact |
+| 1,200 | Chinese prose (800 PII + 400 zero-PII) | exact |
 
 The generated rows put values of the same shape on both sides of the line: a hex string under `secret` and under
-`checksum`, a password and a build tag. Training takes 34 minutes on an Apple M5 GPU. The student runs on the same
-native runtime: a 6-layer encoder over memory-mapped weights.
+`checksum`, a password and a build tag. Training takes about 34 minutes on an Apple M5 GPU. The student runs on the
+same native runtime: a 6-layer encoder over memory-mapped weights.
 
-The student misses fewer values than its teacher on every held-out English and Chinese set below. It learns from the
-union of the teacher's labels and the labels the teacher missed, on text closer to what agents send; that is the
-likely reason, though the report has no ablation that separates the two.
+The student misses fewer values than its teacher on held-out English, Chinese, and 4 of 5 European languages below.
+It learns from the union of the teacher's labels and the labels the teacher missed, on text closer to what agents
+send; that is the likely reason, though the report has no ablation that separates the two.
 
 ## 4. Evaluation
 
@@ -126,21 +132,25 @@ writes the placeholder it was given, and holdback puts the real value back.
 | Presidio | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
 | holdback with the Privacy Filter | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
-| holdback | 0.0%, 16.9% | 5.8%, 11.0% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.6% |
+| holdback (`student-v3`) | 0.0%, 19.0% | 5.3%, 10.4% | 1.7%, 0.2% | 0.7%, 0.5% | 30.3%, 6.2% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
-columns are not held out for it. On sets no training row comes from, it misses fewer values than the teacher:
+columns are not held out for it. On sets no training row comes from (both detectors followed by holdback's rules):
 
-| Held-out set | Privacy Filter | Distilled model |
+| Held-out set | Privacy Filter | Distilled `v3` |
 | --- | --- | --- |
-| Three more PrivacyBench personas | 18.8% | 3.2% |
-| Names in Chinese news (MSRA NER) | 67.3% | 8.7% |
-| CredData credentials from files no earlier sample used | 20.2% | 19.9% |
+| Three more PrivacyBench personas (900 rows) | 18.8% / 0.3% FP | 3.0% / 0.4% FP |
+| Names in Chinese news (MSRA NER, 1,301 names) | 67.3% / 0.6% FP | 14.1% / 1.1% FP |
+| Chinese developer requests (30 fresh rows, 10 values) | 20.0% / 0.8% FP | 0.0% / 0.3% FP |
+| CredData credentials from files no earlier sample used | 20.2% / 5.4% FP | 20.8% / 3.9% FP |
+| ai4privacy DE / ES / FR / IT / NL (100 rows each) | 9.7 / 5.8 / 3.9 / 7.2 / 14.2% | 5.9 / 5.4 / 5.3 / 6.4 / 8.1% |
 
-**False replacements on developer output.** On text with nothing private in it (this repository's source and
-lockfiles, the output of common commands) holdback replaces 2 values per 100 KB on the corpus the rules were
-tuned on and 3 on one they were not, whose command output changes from run to run. No planted value leaks from
-either corpus.
+**False replacements on developer output.** On held-out developer text with nothing private in it (three external
+crates, an npm lockfile, and command outputs; `bench/dev_eval.py --held-out`), `student-v3` cuts detector-only false
+replacements from 31 (`v2`) to 4 per 100 KB, and 2 with holdback's rules (0 of 42 planted values leaked). On the
+messy daily-output fixture (`bench/dev_eval.py --messy`: inline base64, grep line ranges, logs, metrics, slugs),
+`student-v3` reaches 0 false replacements per 100 KB even without rules (down from 793 in `v2`), with 0 of 11
+planted values leaked.
 
 **Real sessions.** Claude Code runs headless on copies of nine public Rust crates, five checkable tasks each, with
 the requests recorded on their way to the provider. With hook mode on, Haiku 5.5, Sonnet 5.5 and Opus 5.5 pass 45 of
@@ -158,12 +168,17 @@ about 25 ms for 13 KB.
 
 ## 5. Where holdback loses
 
-- **Other European languages.** In French, German, Italian, Spanish and Dutch the distilled model misses 9 to 18% of
-  labeled values, the Privacy Filter 5 to 16%. Other scripts are untested.
-- **Chinese false positives.** The distilled model takes some common words for names: 1.5% of other characters in
-  news text, against 0.6%.
-- **Secrets in code.** On CredData it misses 30%. More than half of the misses are UUIDs, which holdback keeps by
-  policy because agents use them as identifiers.
+- **Other European languages and scripts.** On `ai4privacy` validation (100 rows per language), `student-v3` beats
+  the 0.9 GB Privacy Filter on DE, ES, IT, and NL, while still leaking 5.3% to 8.1% of labeled values (and slightly
+  more than the Privacy Filter on French, 5.3% vs 3.9%). Scripts beyond Latin and Chinese, such as Korean, Arabic, or
+  Hindi, are untested.
+- **Chinese false positives and glued name chains.** `student-v3` reduces Chinese false positives over `v2` on news
+  (1.1% vs 1.5% in MSRA, against 0.6% for the Privacy Filter) and developer requests (0.3% vs 0.5%), while raising
+  `PII Bench ZH` FP to 19.0% (0.0% leaked). On zero-separator back-to-back name rosters in MSRA, sharper token
+  boundaries miss more adjacent names than `v2` (14.1% aggregate leak vs 8.7%, while non-concatenated names improved
+  from 8.6% to 7.5%).
+- **Secrets in code.** On CredData it misses 30.3% (held-out CredData: 20.8% / 3.9% FP). More than half of the misses
+  are UUIDs, which holdback keeps by policy because agents use them as identifiers.
 - **Tasks that need the value.** A model cannot reason about a value it never sees: on 36 tasks such as counting
   `.edu` addresses, every redacting condition stays between 3% and 47%.
 - **Names in author lists.** The distilled model keeps a lone first name or a one-word handle in a `Cargo.toml`
