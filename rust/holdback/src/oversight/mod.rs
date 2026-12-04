@@ -1,5 +1,7 @@
 //! Inbound oversight subsystem: deterministic session auditing, semantic unit clustering,
 //! claim-to-evidence verification, and lock-and-steer regression guards.
+pub mod config;
+pub mod coverage;
 pub mod git;
 pub mod ledger;
 pub mod steer;
@@ -7,7 +9,7 @@ pub mod trace;
 pub mod watch;
 
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The repository to audit: an explicit `--repo`, else the directory the session ran in while it still
 /// exists, else `fallback`.
@@ -18,9 +20,34 @@ fn effective_repo_dir(explicit: Option<PathBuf>, session_cwd: &str, fallback: Pa
     })
 }
 
+/// Resolve the repository, load repo-local `.holdback.toml` config, and parse the transcript with any
+/// configured custom runners applied.
+pub fn load_session_and_repo(
+    session_path: &Path,
+    explicit_repo: Option<PathBuf>,
+    fallback: PathBuf,
+) -> Result<(trace::SessionTrace, git::RepoContext, config::OversightConfig)> {
+    if let Some(repo_dir) = explicit_repo {
+        let repo = git::RepoContext::discover(&repo_dir);
+        let cfg = config::OversightConfig::load(&repo.root);
+        let parsed = trace::parse_session_with_config(session_path, &cfg)?;
+        return Ok((parsed, repo, cfg));
+    }
+    let parsed = trace::parse_session(session_path)?;
+    let repo_dir = effective_repo_dir(None, &parsed.cwd, fallback);
+    let repo = git::RepoContext::discover(&repo_dir);
+    let cfg = config::OversightConfig::load(&repo.root);
+    if cfg.has_runners() {
+        let reparsed = trace::parse_session_with_config(session_path, &cfg)?;
+        return Ok((reparsed, repo, cfg));
+    }
+    Ok((parsed, repo, cfg))
+}
+
 pub fn audit_cmd(args: &[String]) -> Result<()> {
     let mut session: Option<PathBuf> = None;
     let mut repo_dir: Option<PathBuf> = None;
+    let mut coverage_path: Option<PathBuf> = None;
     let mut as_json = false;
     let mut all_turns = false;
 
@@ -31,9 +58,11 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
             _ if a.starts_with("--session=") => session = Some(PathBuf::from(&a[10..])),
             "--repo" => repo_dir = Some(PathBuf::from(it.next().context("--repo needs a directory")?)),
             _ if a.starts_with("--repo=") => repo_dir = Some(PathBuf::from(&a[7..])),
+            "--coverage" => coverage_path = Some(PathBuf::from(it.next().context("--coverage needs a path")?)),
+            _ if a.starts_with("--coverage=") => coverage_path = Some(PathBuf::from(&a[11..])),
             "--json" => as_json = true,
             "--all-turns" => all_turns = true,
-            other => bail!("unknown audit option {other:?} (use --session PATH, --repo DIR, --json, --all-turns)"),
+            other => bail!("unknown audit option {other:?} (use --session PATH, --repo DIR, --coverage PATH, --json, --all-turns)"),
         }
     }
 
@@ -51,10 +80,9 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         }
     };
 
-    let parsed = trace::parse_session(&session_path)?;
-    let repo = git::RepoContext::discover(&effective_repo_dir(repo_dir, &parsed.cwd, base_dir));
+    let (parsed, repo, cfg) = load_session_and_repo(&session_path, repo_dir, base_dir)?;
     let violations = steer::check_lock_violations(&repo);
-    let report = ledger::build_report(&parsed, &repo, violations);
+    let report = ledger::build_report_with_options(&parsed, &repo, violations, &cfg, coverage_path.as_deref());
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
@@ -78,6 +106,17 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
     );
     if report.outbound_sightings > 0 {
         println!("  outbound privacy:  {} masked redaction sightings logged locally", report.outbound_sightings);
+    }
+    if report.coverage.available() {
+        let total = report.coverage.covered_changed_lines + report.coverage.uncovered_changed_lines;
+        let pct = report.coverage.coverage_pct().map_or_else(|| "-".into(), |p| format!("{p:.1}%"));
+        println!(
+            "  diff coverage:     {}/{total} changed lines hit ({pct}) from {}",
+            report.coverage.covered_changed_lines,
+            report.coverage.sources.join(", ")
+        );
+    } else if !report.coverage.stale_sources.is_empty() {
+        println!("  diff coverage:     ignored stale report(s): {}", report.coverage.stale_sources.join(", "));
     }
 
     if !report.semantic_units.is_empty() {
@@ -211,6 +250,7 @@ pub fn lock_cmd(args: &[String]) -> Result<()> {
 pub fn steer_cmd(args: &[String]) -> Result<()> {
     let mut session: Option<PathBuf> = None;
     let mut repo_dir: Option<PathBuf> = None;
+    let mut coverage_path: Option<PathBuf> = None;
     let mut rejections: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -220,8 +260,10 @@ pub fn steer_cmd(args: &[String]) -> Result<()> {
             _ if a.starts_with("--session=") => session = Some(PathBuf::from(&a[10..])),
             "--repo" => repo_dir = Some(PathBuf::from(it.next().context("--repo needs a directory")?)),
             _ if a.starts_with("--repo=") => repo_dir = Some(PathBuf::from(&a[7..])),
+            "--coverage" => coverage_path = Some(PathBuf::from(it.next().context("--coverage needs a path")?)),
+            _ if a.starts_with("--coverage=") => coverage_path = Some(PathBuf::from(&a[11..])),
             "--reject" => rejections.push(it.next().context("--reject needs text")?.clone()),
-            other => bail!("unknown steer option {other:?} (use --session PATH, --repo DIR, --reject TEXT)"),
+            other => bail!("unknown steer option {other:?} (use --session PATH, --repo DIR, --coverage PATH, --reject TEXT)"),
         }
     }
 
@@ -234,10 +276,9 @@ pub fn steer_cmd(args: &[String]) -> Result<()> {
                 .with_context(|| format!("no transcript found for {}", repo_probe.root.display()))?
         }
     };
-    let parsed = trace::parse_session(&session_path)?;
-    let repo = git::RepoContext::discover(&effective_repo_dir(repo_dir, &parsed.cwd, base_dir));
+    let (parsed, repo, cfg) = load_session_and_repo(&session_path, repo_dir, base_dir)?;
     let violations = steer::check_lock_violations(&repo);
-    let report = ledger::build_report(&parsed, &repo, violations);
+    let report = ledger::build_report_with_options(&parsed, &repo, violations, &cfg, coverage_path.as_deref());
     print!("{}", steer::build_steering_packet(&repo, &report, &rejections));
     Ok(())
 }

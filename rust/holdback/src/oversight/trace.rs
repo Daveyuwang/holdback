@@ -1,5 +1,6 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
+use crate::oversight::config::{CustomRunner, OversightConfig};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
 use serde_json::Value;
@@ -243,7 +244,28 @@ fn split_shell(cmd: &str) -> Vec<ShellSegment> {
     segs
 }
 
+/// Match a configured custom runner pattern inside unquoted command text with word/path boundaries.
+fn find_custom_pattern(masked: &str, pat: &str) -> Option<(usize, usize)> {
+    let mut off = 0usize;
+    while let Some(rel) = masked[off..].find(pat) {
+        let s = off + rel;
+        let e = s + pat.len();
+        let left_ok = s == 0 || matches!(masked[..s].chars().next_back(), Some(c) if c.is_whitespace() || matches!(c, '/' | '\'' | '"' | '=' | '('));
+        let right_ok = e == masked.len() || matches!(masked[e..].chars().next(), Some(c) if c.is_whitespace() || matches!(c, '\'' | '"' | '|' | ';' | '&' | ')'));
+        if left_ok && right_ok {
+            return Some((s, e));
+        }
+        off = s + 1;
+    }
+    None
+}
+
+#[cfg(test)]
 pub fn classify_checks_in_cmd(cmd: &str) -> Vec<CheckHit> {
+    classify_checks_in_cmd_with_custom(cmd, &[])
+}
+
+pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) -> Vec<CheckHit> {
     static PY_INLINE: OnceLock<Regex> = OnceLock::new();
     static SET_ERREXIT: OnceLock<Regex> = OnceLock::new();
     static SCOPED_PYTEST: OnceLock<Regex> = OnceLock::new();
@@ -292,8 +314,10 @@ pub fn classify_checks_in_cmd(cmd: &str) -> Vec<CheckHit> {
                 break;
             }
         }
+        let mut matched_builtin = false;
         for rule in check_rules() {
             let Ok(Some(m)) = rule.re.find(masked) else { continue };
+            matched_builtin = true;
             let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + m.end());
             // After `||` the runner may not have run at all.
             let mut exit_reliable = !seg.background && !piped && !matches!(link_before, Some(Sep::Or));
@@ -338,6 +362,45 @@ pub fn classify_checks_in_cmd(cmd: &str) -> Vec<CheckHit> {
             }
             break;
         }
+        if !matched_builtin {
+            for rule in custom {
+                let Some((_, m_end)) = find_custom_pattern(masked, &rule.pattern) else { continue };
+                let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + m_end);
+                let mut exit_reliable = !seg.background && !piped && !matches!(link_before, Some(Sep::Or));
+                let mut in_list = matches!(link_before, Some(Sep::And | Sep::Or));
+                let mut link = seg.sep_after;
+                for later in &segs[idx + 1..] {
+                    if !exit_reliable {
+                        break;
+                    }
+                    if later.text.trim().is_empty() {
+                        link = weakest_link(link, later.sep_after);
+                        continue;
+                    }
+                    match link {
+                        Some(Sep::And) => in_list = true,
+                        Some(Sep::Seq) if errexit_at[idx] && !in_list => break,
+                        _ => {
+                            exit_reliable = false;
+                            break;
+                        }
+                    }
+                    exit_reliable = !later.background;
+                    link = later.sep_after;
+                }
+                let seg_short = truncate_chars(text, 180);
+                if seen.insert((rule.kind, seg_short.clone())) {
+                    found.push(CheckHit {
+                        kind: rule.kind,
+                        runner: "configured",
+                        scoped: false,
+                        cmd: seg_short,
+                        exit_reliable,
+                    });
+                }
+                break;
+            }
+        }
     }
     found
 }
@@ -371,8 +434,15 @@ fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool
 
 /// Record the checks a command ran, leaving out those whose result is unknown. Returns how many runners
 /// the command named.
-fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str) -> usize {
-    let hits = classify_checks_in_cmd(cmd);
+fn push_checks(
+    turn: &mut Turn,
+    step: usize,
+    cmd: &str,
+    exit: Option<i64>,
+    output: &str,
+    custom: &[CustomRunner],
+) -> usize {
+    let hits = classify_checks_in_cmd_with_custom(cmd, custom);
     for hit in &hits {
         if let Some(failed) = check_outcome(hit, exit, output) {
             turn.checks.push(CheckEvent {
@@ -472,10 +542,10 @@ fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, V
 
 /// Whether a shell command writes a file after it runs a check, as in `pytest && sed -i ... src/app.py`. The
 /// write then gets a step of its own after the check's, so the check does not cover it.
-fn writes_after_check(cmd: &str, cwd: &str) -> bool {
+fn writes_after_check(cmd: &str, cwd: &str, custom: &[CustomRunner]) -> bool {
     let segs = split_shell(&strip_heredocs(cmd));
     segs.iter()
-        .position(|s| !classify_checks_in_cmd(&s.text).is_empty())
+        .position(|s| !classify_checks_in_cmd_with_custom(&s.text, custom).is_empty())
         .is_some_and(|c| segs[c + 1..].iter().any(|s| !extract_bash_writes(s.text.trim(), "", cwd).is_empty()))
 }
 
@@ -814,20 +884,25 @@ fn parse_codex_plain_result(out: &str) -> CodexChunkOut {
 }
 
 pub fn parse_session(path: &Path) -> Result<SessionTrace> {
+    parse_session_with_config(path, &OversightConfig::default())
+}
+
+pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Result<SessionTrace> {
+    let custom = &config.custom_runners;
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix("opencode://") {
         let db = default_opencode_db().context("cannot locate ~/.local/share/opencode/opencode.db")?;
-        return parse_opencode_session(&db, rest);
+        return parse_opencode_session(&db, rest, custom);
     }
     if let Some((db_str, sid)) = s.rsplit_once('#')
         && db_str.ends_with(".db")
     {
-        return parse_opencode_session(Path::new(db_str), sid);
+        return parse_opencode_session(Path::new(db_str), sid, custom);
     }
     if s.contains("/.codex/") || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
-        parse_codex_session(path)
+        parse_codex_session(path, custom)
     } else {
-        parse_claude_session(path)
+        parse_claude_session(path, custom)
     }
 }
 
@@ -858,7 +933,7 @@ fn valid_session_id(sid: &str) -> bool {
     !sid.is_empty() && sid.len() <= 128 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn parse_opencode_session(db: &Path, session_id: &str) -> Result<SessionTrace> {
+fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) -> Result<SessionTrace> {
     if !valid_session_id(session_id) {
         anyhow::bail!("invalid OpenCode session id {session_id:?}");
     }
@@ -997,7 +1072,7 @@ fn parse_opencode_session(db: &Path, session_id: &str) -> Result<SessionTrace> {
                         "shell" | "bash" => {
                             let cmd = text_of("command");
                             let check_step = step;
-                            if writes_after_check(cmd, &cwd) {
+                            if writes_after_check(cmd, &cwd, custom) {
                                 step += 1;
                             }
                             for wp in extract_bash_writes(cmd, "", &cwd) {
@@ -1010,7 +1085,7 @@ fn parse_opencode_session(db: &Path, session_id: &str) -> Result<SessionTrace> {
                                 });
                             }
                             if !background {
-                                push_checks(cur, check_step, cmd, ec, &out_s);
+                                push_checks(cur, check_step, cmd, ec, &out_s, custom);
                             }
                         }
                         _ => {}
@@ -1028,7 +1103,7 @@ fn parse_opencode_session(db: &Path, session_id: &str) -> Result<SessionTrace> {
     })
 }
 
-fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
+fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
     static EXIT_RE: OnceLock<Regex> = OnceLock::new();
     let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
 
@@ -1133,7 +1208,7 @@ fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
                                             || out_s.contains("moved to the background")
                                             || out_s.contains("manually backgrounded");
                                         if !background {
-                                            push_checks(owner, t_step, cmd, ec, &out_s);
+                                            push_checks(owner, t_step, cmd, ec, &out_s, custom);
                                         }
                                     }
                                     _ => {}
@@ -1238,7 +1313,7 @@ fn parse_claude_session(path: &Path) -> Result<SessionTrace> {
                         }
                         "Bash" => {
                             let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-                            if writes_after_check(cmd, &cwd) {
+                            if writes_after_check(cmd, &cwd, custom) {
                                 step += 1;
                             }
                             for wp in extract_bash_writes(cmd, "", &cwd) {
@@ -1355,8 +1430,8 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
 
 /// Record a finished run: the checks its command names, or, for a runner holdback does not know by name,
 /// what its output says about tests.
-fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str) {
-    if push_checks(turn, step, cmd, exit, output) > 0 {
+fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str, custom: &[CustomRunner]) {
+    if push_checks(turn, step, cmd, exit, output, custom) > 0 {
         return;
     }
     let failed = match (exit, looks_like_test_pass_output(output)) {
@@ -1384,6 +1459,7 @@ fn record_codex_output(
     call: &CodexCall,
     out_s: &str,
     running: &mut HashMap<i64, PendingRun>,
+    custom: &[CustomRunner],
 ) {
     if target >= turns.len() || call.turn >= turns.len() {
         return;
@@ -1441,13 +1517,13 @@ fn record_codex_output(
                     // Still running. A failure summary in what it printed so far decides it; otherwise a later
                     // write_stdin reports how it ended.
                     if runner_failure_summary(output) {
-                        record_run(turn, step, cmd, None, output);
+                        record_run(turn, step, cmd, None, output, custom);
                     } else {
                         running.insert(sid, PendingRun { step, cmd: cmd.clone() });
                     }
                     continue;
                 }
-                record_run(turn, step, cmd, exit, output);
+                record_run(turn, step, cmd, exit, output, custom);
             }
             CodexSubCall::WriteStdin { session_id } => {
                 let Some(ch) = chunk else { continue };
@@ -1457,7 +1533,7 @@ fn record_codex_output(
                         if (ch.exit_code.is_some() || runner_failure_summary(&ch.output))
                             && let Some(run) = running.remove(&sid)
                         {
-                            record_run(turn, run.step, &run.cmd, ch.exit_code, &ch.output);
+                            record_run(turn, run.step, &run.cmd, ch.exit_code, &ch.output, custom);
                         }
                     }
                     None => {
@@ -1480,7 +1556,7 @@ fn record_codex_output(
     }
 }
 
-fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
+fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut cwd = String::new();
     let mut turns: Vec<Turn> = Vec::new();
@@ -1589,7 +1665,7 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
                         step += 1;
                         let s = step;
                         if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i)
-                            && writes_after_check(cmd, &cwd)
+                            && writes_after_check(cmd, &cwd, custom)
                         {
                             step += 1;
                         }
@@ -1610,7 +1686,7 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
                             }
                         }
                         CodexSubCall::ExecCommand { cmd, workdir } => {
-                            let s = if writes_after_check(cmd, &cwd) { s + 1 } else { s };
+                            let s = if writes_after_check(cmd, &cwd, custom) { s + 1 } else { s };
                             for wp in extract_bash_writes(cmd, workdir, &cwd) {
                                 turns[cur_idx].edits.push(EditEvent {
                                     step: s,
@@ -1643,7 +1719,7 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
                         && let Some(call) = calls.get(&exec_cid)
                     {
                         let target = calls.get(cid).map_or(call.turn, |w| w.turn);
-                        record_codex_output(&mut turns, target, call, &all, &mut running);
+                        record_codex_output(&mut turns, target, call, &all, &mut running, custom);
                     }
                     continue;
                 }
@@ -1656,7 +1732,7 @@ fn parse_codex_session(path: &Path) -> Result<SessionTrace> {
                     cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s.clone()));
                     continue;
                 }
-                record_codex_output(&mut turns, call.turn, call, &out_s, &mut running);
+                record_codex_output(&mut turns, call.turn, call, &out_s, &mut running, custom);
             }
         }
     }
@@ -2376,5 +2452,24 @@ mod tests {
             assert_eq!(checks, vec![(4, true, Some(1))]);
             assert_eq!(turn.failed_calls, 2);
         }
+    }
+
+    #[test]
+    fn configured_custom_runners_follow_exit_reliability() {
+        let cfg = OversightConfig::parse(
+            "[oversight]\ntest_runners = [\"scripts/verify_all.sh\", \"make check\"]\n",
+        );
+        let hits = classify_checks_in_cmd_with_custom("sh scripts/verify_all.sh", &cfg.custom_runners);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].runner, "configured");
+        assert_eq!(hits[0].kind, "test");
+        assert!(hits[0].exit_reliable);
+        assert_eq!(check_outcome(&hits[0], Some(0), "done"), Some(false));
+        assert_eq!(check_outcome(&hits[0], Some(1), "boom"), Some(true));
+
+        let piped = classify_checks_in_cmd_with_custom("make check | tail -5", &cfg.custom_runners);
+        assert_eq!(piped.len(), 1);
+        assert!(!piped[0].exit_reliable);
+        assert_eq!(check_outcome(&piped[0], Some(0), "ok"), None);
     }
 }

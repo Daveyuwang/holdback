@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- **Distilled model `student-v3` (`limbo23/holdback-student@d4ff4ac`, 28.7M params):** Published and pinned `v3` built from `distill/` commit `121ab90` (36,203 rows adding messy developer hard negatives, rebalanced European prose, and Chinese prose) with regenerated PyTorch parity fixture (`student_logits.json`). Cuts detector-only false replacements on messy developer output from 793 to 0 per 100 KB (`dev_eval --messy`) and on held-out developer text from 31 to 4 (`2` with rules, 0/42 leaked), improves English held-out recall (`PrivacyBench` `0.7% / 0.5%`, `ai4privacy EN` `5.3% / 10.4%`), cuts Chinese developer request FP from `0.5%` to `0.3%` (`0/10` leaked), and beats the 0.9 GB Privacy Filter on 4 of 5 European languages (DE `5.9%` vs `9.7%`, ES `5.4%` vs `5.8%`, IT `6.4%` vs `7.2%`, NL `8.1%` vs `14.2%`).
+- **Diff line-coverage mapping (`A7_UNCOVERED_CHANGED_LINES`, `oversight/coverage.rs`):** Added pure-Rust parsing for LCOV (`lcov.info`), Python `coverage.py` JSON (`coverage.json`), Rust `cargo llvm-cov --json` (`llvm-cov.json`), and Go `coverprofile` (`coverage.out`) with `--coverage PATH` and repo auto-discovery (ignoring stale auto-discovered reports older than edited logic files). Intersects coverage hits with `git diff -U0` changed lines and untracked logic files, flagging zero-hit changed branches with exact line ranges (`A7_UNCOVERED_CHANGED_LINES`) in `holdback audit`, `holdback steer`, and `holdback watch`.
+- **Repo-local custom test runners (`.holdback.toml`, `oversight/config.rs`):** Added `[oversight]` configuration (`test_runners`, `lint_runners`, `typecheck_runners`, `build_runners`, `coverage_paths`) so project-specific wrapper scripts (`scripts/verify_all.sh`, `make check`) run as first-class checks under the same shell exit-reliability rules without raising false `A1_NO_CHECK_RUN` alerts.
+- **Workbench UI & expanded benchmark:** Upgraded `holdback watch` (`web/oversight/dist/index.html`, 262.8 KB) with KPI diff-coverage readout, per-file `N uncovered` / `N/N hit` pills on Semantic Change Units, `Uncovered` unit state, and one-click `A7` navigation to Diff Proof with an uncovered-lines banner. Extended `bench/oversight_eval.py` with 6 opt-in coverage and `.holdback.toml` cases (6/6 exact match) alongside the 48 core cases and 4 unconfigured trace-only limit cases.
+
 ## 0.5.1
 
 - **Codex transcripts:** `holdback audit` now reads plain tool calls (`shell`, `local_shell`, `shell_command`,

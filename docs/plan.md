@@ -149,10 +149,25 @@ native local Claude Code, Codex, and OpenCode SQLite transcripts plus `git` grou
   alerts. Known limits documented in `docs/report-oversight.md`.
 - **Real-session audit (20 local Claude Code and Codex sessions, 3,081 tool calls):** 77.8 ms median, 97.5% noise
   compression (3,081 calls -> 78 files -> 25 semantic units), 12/13 audited precision (7.7% FP).
-- **Next after `v0.5.0`:** controlled developer oversight study (`N = 8 to 16`) comparing raw diffs, turn-by-turn diffs,
-  and `holdback watch`; line-coverage mapping for uncovered changed branches; `student-v3` model publish.
+- **Next after `v0.5.0`:** shipped in `0.6.0` below (`student-v3` published, diff line-coverage mapping, and
+  `.holdback.toml` custom runners); remaining optional research milestone is the controlled developer oversight study
+  (`N = 8 to 16`) with real human participants.
 
-Waiting until after 0.5: restore-side egress guard against prompt-injection exfiltration in shell commands; npm
-packaging; additional harnesses beyond Claude Code, Codex, OpenCode and `dsh`.
+## 0.6: `student-v3` publish, line-coverage mapping, and `.holdback.toml` runners
+
+- **Published `student-v3` (`limbo23/holdback-student@d4ff4ac`, 28.7M params):** Pinned in `models.rs` with updated
+  PyTorch parity fixture (`student_logits.json`). Cuts messy developer detector-only FP `793 -> 0`, held-out developer
+  detector-only FP `31 -> 4` (`2` with rules, `0/42` leaked), improves English held-out (`PrivacyBench` `0.7% / 0.5%`,
+  `ai4privacy EN` `5.3% / 10.4%`), and beats the 0.9 GB Privacy Filter on 4 of 5 European languages (DE, ES, IT, NL).
+- **Line-coverage mapping (`oversight/coverage.rs`, `A7_UNCOVERED_CHANGED_LINES`):** Pure-Rust LCOV, `coverage.py`
+  JSON, `cargo llvm-cov` JSON, and Go `coverprofile` parser intersected with `git diff -U0` changed lines and
+  untracked logic files, with freshness checking and `holdback watch` UI integration.
+- **Custom runners (`.holdback.toml`, `oversight/config.rs`):** Repo-local `[oversight]` runner declarations evaluated
+  under the same exit-reliability rules as built-in runners. Opt-in benchmark suite (`bench/oversight_eval.py`) scores
+  **6/6** exact match while keeping the 4 unconfigured trace-only limit cases reported honestly.
+
+Waiting until after 0.6: controlled human developer study (`N = 8 to 16`, requires real human participants);
+restore-side egress guard against prompt-injection exfiltration in shell commands; npm packaging; additional harnesses
+beyond Claude Code, Codex, OpenCode and `dsh`.
 
 Reports of wrong replacements are welcome. `holdback review --masked` output is safe to attach to an issue.

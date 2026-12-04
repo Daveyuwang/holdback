@@ -9,7 +9,7 @@ file covers how to work on the code.
 | Path | Contents |
 | --- | --- |
 | `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `audit`, `watch`, `lock`, `steer`, `hook`, `spans <json>` |
-| `rust/holdback/src/oversight/` | Inbound oversight engine (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`): Claude Code, Codex and OpenCode transcript ingestion, git ground-truth symbol clustering, Claim-to-Evidence Ledger, Lock-and-Steer state and localhost-only `axum` workbench server |
+| `rust/holdback/src/oversight/` | Inbound oversight engine (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`, `config.rs`, `coverage.rs`): Claude Code, Codex and OpenCode transcript ingestion, `.holdback.toml` custom runners, LCOV/JSON/coverprofile diff-line coverage mapping, git ground-truth symbol clustering, Claim-to-Evidence Ledger (`A1`-`A7`), Lock-and-Steer state and localhost-only `axum` workbench server |
 | `web/oversight/` | Embedded React/TypeScript single-file UI (`dist/index.html`) served by `holdback watch` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |

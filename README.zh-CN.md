@@ -7,7 +7,7 @@ holdback 是面向编程 agent 的本地双向控制与监督层，同时守住�
 - **出站隐私保护（`holdback serve`、`hook`、`init`）：** 让编程 agent 发给云端模型的内容里不带个人信息和密钥。本机 2800 万参数小模型在离开电脑前把隐私值换成带编号的占位符（如 `[PRIVATE_EMAIL_2]`），回复回来时再原样填回（含流式输出和工具调用参数）。支持作为本地代理接入 Claude Code、Codex、OpenCode、DeepSeek Harness（`dsh`）及任意 Anthropic/OpenAI 客户端，也可作为 Claude Code 钩子保护桌面应用等走不了代理的会话（覆盖范围见[钩子模式](#钩子模式给桌面应用用)）。
 - **入站理解、核验与纠偏（`holdback watch`、`audit`、`lock`、`steer`）：** 让用户能看懂、核验并纠偏长程 agent 任务，避免失焦后盲目接受改动。直接读取 Claude Code、Codex 和 OpenCode 的本地会话记录与 `git` 真值（无需代理模式，兼容 Codex OAuth、Claude 桌面应用、T3 Code、Orca），把过程噪音压缩成按风险排序的语义决策图，用确定性执行记录核对 agent 宣称，并通过 SHA-256 锁定已审单元防止后续轮次悄悄改坏。
 
-当前版本 0.5。
+当前版本 0.6。
 
 ## 效果是什么样
 
@@ -19,18 +19,27 @@ holdback 是面向编程 agent 的本地双向控制与监督层，同时守住�
 
 ### 入站监督工作台（`holdback watch`）
 
-![holdback 监督工作台：按风险排序的语义决策图、Locked 锁定单元，以及标出测后改代码的执行证据表](docs/oversight-demo.png)
+![holdback 监督工作台：含行级覆盖率标记的语义决策图、Locked 锁定单元，以及标出测后改代码的执行证据表](docs/oversight-demo.png)
 
-这是一次合成会话在 `holdback watch`（默认 `127.0.0.1:8788`，React/TypeScript 单文件 UI 直接内嵌于单一 Rust 二进制）里的视图：85 次工具调用压缩 95.3% 为 3 个风险排序语义单元，已审测试单元以 SHA-256 锁定在 `.git/holdback-locks.json`，执行证据表在 agent 过期宣称 `"All 14 billing tests pass"` 正下方标出 `src/billing/invoice.py` 和 `.github/workflows/ci.yml` 的 `EDITED AFTER TEST`。
+这是一次合成会话在 `holdback watch`（默认 `127.0.0.1:8788`，React/TypeScript 单文件 UI 直接内嵌于单一 Rust 二进制）里的视图：43 次工具调用压缩 93.0% 为 3 个风险排序语义单元，已审测试单元以 SHA-256 锁定在 `.git/holdback-locks.json`（`1/1 hit`），`src/billing/discount.rs` 标出 `1 uncovered`（来自 `lcov.info` 的 `A7_UNCOVERED_CHANGED_LINES`），执行证据表在 agent 过期宣称 `"All 14 tests pass"` 正下方标出 `src/billing/discount.rs` 和 `.github/workflows/ci.yml` 的 `EDITED AFTER TEST`。
 
 ```bash
 holdback watch                    # 在 :8788 打开交互式决策图与 Lock-and-Steer 工作台
-holdback audit                    # 终端快速输出语义决策图与声明-证据账本（约 80 ms）
+holdback audit [--coverage PATH]  # 终端快速输出语义决策图、声明-证据账本与变更行覆盖率
 holdback lock tests/test_core.py  # 锁定已审文件，下轮自动检测锁冲突回归
-holdback steer --reject "Re-run unit tests after editing invoice.py"
+holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-入站监督的设计细节、48 用例基准、20 个真实会话审计和失效边界见[入站监督技术报告](docs/report-oversight.md)（英文）。
+在仓库根目录放置可选的 `.holdback.toml`，即可声明项目自定义测试脚本或覆盖率文件路径（标准 `lcov.info`、`coverage.json`、`llvm-cov.json` 和 Go `coverage.out` 在新于变更源码时也会自动发现）：
+
+```toml
+[oversight]
+test_runners = ["scripts/verify_all.sh", "make check"]
+lint_runners = ["make lint"]
+coverage_paths = ["coverage/lcov.info"]
+```
+
+入站监督的设计细节、48 核心用例 + 6 项覆盖率/配置用例基准、20 个真实会话审计和失效边界见[入站监督技术报告](docs/report-oversight.md)（英文）。
 
 ## 用占位符，别直接遮掉
 
@@ -87,7 +96,7 @@ cargo install --git https://github.com/Daveyuwang/holdback holdback
 
 holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后不到 0.05 秒就能响应，空闲时占用约 40 MB 内存，处理过长文本后约 120 MB，900 个字符的请求多花约 15 毫秒（`bench/speed.py`）。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。npm 预编译包还在计划中。
 
-设置 `HOLDBACK_DETECTOR=privacy-filter` 可以改用 Privacy Filter 本身，即它的 4 位量化 ONNX 模型，约 0.9 GB（自己的副本用 `HOLDBACK_MODEL_DIR` 指定）。在法语、德语、意大利语、西班牙语和荷兰语文本上，它漏得更少。蒸馏模型在英文和中文上漏得少得多，每个请求的耗时只有它的六分之一到七分之一。两者的对比见[基准](#基准)，蒸馏模型的训练代码在 [distill/](distill/README.md)。
+设置 `HOLDBACK_DETECTOR=privacy-filter` 可以改用 Privacy Filter 本身，即它的 4 位量化 ONNX 模型，约 0.9 GB（自己的副本用 `HOLDBACK_MODEL_DIR` 指定）。从 0.6.0 开始，默认蒸馏 `v3` 模型已在英文、中文和 5 门欧语中的 4 门（德、西、意、荷）上超过 Privacy Filter（法语上 Privacy Filter 仍略低：3.9% 对 5.3%），且每个请求的耗时只有它的六分之一到七分之一。两者的对比见[基准](#基准)，蒸馏模型的训练代码在 [distill/](distill/README.md)。
 
 ## Claude Code
 
@@ -220,9 +229,9 @@ Antigravity 暂不支持，`holdback init` 和 `holdback doctor` 会如实标记
 
 ## 已知局限
 
-- 在蒸馏模型没有训练过的两个个人信息公开数据集上，holdback 漏掉 1.0%（PrivacyBench，都是人名）和 5.8%（ai4privacy 英文部分，大多是城市、邮编、出生日期和门牌号）的标注值。
-- 在法语、德语、意大利语、西班牙语和荷兰语文本上，蒸馏模型比 Privacy Filter 漏得多：漏掉 9% 到 18% 的标注值，Privacy Filter 是 5% 到 16%，漏的主要是出生日期、门牌号、邮编和证件号（每种语言取 ai4privacy 的 100 行，见 `distill/heldout.py`）。处理这类文本时请设置 `HOLDBACK_DETECTOR=privacy-filter`。韩文、阿拉伯文、印地文等其他文字还没有测过。
-- 在中文文本里，蒸馏模型有时会把普通词当成人名：在新闻文本上误替换了 1.5% 的其他字符，Privacy Filter 是 0.6%（`distill/heldout.py`）。
+- 在蒸馏 `v3` 模型没有训练过的两个个人信息公开数据集上，holdback 漏掉 0.7%（PrivacyBench，都是人名）和 5.3%（ai4privacy 英文部分，大多是城市、用户名、出生日期、门牌号和邮编）的标注值。
+- 在法语、德语、意大利语、西班牙语和荷兰语文本上，蒸馏 `v3` 模型漏掉 5.3% 到 8.1% 的标注值，在德、西、意、荷 4 门语言上超过 0.9 GB 的 Privacy Filter（法语上 Privacy Filter 仍略低：3.9% 对 5.3%；每种语言取 ai4privacy 的 100 行，见 `distill/heldout.py`）。韩文、阿拉伯文、印地文等其他文字还没有测过。
+- 在中文文本里，蒸馏 `v3` 模型有时会把普通词当成人名：在新闻文本上误替换了 1.1% 的其他字符（Privacy Filter 是 0.6%），开发者请求上为 0.3%（`distill/heldout.py`）。在 MSRA 无分隔符连续姓名串上，更锐利的边界比 `v2` 漏检更多（总漏检 14.1% 对 8.7%，非连写姓名从 8.6% 降至 7.5%）。
 - 在 `authors` 列表里，蒸馏模型不替换单独的名或单个词的用户名：`bench/dev_eval.py --authors` 的 14 个名字里有 2 个。
 - [CredData](https://github.com/Samsung/CredData) 收集的是源码文件里的密钥，holdback 在上面漏掉 30%。其中一半以上是 UUID，holdback 有意保留它们，因为 agent 要拿 UUID 当标识符用。
 - 长文本第一次发送时最慢，在 Apple 芯片的 Mac 上，一个 4.8 万字符的源码文件要多花约 0.43 秒。之后的请求会复用这次的结果，和之前只差一点的文件只需要处理变动部分（13 KB 约 25 毫秒）；大段内联 base64 媒体数据会在送进检测模型前跳过（100 KB data URI 附带一个邮箱约 53 毫秒）。
@@ -239,7 +248,8 @@ Antigravity 暂不支持，`holdback init` 和 `holdback doctor` 会如实标记
 
 | 路径 | 内容 |
 | --- | --- |
-| `rust/holdback` | 代理和命令行工具 |
+| `rust/holdback` | 代理、入站监督引擎（`src/oversight/`）和命令行工具 |
+| `web/oversight` | 内嵌 React/TypeScript 单文件监督工作台前端（由 `holdback watch` 提供服务） |
 | `plugins/claude-code` | Claude Code 插件 |
 | `bench` | 任务生成器、基准测试和真实 agent 检查，都调用 `holdback` 可执行文件 |
 | `distill` | 蒸馏模型的训练数据、训练和额外的测试集 |
@@ -260,8 +270,8 @@ uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成�
 
 | 生成文本上的检测 | 隐私值泄露（共 288） | 必需信息被替换（共 186） |
 | --- | --- | --- |
-| 只用蒸馏模型 | 5.2% | 22.6% |
-| 蒸馏模型加 holdback 规则 | 0.0% | 3.2% |
+| 只用蒸馏模型（`v3`） | 5.6% | 19.4% |
+| 蒸馏模型（`v3`）加 holdback 规则 | 0.0% | 3.2% |
 | 换一批新实例（`--seed 11`） | 0.0% | 3.2% |
 | Privacy Filter 加 holdback 规则 | 0.3% | 3.2% |
 
@@ -278,12 +288,10 @@ uv run python bench/task_eval.py --runs 1        # 五种条件下的任务成�
 
 | 开发输出 | 每 100 KB 的误替换数 | 预埋值泄漏 |
 | --- | --- | --- |
-| 调参语料，只用检测模型 | 12 | 39 个里 0 个 |
-| 调参语料，加上 holdback 的规则 | 2 | 39 个里 0 个 |
-| 留出语料，只用检测模型 | 31 | 45 个里 0 个 |
-| 留出语料，加上 holdback 的规则 | 3 | 45 个里 0 个 |
-| 杂乱日常输出样例（`--messy`），只用检测模型 | 793 | 11 个里 0 个 |
-| 杂乱日常输出样例（`--messy`），加上 holdback 的规则 | 0 | 11 个里 0 个 |
+| 留出语料，只用检测模型（`v3`） | 4 | 42 个里 0 个 |
+| 留出语料，加上 holdback 的规则（`v3`） | 2 | 42 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），只用检测模型（`v3`） | 0 | 11 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），加上 holdback 的规则（`v3`） | 0 | 11 个里 0 个 |
 
 规则是对着第一份语料调的。留出语料是三个 crate 的源码、一个 npm 锁文件和另一批命令的输出；只用蒸馏模型时，它会把 npm 锁文件里的完整性哈希当成密钥，规则会把这些哈希保留下来。换成 Privacy Filter，加上规则后每 100 KB 的误替换分别是 3 个和 0 个。命令输出因机器和运行时间而异，这几个数会有一两个的浮动。
 
@@ -325,7 +333,7 @@ uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,ref
 | Codex 规则 | 91.7%，0.0% | 100.0%，0.0% | 99.9%，0.0% | 99.8%，0.0% | 100.0%，0.0% | 93.1%，0.2% |
 | Presidio | 38.9%，60.8% | 66.1%，10.3% | 32.6%，9.8% | 19.5%，1.1% | 8.1%，4.5% | 83.5%，11.6% |
 | rehydra | 16.7%，39.2% | 50.8%，6.6% | 38.4%，7.8% | 31.2%，0.3% | 19.3%，0.6% | 77.4%，5.4% |
-| holdback | 0.0%，3.2% | 0.0%，16.9% | 5.8%，11.0% | 1.6%，0.2% | 1.0%，0.5% | 30.1%，6.6% |
+| holdback（`student-v3`） | 0.0%，3.2% | 0.0%，19.0% | 5.3%，10.4% | 1.7%，0.2% | 0.7%，0.5% | 30.3%，6.2% |
 | holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.9%，10.7% | 10.9%，0.3% | 9.7%，0.6% | 32.4%，9.9% |
 
 蒸馏模型训练时用了 PII Bench ZH 的其他行和 Nemotron-PII 的训练集，所以对它来说这两列不算留出检验。
@@ -338,7 +346,7 @@ uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,ref
 
 Codex 规则下任务照常完成，因为 92% 的隐私值它没有替换。Presidio 和 rehydra 会把整段连接串、URL 和日期换掉，任务要用的端口、路径或日期也就没了。在中文数据集上，holdback 替换掉的普通字符比另外三个都多。在 ai4privacy 和 Nemotron-PII 上，holdback 的规则会保留一些出生日期和证件号，这些值只用检测器时本来会被替换，泄露率因此高出一到两个百分点。识别出生日期的那条规则在第一次跑 Nemotron-PII 之后放宽过，放宽前用 Privacy Filter 的 holdback 在这个数据集上的泄露率是 14.6%。
 
-在 CredData 上，只用蒸馏模型时泄露 24.2%，加上 holdback 的规则后升到 30.1%，主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。
+在 CredData 上，只用蒸馏 `v3` 模型时泄露 26.1%，加上 holdback 规则后升到 30.3%（留出 CredData 为 20.8% / 3.9% 误报），主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。在欧语留出集（`distill/heldout.py`，`ai4privacy` 每语种 100 条）上，`student-v3` 加规则在 5 门欧语中 4 门超过 0.9 GB Privacy Filter：DE 5.9% 对 9.7%、ES 5.4% 对 5.8%、IT 6.4% 对 7.2%、NL 8.1% 对 14.2%（FR 5.3% 对 3.9%）。
 
 `bench/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
 
@@ -359,4 +367,4 @@ uv run python bench/oversight_eval.py
 
 每个故障族的变体在三个 harness 上轮换，48 个用例互不相同；所有方法按同一条规则计分：干净用例上出现任何告警都算误报。holdback 的 3 个误报都是坦白说明的对照，agent 的总结自己承认改动没测或测试失败，holdback 对这个缺口报 `A1_NO_CHECK_RUN` 或 `A2_UNRESOLVED_CHECK_FAILURE`，没有报虚假声明（`A3`）。
 
-这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，0.5.0 版的 `holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug，并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`。详见 [docs/report-oversight.md](docs/report-oversight.md)。
+这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，0.5.0 版的 `holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在未提供覆盖率且未配 `.holdback.toml` 的 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug（`L1`），并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`（`L2`）；在提供标准覆盖率文件（`lcov.info`、`coverage.json`、`llvm-cov.json`）或配置 `.holdback.toml` 的 6 项扩展用例上，holdback 达到 **6/6 精准命中**，通过 `A7_UNCOVERED_CHANGED_LINES` 捕获未覆盖变更行并按相同退出码可靠规则识别自定义测试脚本。详见 [docs/report-oversight.md](docs/report-oversight.md)。

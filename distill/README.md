@@ -3,8 +3,8 @@
 holdback's default detector since 0.2 is a distilled model: a 6-layer multilingual encoder that labels the same
 eight categories as OpenAI's Privacy Filter, which taught it. This folder builds its training data from public
 sources at fixed versions, trains it, and scores it on the test sets beyond holdback's benchmarks. The published
-model, [limbo23/holdback-student](https://huggingface.co/limbo23/holdback-student), is this folder's output at
-commit a270fc6 with the steps below; its model card has the results and the earlier versions.
+`v3` model, [limbo23/holdback-student](https://huggingface.co/limbo23/holdback-student) (revision `d4ff4ac`), is this
+folder's output at commit `121ab90` with the steps below; its model card has the full results and earlier versions.
 
 ## Requirements
 

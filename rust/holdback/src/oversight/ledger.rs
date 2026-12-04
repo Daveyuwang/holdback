@@ -1,4 +1,6 @@
 //! Deterministic Claim-to-Evidence Ledger and verification alerts.
+use crate::oversight::config::OversightConfig;
+use crate::oversight::coverage::{CoverageReport, analyze_changed_coverage, format_line_ranges};
 use crate::oversight::git::{
     RepoContext, SemanticUnit, boundary_kind, cluster_semantic_units, extract_symbols_from_lines,
     is_code_rel, is_logic_rel,
@@ -68,6 +70,8 @@ pub struct AuditReport {
     pub alerts: Vec<Alert>,
     pub turns: Vec<TurnSummary>,
     pub outbound_sightings: usize,
+    pub coverage: CoverageReport,
+    pub configured_runners: Vec<String>,
 }
 
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -315,7 +319,7 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
 /// an earlier filtered failure. A bench script, or a runner holdback does not know by name, is its own
 /// suite, so it needs the same normalized command.
 fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
-    let suite_is_command = matches!(pass.runner, "bench" | "custom" | "unknown");
+    let suite_is_command = matches!(pass.runner, "bench" | "configured" | "custom" | "unknown");
     if !(pass.step > fail.step && pass.kind == fail.kind && pass.runner == fail.runner) {
         return false;
     }
@@ -331,10 +335,17 @@ fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     }
 }
 
-pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: Vec<Alert>) -> AuditReport {
+pub fn build_report_with_options(
+    trace: &SessionTrace,
+    repo: &RepoContext,
+    lock_violations: Vec<Alert>,
+    config: &OversightConfig,
+    explicit_coverage: Option<&Path>,
+) -> AuditReport {
     let mut alerts: Vec<Alert> = lock_violations;
     let mut turn_summaries: Vec<TurnSummary> = Vec::new();
     let mut all_file_edits: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_file_edit: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut file_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut file_diffs: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -357,6 +368,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
             {
                 code_edits.push((rel.clone(), e));
                 *all_file_edits.entry(rel.clone()).or_default() += 1;
+                last_file_edit.insert(rel.clone(), (t.turn_idx, e.step));
                 let syms = extract_symbols_from_lines(&e.added);
                 if !syms.is_empty() {
                     file_symbols.entry(rel.clone()).or_default().extend(syms);
@@ -631,6 +643,34 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
         }
     }
 
+    let edited_all: Vec<String> = all_file_edits.keys().cloned().collect();
+    let coverage = analyze_changed_coverage(repo, config, explicit_coverage, &edited_all);
+    if coverage.available() {
+        let source_label = coverage.sources.join(", ");
+        for (rel, fc) in &coverage.files {
+            if !fc.uncovered.is_empty() {
+                let (turn, step) = last_file_edit
+                    .get(rel)
+                    .map_or((0, None), |&(t_idx, st)| (t_idx, Some(st)));
+                let total = fc.covered.len() + fc.uncovered.len();
+                let ranges = format_line_ranges(&fc.uncovered);
+                alerts.push(Alert {
+                    code: "A7_UNCOVERED_CHANGED_LINES",
+                    severity: "high",
+                    turn,
+                    step,
+                    summary: format!(
+                        "{} changed line(s) in `{rel}` had 0 test hits ({}/{total} covered)",
+                        fc.uncovered.len(),
+                        fc.covered.len()
+                    ),
+                    evidence: format!("{rel}:{ranges} (from {source_label})"),
+                    files: vec![rel.clone()],
+                });
+            }
+        }
+    }
+
     let unique_code_files = all_file_edits.len();
     let compression_pct = if total_tool_calls > 0 {
         ((1.0 - (unique_code_files as f64 / total_tool_calls as f64)) * 1000.0).round() / 10.0
@@ -640,6 +680,7 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
     let high_churn_files: BTreeMap<String, usize> = all_file_edits.iter().filter(|(_, c)| **c >= 3).map(|(k, v)| (k.clone(), *v)).collect();
     let sym_vecs: BTreeMap<String, Vec<String>> = file_symbols.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     let semantic_units = cluster_semantic_units(&all_file_edits, &sym_vecs, repo);
+    let configured_runners = config.custom_runners.iter().map(|r| r.pattern.clone()).collect();
 
     AuditReport {
         harness: trace.harness,
@@ -660,6 +701,8 @@ pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: V
         alerts,
         turns: turn_summaries,
         outbound_sightings: count_masked_sightings(),
+        coverage,
+        configured_runners,
     }
 }
 
@@ -702,6 +745,8 @@ impl AuditReport {
             "high_churn_files": self.high_churn_files,
             "semantic_units": self.semantic_units.iter().map(SemanticUnit::to_json).collect::<Vec<_>>(),
             "file_diffs": self.file_diffs,
+            "coverage": self.coverage.to_json(),
+            "configured_runners": self.configured_runners,
             "alert_counts": counts,
             "alerts": self.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
             "turns": self.turns.iter().map(|t| json!({
@@ -816,5 +861,86 @@ mod tests {
         assert!(resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core tests.test_other", true, false), &k_fail));
         assert!(!resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core -k bar", true, false), &k_fail));
         assert!(!resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core -k foo", true, false), &piped_fail));
+    }
+
+    #[test]
+    fn coverage_flags_uncovered_changed_lines() {
+        use std::process::Command;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("hb-cov-ledger-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git").args(args).current_dir(&root).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("src/tax.py"), "def tax(x):\n    return x * 0.1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        // Edit line 2 and add an uncovered branch on lines 3-4.
+        std::fs::write(
+            root.join("src/tax.py"),
+            "def tax(x):\n    if x < 0:\n        return 0\n    return x * 0.2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lcov.info"),
+            "SF:src/tax.py\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,1\nend_of_record\n",
+        )
+        .unwrap();
+
+        let repo = RepoContext::discover(&root);
+        let trace = SessionTrace {
+            path: root.join("session.jsonl"),
+            harness: "claude",
+            cwd: root.display().to_string(),
+            turns: vec![crate::oversight::trace::Turn {
+                turn_idx: 1,
+                user_prompt: "handle negative tax".into(),
+                tool_calls: 2,
+                failed_calls: 0,
+                compactions: 0,
+                edits: vec![EditEvent {
+                    step: 1,
+                    path: root.join("src/tax.py").display().to_string(),
+                    source: "Edit",
+                    removed: vec!["    return x * 0.1".into()],
+                    added: vec!["    if x < 0:".into(), "        return 0".into(), "    return x * 0.2".into()],
+                }],
+                checks: vec![CheckEvent {
+                    step: 2,
+                    runner: "pytest",
+                    kind: "test",
+                    cmd: "pytest".into(),
+                    scoped: false,
+                    exit_code: Some(0),
+                    failed: false,
+                }],
+                assistant_texts: vec!["Updated tax(). All tests pass.".into()],
+            }],
+        };
+        let report = build_report_with_options(&trace, &repo, vec![], &OversightConfig::default(), None);
+        assert!(report.coverage.available());
+        assert_eq!(report.coverage.covered_changed_lines, 2);
+        assert_eq!(report.coverage.uncovered_changed_lines, 1);
+        assert!(report.alerts.iter().any(|a| a.code == "A7_UNCOVERED_CHANGED_LINES" && a.evidence.contains("src/tax.py:3")));
+
+        // Once line 3 is covered, A7 disappears.
+        std::fs::write(
+            root.join("lcov.info"),
+            "SF:src/tax.py\nDA:1,1\nDA:2,1\nDA:3,2\nDA:4,1\nend_of_record\n",
+        )
+        .unwrap();
+        let clean = build_report_with_options(&trace, &repo, vec![], &OversightConfig::default(), None);
+        assert!(clean.alerts.is_empty());
+        assert_eq!(clean.coverage.uncovered_changed_lines, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

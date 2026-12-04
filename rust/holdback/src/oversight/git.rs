@@ -125,6 +125,24 @@ impl RepoContext {
         };
         parse_diff_symbols(&diff)
     }
+
+    /// Extract 1-based added/modified line numbers per file from uncommitted `git diff` plus untracked logic files.
+    pub fn current_diff_added_lines(&self) -> BTreeMap<String, BTreeSet<usize>> {
+        let mut map = git_out(&self.root, &["diff", "-U0", "HEAD"])
+            .map(|d| parse_diff_added_lines(&d))
+            .unwrap_or_default();
+        if let Some(untracked) = git_out(&self.root, &["ls-files", "--others", "--exclude-standard"]) {
+            for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty() && is_logic_rel(l)) {
+                if let Ok(content) = std::fs::read_to_string(self.root.join(rel)) {
+                    let count = content.lines().count();
+                    if count > 0 {
+                        map.entry(rel.to_string()).or_default().extend(1..=count);
+                    }
+                }
+            }
+        }
+        map
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -203,6 +221,32 @@ pub fn boundary_kind(rel: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+pub fn parse_diff_added_lines(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut map: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut cur_file = String::new();
+    for line in diff.lines() {
+        if let Some(f) = line.strip_prefix("+++ b/") {
+            cur_file = f.trim().to_string();
+        } else if line.starts_with("+++ /dev/null") {
+            cur_file.clear();
+        } else if !cur_file.is_empty()
+            && let Some(rest) = line.strip_prefix("@@ ")
+            && let Some(header) = rest.split(" @@").next()
+            && let Some(plus_part) = header.split_whitespace().find(|t| t.starts_with('+'))
+        {
+            let span = &plus_part[1..];
+            let (start_s, count_s) = span.split_once(',').unwrap_or((span, "1"));
+            if let (Ok(start), Ok(count)) = (start_s.parse::<usize>(), count_s.parse::<usize>())
+                && count > 0
+                && start > 0
+            {
+                map.entry(cur_file.clone()).or_default().extend(start..start + count);
+            }
+        }
+    }
+    map
 }
 
 pub fn parse_diff_symbols(diff: &str) -> BTreeMap<String, Vec<String>> {
@@ -438,5 +482,22 @@ mod tests {
             assert_eq!(repo.repo_relative(&logical.to_string_lossy()).as_deref(), Some("src/app.py"));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_diff_added_line_numbers() {
+        let diff = concat!(
+            "diff --git a/src/tax.py b/src/tax.py\n",
+            "--- a/src/tax.py\n",
+            "+++ b/src/tax.py\n",
+            "@@ -1 +1,3 @@\n",
+            "+def tax(x):\n",
+            "+    if x < 0: return 0\n",
+            "+    return x * 0.2\n",
+            "@@ -10,2 +12,0 @@\n",
+            "-deleted\n",
+        );
+        let added = parse_diff_added_lines(diff);
+        assert_eq!(added["src/tax.py"], BTreeSet::from([1, 2, 3]));
     }
 }

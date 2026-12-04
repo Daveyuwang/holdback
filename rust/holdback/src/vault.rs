@@ -747,34 +747,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("values.json");
         let lists = dir.join("lists.json");
-        // legacy v1 file: one value that should stay restore-only ("legacy!token!9999") and one retired ("151")
+        // legacy v1 file: one value that should stay restore-only ("LegacyOrchidMarker") and one retired ("151")
         let v1 = serde_json::json!({"counter": 500, "values": {
-            "[SECRET_499]": "legacy!token!9999",
+            "[SECRET_499]": "LegacyOrchidMarker",
             "[ACCOUNT_NUMBER_500]": "151"
         }});
         std::fs::write(&store, v1.to_string()).unwrap();
 
         let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
         // legacy v1 entry restores, does not spread into session A
-        assert_eq!(vault.restore("[SECRET_499]", false), "legacy!token!9999");
+        assert_eq!(vault.restore("[SECRET_499]", false), "LegacyOrchidMarker");
         assert_eq!(vault.active_values(), 0);
         assert_eq!(vault.retired(), 1);
-        assert_eq!(vault.redact_in("using legacy!token!9999 here", Some("sess-a")).unwrap(), "using legacy!token!9999 here");
+        assert_eq!(vault.redact_in("using LegacyOrchidMarker here", Some("sess-a")).unwrap(), "using LegacyOrchidMarker here");
 
         // learn a secret in sess-a via a secret-named assignment, then see it bare in sess-a vs sess-b
-        let learned = vault.redact_in("API_SECRET=CobaltMeadowPhrase", Some("sess-a")).unwrap();
+        let learned = vault.redact_in("API_SECRET=QuietLanternSignal", Some("sess-a")).unwrap();
         assert!(learned.contains("[SECRET_"));
         vault.save().unwrap();
-        let in_a = vault.redact_in("reusing CobaltMeadowPhrase later", Some("sess-a")).unwrap();
-        assert!(!in_a.contains("CobaltMeadowPhrase"), "same session should spread: {in_a}");
-        let in_b = vault.redact_in("reusing CobaltMeadowPhrase later", Some("sess-b")).unwrap();
-        assert!(in_b.contains("CobaltMeadowPhrase"), "other session must not inherit spread: {in_b}");
+        let in_a = vault.redact_in("reusing QuietLanternSignal later", Some("sess-a")).unwrap();
+        assert!(!in_a.contains("QuietLanternSignal"), "same session should spread: {in_a}");
+        let in_b = vault.redact_in("reusing QuietLanternSignal later", Some("sess-b")).unwrap();
+        assert!(in_b.contains("QuietLanternSignal"), "other session must not inherit spread: {in_b}");
 
         // reload after restart: sess-a still spreads and restores, sess-b still does not spread
         let mut reloaded = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
-        assert_eq!(reloaded.restore(&in_a, false), "reusing CobaltMeadowPhrase later");
-        assert!(!reloaded.redact_in("reusing CobaltMeadowPhrase later", Some("sess-a")).unwrap().contains("CobaltMeadowPhrase"));
-        assert!(reloaded.redact_in("reusing CobaltMeadowPhrase later", Some("sess-b")).unwrap().contains("CobaltMeadowPhrase"));
+        assert_eq!(reloaded.restore(&in_a, false), "reusing QuietLanternSignal later");
+        assert!(!reloaded.redact_in("reusing QuietLanternSignal later", Some("sess-a")).unwrap().contains("QuietLanternSignal"));
+        assert!(reloaded.redact_in("reusing QuietLanternSignal later", Some("sess-b")).unwrap().contains("QuietLanternSignal"));
 
         // prune retired (dry-run then apply) removes "151" and keeps live entries
         assert_eq!(reloaded.prune(None, true, true).unwrap(), (1, 2));

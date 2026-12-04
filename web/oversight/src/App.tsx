@@ -29,7 +29,7 @@ function basename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-type UnitState = "violated" | "failed" | "stale" | "unverified" | "untested" | "locked" | "verified";
+type UnitState = "violated" | "failed" | "stale" | "uncovered" | "unverified" | "untested" | "locked" | "verified";
 
 function computeUnitState(
   unit: SemanticUnit,
@@ -64,6 +64,9 @@ function computeUnitState(
     unitTurns.some((t) => t.status === "failed")
   ) {
     return { state: "failed", label: "Check Failed", badgeClass: "badge-danger" };
+  }
+  if (relatedAlerts.some((a) => a.code === "A7_UNCOVERED_CHANGED_LINES")) {
+    return { state: "uncovered", label: "Uncovered", badgeClass: "badge-danger" };
   }
   if (
     relatedAlerts.some(
@@ -283,12 +286,15 @@ export default function App() {
   const handleSelectAlert = (alert: AlertItem) => {
     if (alert.turn > 0) setSelectedTurnNum(alert.turn);
     setFocusedStep(alert.step);
-    setInspectorTab("timeline");
+    setInspectorTab(alert.code === "A7_UNCOVERED_CHANGED_LINES" ? "diff" : "timeline");
     if (audit && alert.files.length > 0) {
       const unit = audit.semantic_units.find((u) =>
         u.files.some((f) => alert.files.includes(f))
       );
       if (unit) setSelectedUnitId(unit.id);
+      if (alert.code === "A7_UNCOVERED_CHANGED_LINES") {
+        setSelectedDiffFile(alert.files[0]);
+      }
     }
   };
 
@@ -406,6 +412,9 @@ export default function App() {
                 </span>
                 <span className="kpi-detail">
                   {highAlertCount} high-severity · {audit.metrics.check_events} checks run
+                  {audit.coverage?.status === "available" && audit.coverage.coverage_pct !== null
+                    ? ` · ${audit.coverage.coverage_pct.toFixed(0)}% diff cov`
+                    : ""}
                 </span>
               </div>
 
@@ -627,16 +636,37 @@ export default function App() {
                             )}
 
                             <div className="unit-files">
-                              {u.files.slice(0, 5).map((f) => (
-                                <div key={f} className="unit-file-row">
-                                  <span>{f}</span>
-                                  {(audit.high_churn_files[f] || 0) >= 3 && (
-                                    <span className="badge badge-warn">
-                                      {audit.high_churn_files[f]}x churn
-                                    </span>
-                                  )}
-                                </div>
-                              ))}
+                              {u.files.slice(0, 5).map((f) => {
+                                const fc = audit.coverage?.files?.[f];
+                                return (
+                                  <div key={f} className="unit-file-row">
+                                    <span>{f}</span>
+                                    <div className="chip-row">
+                                      {fc && fc.uncovered.length > 0 && (
+                                        <span
+                                          className="badge badge-danger"
+                                          title={`0 test hits on changed line(s): ${fc.uncovered.join(", ")}`}
+                                        >
+                                          {fc.uncovered.length} uncovered
+                                        </span>
+                                      )}
+                                      {fc && fc.uncovered.length === 0 && fc.covered.length > 0 && (
+                                        <span
+                                          className="badge badge-verified"
+                                          title={`All ${fc.covered.length} changed line(s) covered`}
+                                        >
+                                          {fc.covered.length}/{fc.covered.length} hit
+                                        </span>
+                                      )}
+                                      {(audit.high_churn_files[f] || 0) >= 3 && (
+                                        <span className="badge badge-warn">
+                                          {audit.high_churn_files[f]}x churn
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                               {u.files.length > 5 && (
                                 <span className="unit-meta">
                                   +{u.files.length - 5} more file(s)
@@ -877,6 +907,19 @@ export default function App() {
                             </button>
                           ))}
                         </div>
+                        {selectedDiffFile &&
+                          (audit.coverage?.files?.[selectedDiffFile]?.uncovered?.length || 0) > 0 && (
+                            <div className="claim-banner stale">
+                              <span className="claim-label">
+                                Uncovered Changed Lines (0 Test Hits)
+                              </span>
+                              <div className="claim-text">
+                                {selectedDiffFile}: line(s){" "}
+                                {audit.coverage!.files[selectedDiffFile].uncovered.join(", ")} (from{" "}
+                                {audit.coverage!.sources.join(", ")})
+                              </div>
+                            </div>
+                          )}
                         {selectedDiffFile && (
                           <div className="diff-box">
                             {(audit.file_diffs[selectedDiffFile] || []).map((line, i) => (

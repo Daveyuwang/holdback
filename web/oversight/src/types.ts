@@ -86,6 +86,16 @@ export interface AuditPayload {
   high_churn_files: Record<string, number>;
   semantic_units: SemanticUnit[];
   file_diffs: Record<string, string[]>;
+  coverage?: {
+    status: "available" | "unavailable" | string;
+    sources: string[];
+    stale_sources?: string[];
+    covered_changed_lines: number;
+    uncovered_changed_lines: number;
+    coverage_pct: number | null;
+    files: Record<string, { covered: number[]; uncovered: number[] }>;
+  };
+  configured_runners?: string[];
   alert_counts: Record<string, number>;
   alerts: AlertItem[];
   turns: TurnItem[];

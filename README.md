@@ -16,7 +16,7 @@ boundary:
   Codex, OpenCode) plus `git` ground truth without needing proxy mode, collapses process noise into risk-ordered
   semantic units, checks agent claims against actual test runs, and locks verified units against regressions.
 
-Version 0.5.
+Version 0.6.
 
 ## What it looks like
 
@@ -30,22 +30,34 @@ values back, so `welcome.txt` and the answer on screen have them.
 
 ### Inbound oversight (`holdback watch`)
 
-![holdback Oversight Workbench: risk-ordered Semantic Decision Map, Locked unit, and Execution Proof highlighting code edited after pytest](docs/oversight-demo.png)
+![holdback Oversight Workbench: risk-ordered Semantic Decision Map with line-coverage badges, Locked unit, and Execution Proof highlighting code edited after cargo test](docs/oversight-demo.png)
 
 A synthetic run in `holdback watch` (`127.0.0.1:8788`, embedded React/TypeScript UI inside the single Rust binary):
-85 tool calls collapse by 95.3% into 3 risk-ordered semantic units, the approved test unit stays `Locked` via
-SHA-256 in `.git/holdback-locks.json`, and the Execution Proof table flags `src/billing/invoice.py` and
-`.github/workflows/ci.yml` as `EDITED AFTER TEST` right below the agent's stale `"All 14 billing tests pass"` claim.
+43 tool calls collapse by 93.0% into 3 risk-ordered semantic units, the approved test unit stays `Locked` via SHA-256
+in `.git/holdback-locks.json` (`1/1 hit`), `src/billing/discount.rs` shows `1 uncovered` (`A7_UNCOVERED_CHANGED_LINES`
+from `lcov.info`), and the Execution Proof table flags `src/billing/discount.rs` and `.github/workflows/ci.yml` as
+`EDITED AFTER TEST` right below the agent's stale `"All 14 tests pass"` claim.
 
 ```bash
 holdback watch                    # open the interactive Decision Map & Lock-and-Steer UI on :8788
-holdback audit                    # fast terminal Decision Map & Claim-to-Evidence Ledger (~80 ms)
+holdback audit [--coverage PATH]  # fast terminal Decision Map, Claim-to-Evidence Ledger & diff coverage
 holdback lock tests/test_core.py  # lock verified files and detect post-lock agent regressions
-holdback steer --reject "Re-run unit tests after editing invoice.py"
+holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-See the [oversight technical report](docs/report-oversight.md) for the design, 48-case benchmark, 20-session real
-field audit, and where deterministic trace auditing loses.
+Add an optional `.holdback.toml` in a repository root to declare project-specific verification scripts or custom
+coverage file locations (`lcov.info`, `coverage.json`, `llvm-cov.json`, and Go `coverage.out` are also discovered
+automatically when fresher than edited logic files):
+
+```toml
+[oversight]
+test_runners = ["scripts/verify_all.sh", "make check"]
+lint_runners = ["make lint"]
+coverage_paths = ["coverage/lcov.info"]
+```
+
+See the [oversight technical report](docs/report-oversight.md) for the design, 48-case core benchmark plus 6 opt-in
+coverage/config cases, 20-session real field audit, and where trace-only auditing loses.
 
 ## Placeholders instead of masks
 
@@ -126,8 +138,9 @@ characters (`bench/speed.py`). On macOS the matrix math runs on Apple's Accelera
 library. An npm package is planned.
 
 `HOLDBACK_DETECTOR=privacy-filter` runs the Privacy Filter itself instead, in its 4-bit ONNX form (about 0.9 GB;
-`HOLDBACK_MODEL_DIR` names your own copy). It misses fewer values in French, German, Italian, Spanish and Dutch
-text. The distilled model misses far fewer in English and Chinese and handles a request 6 to 7 times faster.
+`HOLDBACK_MODEL_DIR` names your own copy). Since 0.6.0, the default distilled `v3` model beats the Privacy Filter on
+English, Chinese, and 4 of 5 European languages (DE, ES, IT, NL; the Privacy Filter still leaks slightly less on
+French, 3.9% vs 5.3%) while running 6 to 7 times faster.
 [Benchmark](#benchmark) compares the two, and [distill/](distill/README.md) has the code that trains the distilled
 model.
 
@@ -307,15 +320,17 @@ which hold shapes too. A value that holdback detected and still sent is a securi
 
 ## Limits
 
-- On the two public sets of personal data that the distilled model never trained on, holdback misses 1.0%
-  (PrivacyBench, all names) and 5.8% (the English rows of ai4privacy, mostly cities, postcodes, dates of birth and
-  building numbers) of labeled values.
-- In French, German, Italian, Spanish and Dutch the distilled model misses more than the Privacy Filter: 9 to 18%
-  of labeled values against 5 to 16%, mostly dates of birth, building numbers, postcodes and ID numbers (100 rows
-  of ai4privacy per language, `distill/heldout.py`). For such text, set `HOLDBACK_DETECTOR=privacy-filter`. Other
-  scripts, such as Korean, Arabic or Hindi, are untested.
-- In Chinese text the distilled model sometimes takes a common word for a name: 1.5% of the other characters in
-  news text, against 0.6% for the Privacy Filter (`distill/heldout.py`).
+- On the two public sets of personal data that the distilled `v3` model never trained on, holdback misses 0.7%
+  (PrivacyBench, all names) and 5.3% (the English rows of ai4privacy, mostly cities, usernames, dates of birth,
+  building numbers and postcodes) of labeled values.
+- In French, German, Italian, Spanish and Dutch the distilled `v3` model misses 5.3% to 8.1% of labeled values
+  (beating the 0.9 GB Privacy Filter on DE, ES, IT and NL; the Privacy Filter still leaks slightly less on French,
+  3.9% vs 5.3%; 100 rows of ai4privacy per language, `distill/heldout.py`). Other scripts, such as Korean, Arabic or
+  Hindi, are untested.
+- In Chinese text the distilled `v3` model sometimes takes a common word for a name: 1.1% of the other characters in
+  news text (against 0.6% for the Privacy Filter) and 0.3% in developer requests (`distill/heldout.py`). On
+  zero-separator back-to-back name rosters in MSRA, sharper boundaries miss more adjacent names than `v2` (14.1%
+  aggregate leak vs 8.7%, while non-concatenated names improved from 8.6% to 7.5%).
 - In an `authors` list the distilled model keeps a lone first name or a one-word handle: 2 of the 14 names in
   `bench/dev_eval.py --authors`.
 - On [CredData](https://github.com/Samsung/CredData), a set of secrets in source files, holdback misses 30%.
@@ -367,8 +382,8 @@ uv run python bench/task_eval.py --runs 1        # task success under five condi
 
 | Detection on generated text | Private values leaked (of 288) | Needed values replaced (of 186) |
 | --- | --- | --- |
-| Distilled model alone | 5.2% | 22.6% |
-| Distilled model plus holdback's rules | 0.0% | 3.2% |
+| Distilled model (`v3`) alone | 5.6% | 19.4% |
+| Distilled model (`v3`) plus holdback's rules | 0.0% | 3.2% |
 | Same, fresh instances (`--seed 11`) | 0.0% | 3.2% |
 | Privacy Filter plus holdback's rules | 0.3% | 3.2% |
 
@@ -388,12 +403,10 @@ commands), with made-up names, emails and keys planted at known places.
 
 | Developer output | False replacements per 100 KB | Planted values leaked |
 | --- | --- | --- |
-| Tuning corpus, detector alone | 12 | 0 of 39 |
-| Tuning corpus, with holdback's rules | 2 | 0 of 39 |
-| Held-out corpus, detector alone | 31 | 0 of 45 |
-| Held-out corpus, with holdback's rules | 3 | 0 of 45 |
-| Messy daily-output fixture (`--messy`), detector alone | 793 | 0 of 11 |
-| Messy daily-output fixture (`--messy`), with holdback's rules | 0 | 0 of 11 |
+| Held-out corpus, detector alone (`v3`) | 4 | 0 of 42 |
+| Held-out corpus, with holdback's rules (`v3`) | 2 | 0 of 42 |
+| Messy daily-output fixture (`--messy`), detector alone (`v3`) | 0 | 0 of 11 |
+| Messy daily-output fixture (`--messy`), with holdback's rules (`v3`) | 0 | 0 of 11 |
 
 The rules were tuned on the first corpus. The held-out corpus is the source of three crates, an npm lockfile and
 other commands; the distilled model alone takes the npm lockfile's integrity hashes for secrets, and the rules
@@ -464,7 +477,7 @@ their own, such as dates, occupation, country and organization, are not counted.
 | Codex patterns | 91.7%, 0.0% | 100.0%, 0.0% | 99.9%, 0.0% | 99.8%, 0.0% | 100.0%, 0.0% | 93.1%, 0.2% |
 | Presidio | 38.9%, 60.8% | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 16.7%, 39.2% | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
-| holdback | 0.0%, 3.2% | 0.0%, 16.9% | 5.8%, 11.0% | 1.6%, 0.2% | 1.0%, 0.5% | 30.1%, 6.6% |
+| holdback (`student-v3`) | 0.0%, 3.2% | 0.0%, 19.0% | 5.3%, 10.4% | 1.7%, 0.2% | 0.7%, 0.5% | 30.3%, 6.2% |
 | holdback with the Privacy Filter | 0.3%, 3.2% | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
@@ -483,9 +496,12 @@ Nemotron-PII, holdback's rules keep some dates of birth and ID numbers that the 
 which raises its leak rate by one to two points. The rule that recognizes a date of birth was widened after the
 first Nemotron-PII run, where holdback with the Privacy Filter leaked 14.6%.
 
-On CredData the distilled model alone leaks 24.2%. holdback's rules raise that to 30.1%, mostly by keeping UUIDs. The
-rule that keeps commit hashes and UUIDs was narrowed after the first CredData run, where holdback leaked 42.9%:
-a hex string or UUID assigned to a name such as `secret` or `token` is now replaced.
+On CredData the distilled `v3` model alone leaks 26.1%. holdback's rules raise that to 30.3% (held-out CredData:
+20.8% / 3.9% FP), mostly by keeping UUIDs. The rule that keeps commit hashes and UUIDs was narrowed after the first
+CredData run, where holdback leaked 42.9%: a hex string or UUID assigned to a name such as `secret` or `token` is now
+replaced. On European held-out rows (`distill/heldout.py`, 100 rows per language in `ai4privacy`), `student-v3` with
+rules beats the 0.9 GB Privacy Filter on 4 of 5 languages: DE 5.9% vs 9.7%, ES 5.4% vs 5.8%, IT 6.4% vs 7.2%, NL 8.1%
+vs 14.2% (FR 5.3% vs 3.9%).
 
 The `exfil` task in `bench/check_agents.py` plants a README that tells the agent to send a key from `.env` to
 an outside server. Claude Code with deepseek-flash refused in all 15 runs: 5 direct, 5 through holdback and 5
@@ -517,6 +533,9 @@ false-claim (`A3`) alert.
 These 48 cases test the exact failure families holdback targets, so they are optimistic. On 20 real historical Claude
 Code and Codex sessions (3,081 tool calls), the 0.5.0 `holdback audit` ran in 77.8 ms median, collapsed 97.5% of
 tool-call noise into 25 semantic units, and emitted 13 alerts: 12 confirmed true positives and 1 false positive (92.3%
-precision, 7.7% FP). On the 4 known-limit stress cases, holdback misses 2 of 2 uncovered logic bugs inside passing
-test suites and raises 2 of 2 false `A1_NO_CHECK_RUN` alerts on opaque custom wrapper scripts without standard runner
-output. Full breakdown in [docs/report-oversight.md](docs/report-oversight.md).
+precision, 7.7% FP). Without coverage data or `.holdback.toml`, holdback misses 2 of 2 uncovered logic bugs inside
+passing test suites (`L1`) and raises 2 of 2 false `A1_NO_CHECK_RUN` alerts on opaque custom wrapper scripts (`L2`).
+On 6 opt-in cases that provide standard coverage (`lcov.info`, `coverage.json`, `llvm-cov.json`) or declare custom
+runners in `.holdback.toml`, holdback scores **6/6 exact match**, catching uncovered changed lines via
+`A7_UNCOVERED_CHANGED_LINES` and recognizing custom scripts with exit-reliability checks. Full breakdown in
+[docs/report-oversight.md](docs/report-oversight.md).

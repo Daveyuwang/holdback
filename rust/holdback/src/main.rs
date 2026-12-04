@@ -42,13 +42,13 @@ usage:
   holdback prune [--port N] [--retired] [--older-than DAYS] [--dry-run]
                                                  drop retired or old entries from the saved placeholder map
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
-  holdback audit [--session PATH] [--repo DIR] [--json] [--all-turns]
-                                                 audit an agent session: semantic units, claim-to-evidence ledger, locks
-  holdback watch [--port N] [--session PATH] [--repo DIR] [--no-open]
+  holdback audit [--session PATH] [--repo DIR] [--coverage PATH] [--json] [--all-turns]
+                                                 audit an agent session: semantic units, claim-to-evidence ledger, coverage, locks
+  holdback watch [--port N] [--session PATH] [--repo DIR] [--coverage PATH] [--no-open]
                                                  open the interactive Decision Map & Lock-and-Steer workbench (default :8788)
   holdback lock [FILE...] [--id NAME] [--note TEXT] [--list] [--unlock ID] [--clear]
                                                  lock verified files/units and detect post-lock agent regressions
-  holdback steer [--session PATH] [--repo DIR] [--reject TEXT]...
+  holdback steer [--session PATH] [--repo DIR] [--coverage PATH] [--reject TEXT]...
                                                  export structured lock and verification steering constraints
   holdback hook                                  answer one Claude Code hook event from standard input (hook mode)
   holdback --version

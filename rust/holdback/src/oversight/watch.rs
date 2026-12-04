@@ -1,6 +1,6 @@
 //! Localhost-only interactive Oversight Workbench server (`holdback watch`).
 //! Serves the embedded React/TypeScript Decision Map & Lock-and-Steer UI and live `/api/*` endpoints.
-use crate::oversight::{git, ledger, steer, trace};
+use crate::oversight::{config, git, ledger, steer, trace};
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
@@ -22,6 +22,7 @@ struct WatchState {
     /// Set when `--repo` was given: it then wins over the directory a session ran in.
     explicit_repo: bool,
     pinned_session: Option<PathBuf>,
+    coverage_path: Option<PathBuf>,
 }
 
 fn local(headers: &HeaderMap) -> bool {
@@ -52,7 +53,10 @@ fn allowed_session(st: &WatchState, candidate: &Path) -> bool {
     false
 }
 
-fn resolve_session_and_repo(st: &WatchState, req_session: Option<&str>) -> Result<(PathBuf, git::RepoContext)> {
+fn resolve_session_and_repo(
+    st: &WatchState,
+    req_session: Option<&str>,
+) -> Result<(trace::SessionTrace, git::RepoContext, config::OversightConfig)> {
     let session_path = match req_session.filter(|s| !s.trim().is_empty()) {
         Some(raw) => {
             let p = PathBuf::from(raw);
@@ -71,19 +75,21 @@ fn resolve_session_and_repo(st: &WatchState, req_session: Option<&str>) -> Resul
             }
         },
     };
-    let parsed = trace::parse_session(&session_path)?;
-    let repo_dir = super::effective_repo_dir(
+    super::load_session_and_repo(
+        &session_path,
         st.explicit_repo.then(|| st.default_repo.clone()),
-        &parsed.cwd,
         st.default_repo.clone(),
-    );
-    Ok((session_path, git::RepoContext::discover(&repo_dir)))
+    )
 }
 
-fn build_full_payload(session_path: &Path, repo: &git::RepoContext) -> Result<Value> {
-    let parsed = trace::parse_session(session_path)?;
+fn build_full_payload(
+    parsed: &trace::SessionTrace,
+    repo: &git::RepoContext,
+    cfg: &config::OversightConfig,
+    coverage_path: Option<&Path>,
+) -> Result<Value> {
     let violations = steer::check_lock_violations(repo);
-    let report = ledger::build_report(&parsed, repo, violations);
+    let report = ledger::build_report_with_options(parsed, repo, violations, cfg, coverage_path);
     let locks = steer::load_locks(repo);
     let mut payload = report.to_json();
     if let Some(obj) = payload.as_object_mut() {
@@ -157,7 +163,9 @@ async fn api_audit(
         return StatusCode::FORBIDDEN.into_response();
     }
     let req_session = q.get("session").map(String::as_str);
-    match resolve_session_and_repo(&st, req_session).and_then(|(sp, repo)| build_full_payload(&sp, &repo)) {
+    match resolve_session_and_repo(&st, req_session)
+        .and_then(|(parsed, repo, cfg)| build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref()))
+    {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
     }
@@ -182,9 +190,9 @@ async fn api_lock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: B
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "id and files are required"}))).into_response();
     }
     let req_session = req["session"].as_str();
-    match resolve_session_and_repo(&st, req_session).and_then(|(sp, repo)| {
+    match resolve_session_and_repo(&st, req_session).and_then(|(parsed, repo, cfg)| {
         steer::lock_files(&repo, id, &files, note)?;
-        build_full_payload(&sp, &repo)
+        build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
     }) {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
@@ -203,9 +211,9 @@ async fn api_unlock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body:
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "id is required"}))).into_response();
     }
     let req_session = req["session"].as_str();
-    match resolve_session_and_repo(&st, req_session).and_then(|(sp, repo)| {
+    match resolve_session_and_repo(&st, req_session).and_then(|(parsed, repo, cfg)| {
         steer::unlock(&repo, id)?;
-        build_full_payload(&sp, &repo)
+        build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
     }) {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
@@ -227,22 +235,27 @@ async fn api_steer(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: 
         .filter_map(|v| v.as_str().map(String::from))
         .filter(|s| !s.trim().is_empty())
         .collect();
-    match resolve_session_and_repo(&st, req_session).and_then(|(sp, repo)| {
-        let parsed = trace::parse_session(&sp)?;
+    match resolve_session_and_repo(&st, req_session).map(|(parsed, repo, cfg)| {
         let violations = steer::check_lock_violations(&repo);
-        let report = ledger::build_report(&parsed, &repo, violations);
-        Ok(json!({ "packet": steer::build_steering_packet(&repo, &report, &rejections) }))
+        let report = ledger::build_report_with_options(&parsed, &repo, violations, &cfg, st.coverage_path.as_deref());
+        json!({ "packet": steer::build_steering_packet(&repo, &report, &rejections) })
     }) {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
-pub fn router(default_repo: PathBuf, explicit_repo: bool, pinned_session: Option<PathBuf>) -> Router {
+pub fn router(
+    default_repo: PathBuf,
+    explicit_repo: bool,
+    pinned_session: Option<PathBuf>,
+    coverage_path: Option<PathBuf>,
+) -> Router {
     let state = Arc::new(WatchState {
         default_repo,
         explicit_repo,
         pinned_session,
+        coverage_path,
     });
     Router::new()
         .route("/", get(index_html))
@@ -258,6 +271,7 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
     let mut port: u16 = 8788;
     let mut session: Option<PathBuf> = None;
     let mut repo_dir: Option<PathBuf> = None;
+    let mut coverage_path: Option<PathBuf> = None;
     let mut open_browser = true;
 
     let mut it = args.iter();
@@ -277,8 +291,10 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
             _ if a.starts_with("--session=") => session = Some(PathBuf::from(&a[10..])),
             "--repo" => repo_dir = Some(PathBuf::from(it.next().context("--repo needs a directory")?)),
             _ if a.starts_with("--repo=") => repo_dir = Some(PathBuf::from(&a[7..])),
+            "--coverage" => coverage_path = Some(PathBuf::from(it.next().context("--coverage needs a path")?)),
+            _ if a.starts_with("--coverage=") => coverage_path = Some(PathBuf::from(&a[11..])),
             "--no-open" => open_browser = false,
-            other => bail!("unknown watch option {other:?} (use --port N, --session PATH, --repo DIR, --no-open)"),
+            other => bail!("unknown watch option {other:?} (use --port N, --session PATH, --repo DIR, --coverage PATH, --no-open)"),
         }
     }
 
@@ -295,7 +311,7 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
-    axum::serve(listener, router(base_dir, explicit_repo, session)).await?;
+    axum::serve(listener, router(base_dir, explicit_repo, session, coverage_path)).await?;
     Ok(())
 }
 
@@ -331,7 +347,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(root.clone(), true, Some(trace_path))).await;
+            let _ = axum::serve(listener, router(root.clone(), true, Some(trace_path), None)).await;
         });
 
         let client = reqwest::Client::new();
