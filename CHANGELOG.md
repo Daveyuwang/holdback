@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 - **Workbench redesign (`holdback watch`):** The page now opens with a one-sentence verdict and the turns that need another look. Each flagged turn shows the agent's summary with the unsupported claim highlighted, its findings in plain wording beside the ledger codes, and its edits and checks in order with a marker after the last passing test. `Copy instructions` replaces the steering packet dialog, file groups can be locked from the side column, and the page follows the system light or dark theme.
 - **Session picker and prompts:** `/api/sessions` returns a `title` for each session (its first typed prompt, or OpenCode's own title), so the picker no longer lists transcript IDs. Codex turn prompts skip the AGENTS.md and environment blocks the client sends first.
