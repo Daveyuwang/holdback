@@ -10,6 +10,12 @@ REPO="Daveyuwang/holdback"
 DIR="${HOLDBACK_INSTALL_DIR:-$HOME/.local/bin}"
 
 if [ "${1:-}" = "--uninstall" ]; then
+  # Take out the client settings `holdback init` wrote and the background service first, so no client is left
+  # sending requests to a proxy that is gone.
+  if [ -x "$DIR/holdback" ]; then
+    "$DIR/holdback" init --undo || echo "holdback init --undo failed; the client settings it names may still point at holdback" >&2
+    "$DIR/holdback" service uninstall || true
+  fi
   rm -f "$DIR/holdback"
   echo "removed $DIR/holdback"
   echo "left in place: the model in ~/.cache/holdback, saved values in ~/.local/state/holdback, your lists in ~/.config/holdback"

@@ -23,6 +23,9 @@ const CODEX_APP_BINS: &[&str] = &[
     "/Applications/Codex.app/Contents/Resources/codex",
 ];
 
+/// The variable Codex reads the upstream key from when `init` makes holdback its model provider.
+const CODEX_KEY_ENV: &str = "OPENAI_API_KEY";
+
 const CLAUDE_EXTRA_BINS: &[&str] = &["/opt/homebrew/bin/claude"];
 
 pub(crate) fn home_dir() -> PathBuf {
@@ -138,6 +141,9 @@ pub struct Env {
     pub opencode_bin: Option<PathBuf>,
     pub dsh_bin: Option<PathBuf>,
     pub antigravity_present: bool,
+    /// Names of the environment variables that hold a value, never the values, so a check can see whether a key
+    /// is set without reading it.
+    pub set_vars: BTreeSet<String>,
 }
 
 impl Env {
@@ -162,6 +168,10 @@ impl Env {
             || which("agy", &[]).is_some()
             || home.join(".gemini/antigravity").is_dir()
             || home.join(".gemini/config").is_dir();
+        let set_vars = std::env::vars_os()
+            .filter(|(_, v)| !v.is_empty())
+            .filter_map(|(k, _)| k.into_string().ok())
+            .collect();
         Ok(Self {
             cwd,
             claude_dir,
@@ -173,6 +183,7 @@ impl Env {
             opencode_bin,
             dsh_bin,
             antigravity_present,
+            set_vars,
         })
     }
 
@@ -252,6 +263,7 @@ impl HarnessPlan {
             match self.status.as_str() {
                 "added" => "would add",
                 "updated" => "would update",
+                "removed" => "would remove",
                 other => other,
             }
         } else {
@@ -263,6 +275,14 @@ impl HarnessPlan {
             "changed": self.changed,
             "notes": self.notes,
         })
+    }
+
+    /// Leave the rest to the user: say what to change by hand, and whether the harness still uses the proxy.
+    fn manual(mut self, routed: bool, note: String) -> Self {
+        self.status = "manual".into();
+        self.needs_proxy = routed;
+        self.notes.push(note);
+        self
     }
 }
 
@@ -522,7 +542,7 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
         .and_then(toml::Value::as_table);
 
     let block = format!(
-        "\n[model_providers.holdback]\nname = \"holdback\"\nbase_url = \"{expected_url}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+        "\n[model_providers.holdback]\nname = \"holdback\"\nbase_url = \"{expected_url}\"\nenv_key = \"{CODEX_KEY_ENV}\"\nwire_api = \"responses\"\n"
     );
 
     // If user explicitly configured a non-holdback, non-openai custom provider, do not overwrite it.
@@ -534,6 +554,16 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
         p.notes.push(format!(
             "{} sets model_provider = \"{other}\"; holdback left it unchanged. To route \"{other}\" through holdback, add it to HOLDBACK_UPSTREAMS and run `holdback run codex --upstream <name>`",
             path.display()
+        ));
+        return Ok(p);
+    }
+
+    // Codex takes a custom provider's key only from its environment variable, never from a ChatGPT sign-in, so
+    // making holdback the default without that variable would leave Codex unable to start a session.
+    if existing_provider != Some("holdback") && !env.set_vars.contains(CODEX_KEY_ENV) {
+        p.status = "manual".into();
+        p.notes.push(format!(
+            "{CODEX_KEY_ENV} is not set, so Codex keeps its own sign-in and does not go through holdback (a ChatGPT sign-in cannot use a custom model provider). With an API key, set {CODEX_KEY_ENV} and run `holdback init --harness codex` again, or start one session with `holdback run codex`"
         ));
         return Ok(p);
     }
@@ -635,7 +665,10 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     }
 
     p.needs_proxy = true;
-    p.notes.push("new Codex sessions route Responses API calls through holdback using OPENAI_API_KEY (custom model_providers do not wrap ChatGPT OAuth subscription login; Codex hooks do not support tool-output redaction)".into());
+    p.notes.push(format!("new Codex sessions route Responses API calls through holdback using {CODEX_KEY_ENV} (custom model_providers do not wrap ChatGPT OAuth subscription login; Codex hooks do not support tool-output redaction)"));
+    if !env.set_vars.contains(CODEX_KEY_ENV) {
+        p.notes.push(format!("{CODEX_KEY_ENV} is not set in this shell, and Codex refuses to start a session through holdback without it"));
+    }
     Ok(p)
 }
 
@@ -946,6 +979,240 @@ fn init_generic(port: u16) -> HarnessPlan {
     p
 }
 
+/// Whether `url` is one `init` writes (holdback's path, on any port) or anything else on the holdback port.
+fn holdback_url(url: &str, suffix: &str, port: u16) -> bool {
+    is_holdback_suffix(url, suffix).is_some() || parse_holdback_url(url).is_some_and(|(pt, _)| pt == port)
+}
+
+fn off(harness: &str) -> HarnessPlan {
+    let mut p = HarnessPlan::new(harness);
+    p.status = "off".into();
+    p
+}
+
+/// Take out what `init_claude` adds: hook mode, proxy routing and the user-scope plugin.
+fn undo_claude(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = off("claude");
+    let path = env.claude_dir.join("settings.json");
+    if path.exists() {
+        let mut settings = match serde_json::from_str::<Value>(&std::fs::read_to_string(&path)?) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                let note = format!("{} is not a JSON object; remove HOLDBACK_HOOKS and a holdback ANTHROPIC_BASE_URL from its env by hand", path.display());
+                return Ok(p.manual(true, note));
+            }
+        };
+        let obj = settings.as_object_mut().unwrap();
+        let mut removed = false;
+        if let Some(vars) = obj.get_mut("env").and_then(Value::as_object_mut) {
+            removed = vars.remove("HOLDBACK_HOOKS").is_some();
+            if vars.get("ANTHROPIC_BASE_URL").and_then(Value::as_str).is_some_and(|u| holdback_url(u, "/anthropic", port)) {
+                vars.remove("ANTHROPIC_BASE_URL");
+                removed = true;
+            }
+            if removed && vars.is_empty() {
+                obj.remove("env");
+            }
+        }
+        if removed {
+            p.changed.push(path.display().to_string());
+            if !dry_run {
+                safe_write(&path, &(serde_json::to_string_pretty(&settings)? + "\n"), 0o644)?;
+            }
+        }
+    }
+    if let Some(bin) = &env.claude_bin {
+        for plugin in claude_plugins(bin) {
+            let id = plugin["id"].as_str().unwrap_or("holdback@holdback");
+            let scope = plugin["scope"].as_str().unwrap_or("user");
+            if scope != "user" {
+                p.notes.push(format!("kept {id} in {scope} scope; in that folder run `claude plugin uninstall {id} --scope {scope}`"));
+                continue;
+            }
+            p.changed.push(format!("claude plugin uninstall {id}"));
+            if !dry_run && run_claude(bin, &["plugin", "uninstall", id]).is_none() {
+                return Ok(p.manual(false, format!("`claude plugin uninstall {id}` failed; run it yourself to see why")));
+            }
+        }
+    }
+    if !p.changed.is_empty() {
+        p.status = "removed".into();
+    }
+    Ok(p)
+}
+
+/// Remove the top-level `key = ...` line, with the blank line `insert_toml_top_level` puts after it.
+fn remove_toml_top_level(text: &str, key: &str) -> Option<String> {
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(ln) = lines.next() {
+        let trimmed = ln.trim_start();
+        if trimmed.starts_with('[') {
+            return None;
+        }
+        if !trimmed.starts_with('#') && trimmed.split_once('=').is_some_and(|(lhs, _)| lhs.trim() == key) {
+            let mut end = offset + ln.len();
+            if offset > 0
+                && let Some(next) = lines.peek()
+                && next.trim().is_empty()
+            {
+                end += next.len();
+            }
+            return Some(format!("{}{}", &text[..offset], &text[end..]));
+        }
+        offset += ln.len();
+    }
+    None
+}
+
+/// Remove `text[a..b]` and the blank line before it, which `init_codex` writes ahead of the table it appends.
+fn remove_toml_span(text: &str, a: usize, b: usize) -> String {
+    let start = if text[..a].ends_with("\n\n") { a - 1 } else { a };
+    format!("{}{}", &text[..start], &text[b..])
+}
+
+/// Take out what `init_codex` adds: `model_provider = "holdback"` and `[model_providers.holdback]`.
+fn undo_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = off("codex");
+    let path = env.codex_dir.join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(p) };
+    let by_hand = format!("remove model_provider = \"holdback\" and [model_providers.holdback] from {} by hand", path.display());
+    let Ok(parsed) = toml::from_str::<toml::Table>(&text) else {
+        return Ok(p.manual(true, format!("{} is not valid TOML; {by_hand}", path.display())));
+    };
+    let routed = parsed.get("model_provider").and_then(toml::Value::as_str) == Some("holdback");
+    let hb = parsed.get("model_providers").and_then(toml::Value::as_table).and_then(|m| m.get("holdback"));
+    if let Some(u) = hb.and_then(toml::Value::as_table).and_then(|h| h.get("base_url")).and_then(toml::Value::as_str)
+        && !holdback_url(u, "/openai/v1", port)
+    {
+        p.notes.push(format!("kept [model_providers.holdback] in {}: it points to {u}, not to holdback", path.display()));
+        return Ok(p);
+    }
+    let mut new_text = text.clone();
+    if hb.is_some() {
+        let Some((a, b)) = toml_section_span(&new_text, "[model_providers.holdback]") else {
+            return Ok(p.manual(routed, by_hand));
+        };
+        new_text = remove_toml_span(&new_text, a, b);
+    }
+    if routed {
+        let Some(t) = remove_toml_top_level(&new_text, "model_provider") else {
+            return Ok(p.manual(routed, by_hand));
+        };
+        new_text = t;
+    }
+    if new_text == text {
+        return Ok(p);
+    }
+    let clean = toml::from_str::<toml::Table>(&new_text).is_ok_and(|t| {
+        t.get("model_provider").and_then(toml::Value::as_str) != Some("holdback")
+            && t.get("model_providers").and_then(toml::Value::as_table).is_none_or(|m| !m.contains_key("holdback"))
+    });
+    if !clean {
+        return Ok(p.manual(routed, by_hand));
+    }
+    if new_text.trim().is_empty() {
+        new_text.clear();
+    }
+    p.changed.push(path.display().to_string());
+    if !dry_run {
+        safe_write(&path, &new_text, 0o600)?;
+    }
+    p.status = "removed".into();
+    Ok(p)
+}
+
+/// Take out the holdback `baseURL`s `init_opencode` sets, and the objects they leave empty.
+fn undo_opencode(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = off("opencode");
+    let path = env.opencode_dir.join("opencode.json");
+    let jsonc = env.opencode_dir.join("opencode.jsonc");
+    let mark = format!("127.0.0.1:{port}");
+    if !path.exists() {
+        if std::fs::read_to_string(&jsonc).is_ok_and(|t| t.contains(&mark)) {
+            return Ok(p.manual(true, format!("{} mentions {mark}; remove holdback's baseURL entries by hand", jsonc.display())));
+        }
+        return Ok(p);
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let mut cfg = match serde_json::from_str::<Value>(&raw) {
+        Ok(v @ Value::Object(_)) => v,
+        _ if raw.trim().is_empty() => return Ok(p),
+        _ => {
+            let note = format!("{} is not plain JSON; remove holdback's baseURL entries by hand", path.display());
+            return Ok(p.manual(raw.contains(&mark), note));
+        }
+    };
+    let mut removed = false;
+    for (root_key, sub_key) in [("providers", "settings"), ("provider", "options")] {
+        let Some(root) = cfg.get_mut(root_key).and_then(Value::as_object_mut) else { continue };
+        let mut emptied = false;
+        for &(prov, suffix) in OPENCODE_PROVIDERS {
+            let Some(entry) = root.get_mut(prov).and_then(Value::as_object_mut) else { continue };
+            let Some(sub) = entry.get_mut(sub_key).and_then(Value::as_object_mut) else { continue };
+            if !sub.get("baseURL").and_then(Value::as_str).is_some_and(|u| holdback_url(u, suffix, port)) {
+                continue;
+            }
+            sub.remove("baseURL");
+            removed = true;
+            if sub.is_empty() {
+                entry.remove(sub_key);
+            }
+            if entry.is_empty() {
+                root.remove(prov);
+                emptied = true;
+            }
+        }
+        if emptied && root.is_empty() {
+            cfg.as_object_mut().unwrap().remove(root_key);
+        }
+    }
+    if removed {
+        p.changed.push(path.display().to_string());
+        if !dry_run {
+            safe_write(&path, &(serde_json::to_string_pretty(&cfg)? + "\n"), 0o644)?;
+        }
+        p.status = "removed".into();
+    }
+    Ok(p)
+}
+
+/// Take out the `llm-deepseek` entry `init_dsh` appends. dsh refuses a patch file that is not a YAML list, so a
+/// file left without entries becomes `[]`.
+fn undo_dsh(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
+    let mut p = off("dsh");
+    let path = env.dsh_dir.join("cordis.patch.yml");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(p) };
+    let Some((a, b)) = dsh_deepseek_block(&text) else { return Ok(p) };
+    let block = &text[a..b];
+    if !dsh_parse_base_url(block).is_some_and(|u| holdback_url(&u, "/deepseek-anthropic", port)) {
+        return Ok(p);
+    }
+    let is_note = |ln: &str| {
+        let t = ln.trim();
+        t.is_empty() || t.starts_with('#')
+    };
+    let lines: Vec<&str> = block.lines().filter(|ln| !is_note(ln)).map(str::trim).collect();
+    if !(lines.len() == 3 && lines[1] == "config:" && lines[2].starts_with("baseURL:")) {
+        let note = format!("id: llm-deepseek in {} holds more than holdback's baseURL; remove that baseURL line by hand", path.display());
+        return Ok(p.manual(true, note));
+    }
+    let kept: String = block.split_inclusive('\n').filter(|ln| is_note(ln)).collect();
+    let mut new_text = format!("{}{kept}{}", &text[..a], &text[b..]);
+    if new_text.lines().all(is_note) {
+        if !new_text.is_empty() && !new_text.ends_with('\n') {
+            new_text.push('\n');
+        }
+        new_text.push_str("[]\n");
+    }
+    p.changed.push(path.display().to_string());
+    if !dry_run {
+        safe_write(&path, &new_text, 0o644)?;
+    }
+    p.status = "removed".into();
+    Ok(p)
+}
+
 pub struct InitOptions {
     pub harnesses: Vec<String>,
     pub port: u16,
@@ -953,6 +1220,8 @@ pub struct InitOptions {
     pub install_service: bool,
     pub dry_run: bool,
     pub as_json: bool,
+    /// Take out what `init` wrote instead of writing it.
+    pub undo: bool,
 }
 
 pub async fn init(opts: InitOptions) -> Result<()> {
@@ -989,6 +1258,9 @@ pub async fn run_init(env: &Env, opts: &InitOptions) -> Result<Value> {
         }
         out
     };
+    if opts.undo {
+        return run_undo(env, opts, &names).await;
+    }
 
     let mut plans = vec![];
     for name in &names {
@@ -1028,11 +1300,57 @@ pub async fn run_init(env: &Env, opts: &InitOptions) -> Result<Value> {
     }))
 }
 
+/// `init --undo`: take out what `init` wrote for each harness, then remove the background service once no harness
+/// sends requests to the proxy. With `--harness`, other clients may still use the proxy, so the service stays.
+async fn run_undo(env: &Env, opts: &InitOptions, names: &[String]) -> Result<Value> {
+    let mut plans = vec![];
+    for name in names {
+        plans.push(match name.as_str() {
+            "claude" => undo_claude(env, opts.port, opts.dry_run)?,
+            "codex" => undo_codex(env, opts.port, opts.dry_run)?,
+            "opencode" => undo_opencode(env, opts.port, opts.dry_run)?,
+            "dsh" => undo_dsh(env, opts.port, opts.dry_run)?,
+            other => off(other),
+        });
+    }
+
+    let routed: Vec<&str> = plans.iter().filter(|p| p.needs_proxy).map(|p| p.harness.as_str()).collect();
+    let service = if !opts.install_service {
+        None
+    } else if opts.harnesses.is_empty() && routed.is_empty() {
+        Some(crate::service::uninstall(opts.port, opts.dry_run).await?.to_json())
+    } else {
+        let svc = crate::service::status(opts.port).await;
+        svc.installed.then(|| {
+            let why = if routed.is_empty() {
+                "other clients may still use the proxy".to_string()
+            } else {
+                format!("{} still send requests to the proxy", routed.join(", "))
+            };
+            let mut j = svc.to_json();
+            j["status"] = json!("kept");
+            j["notes"] = json!([format!("{why}; `holdback service uninstall` removes the service")]);
+            j
+        })
+    };
+
+    Ok(json!({
+        "version": VERSION,
+        "port": opts.port,
+        "dry_run": opts.dry_run,
+        "undo": true,
+        "harnesses": plans.iter().map(|p| p.to_json(opts.dry_run)).collect::<Vec<_>>(),
+        "service": service,
+        "next": "restart harnesses that read config per session; `holdback doctor` shows anything left",
+    }))
+}
+
 fn format_init_report(r: &Value) -> String {
     let mut lines = vec![format!(
-        "holdback {} {} (port {})",
+        "holdback {} init{}{} (port {})",
         r["version"].as_str().unwrap_or(VERSION),
-        if r["dry_run"] == true { "init --dry-run" } else { "init" },
+        if r["undo"] == true { " --undo" } else { "" },
+        if r["dry_run"] == true { " --dry-run" } else { "" },
         r["port"].as_u64().unwrap_or(8787)
     )];
     if let Some(arr) = r["harnesses"].as_array() {
@@ -1064,19 +1382,6 @@ fn format_init_report(r: &Value) -> String {
         lines.push(next.into());
     }
     lines.join("\n")
-}
-
-/// Backward-compatible `holdback setup claude [--proxy]` entrypoint.
-pub async fn setup_claude(proxy: bool, port: u16, install_service: bool, dry_run: bool, as_json: bool) -> Result<()> {
-    init(InitOptions {
-        harnesses: vec!["claude".into()],
-        port,
-        proxy,
-        install_service,
-        dry_run,
-        as_json,
-    })
-    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1231,22 +1536,26 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                     continue;
                 };
                 let prov = tbl.get("model_provider").and_then(toml::Value::as_str);
-                let hb_url = tbl
+                let hb = tbl
                     .get("model_providers")
                     .and_then(toml::Value::as_table)
                     .and_then(|m| m.get("holdback"))
-                    .and_then(toml::Value::as_table)
-                    .and_then(|h| h.get("base_url"))
-                    .and_then(toml::Value::as_str);
+                    .and_then(toml::Value::as_table);
+                let hb_url = hb.and_then(|h| h.get("base_url")).and_then(toml::Value::as_str);
+                let key = hb.and_then(|h| h.get("env_key")).and_then(toml::Value::as_str).unwrap_or(CODEX_KEY_ENV);
                 match (prov, hb_url) {
                     (Some("holdback"), Some(u)) if parse_holdback_url(u).is_some_and(|(pt, _)| pt == port) => {
                         proxy_required = true;
-                        checks.push(Check::new(
-                            "harness codex",
-                            Some(true),
-                            format!("model_provider = \"holdback\" -> {u}"),
-                            "",
-                        ));
+                        checks.push(if env.set_vars.contains(key) {
+                            Check::new("harness codex", Some(true), format!("model_provider = \"holdback\" -> {u}"), "")
+                        } else {
+                            Check::new(
+                                "harness codex",
+                                Some(false),
+                                format!("model_provider = \"holdback\" -> {u}, but {key} is not set, so Codex refuses to start a session"),
+                                format!("set {key}, or switch Codex back with `holdback init --undo --harness codex`"),
+                            )
+                        });
                     }
                     (Some("holdback"), Some(u)) => {
                         checks.push(Check::new(
@@ -1402,6 +1711,24 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
     (checks, proxy_required)
 }
 
+/// Claude Code's settings env: user, then project, then local, each over the one before.
+fn claude_settings_env(env: &Env) -> serde_json::Map<String, Value> {
+    let mut vars = serde_json::Map::new();
+    for file in [
+        env.claude_dir.join("settings.json"),
+        env.cwd.join(".claude/settings.json"),
+        env.cwd.join(".claude/settings.local.json"),
+    ] {
+        vars.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
+    }
+    vars
+}
+
+/// Whether a configured harness still sends its requests to the proxy on `port`.
+pub fn harnesses_need_proxy(port: u16) -> bool {
+    Env::from_system().is_ok_and(|env| inspect_harnesses(&env, port, &claude_settings_env(&env)).1)
+}
+
 pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
     let env = Env::from_system()?;
     let report = run_doctor(&env, port).await?;
@@ -1448,15 +1775,8 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
         )
     });
 
-    // Claude Code settings env (user, then project, then local) over this shell's env.
-    let mut claude_env = serde_json::Map::new();
-    for file in [
-        env.claude_dir.join("settings.json"),
-        env.cwd.join(".claude/settings.json"),
-        env.cwd.join(".claude/settings.local.json"),
-    ] {
-        claude_env.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
-    }
+    // Claude Code settings env over this shell's env.
+    let claude_env = claude_settings_env(env);
     let var = |k: &str| {
         claude_env
             .get(k)
@@ -1625,13 +1945,15 @@ mod tests {
             opencode_bin: None,
             dsh_bin: None,
             antigravity_present: false,
+            set_vars: BTreeSet::new(),
         };
         (root, env)
     }
 
     #[test]
     fn codex_init_preserves_top_level_and_0600_and_handles_port_update() {
-        let (root, env) = temp_env("codex");
+        let (root, mut env) = temp_env("codex");
+        env.set_vars.insert(CODEX_KEY_ENV.into());
         std::fs::create_dir_all(&env.codex_dir).unwrap();
         let cfg_path = env.codex_dir.join("config.toml");
         std::fs::write(&cfg_path, "# user comment\n[mcp_servers.demo]\ncommand = \"demo\"\n").unwrap();
@@ -1666,7 +1988,8 @@ mod tests {
 
     #[test]
     fn codex_init_creates_0600_and_does_not_clobber_custom_or_inline_toml() {
-        let (root, env) = temp_env("codex-safe");
+        let (root, mut env) = temp_env("codex-safe");
+        env.set_vars.insert(CODEX_KEY_ENV.into());
         let p = init_codex(&env, 18787, false).unwrap();
         assert_eq!(p.status, "added");
         #[cfg(unix)]
@@ -1686,6 +2009,31 @@ mod tests {
         std::fs::write(env.codex_dir.join("config.toml"), "model_providers = { other = { base_url = \"https://example.com\" } }\n").unwrap();
         let p_inline = init_codex(&env, 18787, false).unwrap();
         assert_eq!(p_inline.status, "manual");
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn codex_without_key_is_left_alone_and_doctor_flags_a_routed_one() {
+        let (root, mut env) = temp_env("codex-nokey");
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        let cfg_path = env.codex_dir.join("config.toml");
+        let original = "model = \"gpt-5\"\n";
+        std::fs::write(&cfg_path, original).unwrap();
+
+        // A ChatGPT sign-in cannot go through holdback, so without the key init changes nothing.
+        let p = init_codex(&env, 18787, false).unwrap();
+        assert_eq!(p.status, "manual");
+        assert!(!p.needs_proxy);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+
+        // Routed while the key was set, then the key went away: Codex cannot start, and doctor says so.
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        assert_eq!(init_codex(&env, 18787, false).unwrap().status, "added");
+        env.set_vars.clear();
+        let (checks, proxy_required) = inspect_harnesses(&env, 18787, &serde_json::Map::new());
+        assert!(proxy_required);
+        assert!(checks.iter().any(|c| c.name == "harness codex" && c.ok == Some(false) && c.detail.contains(CODEX_KEY_ENV)));
 
         std::fs::remove_dir_all(root).ok();
     }
@@ -1751,6 +2099,109 @@ mod tests {
         let p3 = init_dsh(&env, 18787, false).unwrap();
         assert_eq!(p3.status, "manual");
         assert!(std::fs::read_to_string(&patch).unwrap().contains("https://custom.example/anthropic"));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    fn read_value(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn claude_undo_takes_out_hook_mode_and_holdback_routing_only() {
+        let (root, env) = temp_env("claude-undo");
+        std::fs::create_dir_all(&env.claude_dir).unwrap();
+        let path = env.claude_dir.join("settings.json");
+        let original = json!({"model": "opus", "env": {"FOO": "1"}});
+        std::fs::write(&path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        init_claude(&env, 18787, true, false).unwrap();
+        assert_eq!(read_value(&path)["env"]["HOLDBACK_HOOKS"], "1");
+
+        assert_eq!(undo_claude(&env, 18787, false).unwrap().status, "removed");
+        assert_eq!(read_value(&path), original);
+        assert_eq!(undo_claude(&env, 18787, false).unwrap().status, "off");
+
+        // A gateway the user set is not holdback's to remove; an env left empty goes away.
+        std::fs::write(&path, r#"{"env": {"HOLDBACK_HOOKS": "1", "ANTHROPIC_BASE_URL": "https://gateway.example"}}"#).unwrap();
+        undo_claude(&env, 18787, false).unwrap();
+        assert_eq!(read_value(&path), json!({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}}));
+        std::fs::write(&path, r#"{"env": {"HOLDBACK_HOOKS": "1"}}"#).unwrap();
+        undo_claude(&env, 18787, false).unwrap();
+        assert_eq!(read_value(&path), json!({}));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn codex_undo_restores_the_file_init_found() {
+        let (root, mut env) = temp_env("codex-undo");
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        let cfg_path = env.codex_dir.join("config.toml");
+        let original = "# user comment\n[mcp_servers.demo]\ncommand = \"demo\"\n";
+        std::fs::write(&cfg_path, original).unwrap();
+        assert_eq!(init_codex(&env, 18787, false).unwrap().status, "added");
+
+        let dry = undo_codex(&env, 18787, true).unwrap();
+        assert_eq!(dry.to_json(true)["status"], "would remove");
+        assert_ne!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+
+        let p = undo_codex(&env, 18787, false).unwrap();
+        assert_eq!(p.status, "removed");
+        assert!(!p.needs_proxy);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+        assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "off");
+
+        // A file init created is empty again; a custom provider is not holdback's to remove.
+        std::fs::remove_file(&cfg_path).unwrap();
+        init_codex(&env, 18787, false).unwrap();
+        undo_codex(&env, 18787, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "");
+        std::fs::write(&cfg_path, "model_provider = \"bailian\"\n").unwrap();
+        assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "off");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "model_provider = \"bailian\"\n");
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn opencode_undo_removes_only_holdback_urls() {
+        let (root, env) = temp_env("opencode-undo");
+        std::fs::create_dir_all(&env.opencode_dir).unwrap();
+        let path = env.opencode_dir.join("opencode.json");
+        let original = json!({
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {"openai": {"settings": {"baseURL": "https://corp-gateway.example/v1"}}}
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        assert_eq!(init_opencode(&env, 18787, false).unwrap().status, "added");
+
+        assert_eq!(undo_opencode(&env, 18787, false).unwrap().status, "removed");
+        assert_eq!(read_value(&path), original);
+        assert_eq!(undo_opencode(&env, 18787, false).unwrap().status, "off");
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn dsh_undo_restores_the_list_and_leaves_an_extended_entry_alone() {
+        let (root, env) = temp_env("dsh-undo");
+        std::fs::create_dir_all(&env.dsh_dir).unwrap();
+        let patch = env.dsh_dir.join("cordis.patch.yml");
+        // dsh refuses a patch file that is not a list, so `[]` must come back as `[]`.
+        for original in ["- insert:\n    - id: mcp-vidx\n      name: '@deepseek-ai/dsh-mcp-client'\n", "[]\n"] {
+            std::fs::write(&patch, original).unwrap();
+            assert_eq!(init_dsh(&env, 18787, false).unwrap().status, "added");
+            assert_eq!(undo_dsh(&env, 18787, false).unwrap().status, "removed");
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), original);
+        }
+
+        let extended = "- id: llm-deepseek\n  config:\n    baseURL: \"http://127.0.0.1:18787/deepseek-anthropic\"\n    model: deepseek-chat\n";
+        std::fs::write(&patch, extended).unwrap();
+        let p = undo_dsh(&env, 18787, false).unwrap();
+        assert_eq!(p.status, "manual");
+        assert!(p.needs_proxy);
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), extended);
 
         std::fs::remove_dir_all(root).ok();
     }

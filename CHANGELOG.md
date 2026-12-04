@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Turn holdback off (`holdback init --undo`):** Takes out the entries `holdback init` wrote and keeps values the user set: Claude Code's `HOLDBACK_HOOKS`, a holdback `ANTHROPIC_BASE_URL` and the user-scope plugin; Codex's `model_provider = "holdback"` and `[model_providers.holdback]`; OpenCode's holdback `baseURL`s; and dsh's `llm-deepseek` entry, leaving `[]` because dsh refuses a patch file that is not a list. Without `--harness` it also removes the background service once no client still routes through the proxy. `sh install.sh --uninstall` runs it before removing the binary, and `holdback service uninstall` warns when configured clients still send requests to the proxy.
+- **Codex without an API key:** `holdback init` no longer makes holdback Codex's model provider when `OPENAI_API_KEY` is not set. Codex reads a custom provider's key only from that variable, so the switch left a Codex signed in with ChatGPT unable to start a session. `holdback doctor` now flags a routed Codex whose key is missing.
+
 ## 0.6.1
 
 - **Workbench redesign (`holdback watch`):** The page now opens with a one-sentence verdict and the turns that need another look. Each flagged turn shows the agent's summary with the unsupported claim highlighted, its findings in plain wording beside the ledger codes, and its edits and checks in order with a marker after the last passing test. `Copy instructions` replaces the steering packet dialog, file groups can be locked from the side column, and the page follows the system light or dark theme.

@@ -29,6 +29,8 @@ usage:
   holdback init [--harness NAME]... [--proxy] [--port N] [--no-service] [--dry-run] [--json]
                                                  register holdback with installed harnesses (claude, codex, opencode,
                                                  dsh, antigravity, generic) and install its background service
+  holdback init --undo [--harness NAME]... [--port N] [--no-service] [--dry-run] [--json]
+                                                 take out what init wrote; without --harness also remove the service
   holdback setup <harness> [--proxy] [--port N] [--no-service] [--dry-run] [--json]
                                                  configure one harness (alias for `holdback init --harness <harness>`)
   holdback service <install|uninstall|status> [--port N] [--dry-run] [--json]
@@ -358,7 +360,7 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
     if let Some(h) = preset_harness {
         harnesses.push(h.to_string());
     }
-    let (mut proxy, mut install_service, mut dry_run, mut as_json) = (false, true, false, false);
+    let (mut proxy, mut install_service, mut dry_run, mut as_json, mut undo) = (false, true, false, false, false);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -366,6 +368,7 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
             "--no-service" => install_service = false,
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
+            "--undo" => undo = true,
             "--harness" => {
                 let raw = it.next().context("--harness needs a name (claude, codex, opencode, dsh, antigravity, generic)")?;
                 harnesses.extend(raw.split(',').filter(|s| !s.is_empty()).map(String::from));
@@ -373,7 +376,7 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
             _ if a.starts_with("--harness=") => {
                 harnesses.extend(a[10..].split(',').filter(|s| !s.is_empty()).map(String::from));
             }
-            other => bail!("unknown init option {other:?} (use --harness NAME, --proxy, --port N, --no-service, --dry-run, --json)"),
+            other => bail!("unknown init option {other:?} (use --harness NAME, --proxy, --port N, --no-service, --dry-run, --json, --undo)"),
         }
     }
     Ok(setup::InitOptions {
@@ -383,6 +386,7 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
         install_service,
         dry_run,
         as_json,
+        undo,
     })
 }
 
@@ -411,10 +415,6 @@ async fn main() -> Result<()> {
         Some("init") => setup::init(parse_init_options(&args[1..], None)?).await,
         Some("service") => service::cmd(&args[1..]).await,
         Some("setup") => match args.get(1).map(String::as_str) {
-            Some("claude") => {
-                let opts = parse_init_options(&args[2..], Some("claude"))?;
-                setup::setup_claude(opts.proxy, opts.port, opts.install_service, opts.dry_run, opts.as_json).await
-            }
             Some(harness) if !harness.starts_with('-') => setup::init(parse_init_options(&args[2..], Some(harness))?).await,
             _ => setup::init(parse_init_options(&args[1..], None)?).await,
         },

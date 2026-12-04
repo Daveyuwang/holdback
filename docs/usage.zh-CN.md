@@ -36,7 +36,13 @@ holdback doctor
 
 `holdback init` 不会往配置文件里写任何 API 密钥，改写前会把原文件备份为 `<file>.before-holdback-<timestamp>`，并且保留已有的自定义网关地址。可以用 `--harness claude|codex|opencode|dsh|generic` 指定单个 harness，用 `--proxy` 让终端 Claude Code 同时走代理，用 `--no-service` 跳过后台服务安装，用 `--dry-run` 预览改动。
 
-`holdback service status|install|uninstall` 管理后台 `holdback serve` 服务。`holdback doctor [--json]` 检查安装、代理、后台服务和各 harness 配置，并给出修法。`sh install.sh --uninstall` 删除可执行文件。
+`holdback service status|install|uninstall` 管理后台 `holdback serve` 服务。`holdback doctor [--json]` 检查安装、代理、后台服务和各 harness 配置，并给出修法。
+
+### 关闭 holdback
+
+`holdback init --undo` 会撤掉 `holdback init` 给每个已安装客户端写入的配置，然后卸载后台服务。加 `--harness NAME` 只关闭一个客户端，后台服务留给其他客户端继续用；加 `--dry-run` 先预览改动。你自己设置的值（例如自定义网关地址）会保留。用 `holdback run` 启动的会话不改配置，不需要撤销；会话审查也没有需要关闭的东西。
+
+`sh install.sh --uninstall` 会先运行 `holdback init --undo` 和 `holdback service uninstall`，再删除可执行文件。用 Homebrew 安装的，要在 `brew uninstall holdback` 之前运行 `holdback init --undo`：客户端如果还指向代理，就连不上模型；Claude Code 插件开着 hook 模式时，找不到 `holdback` 命令就会拒绝工具调用。
 
 ### 从源码安装
 
@@ -104,7 +110,7 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 holdback init --harness codex
 ```
 
-这条命令会在 `~/.codex/config.toml`（权限 `0600`）写入 `[model_providers.holdback]`（`wire_api = "responses"`）并设置 `model_provider = "holdback"`，同时安装后台服务保持 `holdback serve` 运行。如果只想临时跑一次、不改 `config.toml`：
+这条命令会在 `~/.codex/config.toml`（权限 `0600`）写入 `[model_providers.holdback]`（`wire_api = "responses"`）并设置 `model_provider = "holdback"`，同时安装后台服务保持 `holdback serve` 运行。Codex 只从 `OPENAI_API_KEY` 读取这个 provider 的密钥，所以没有设置这个变量时，`init` 不改 Codex，保留它自己的登录方式，并报告为 `manual`；已经接入代理却缺少密钥的 Codex，`holdback doctor` 会报出来。如果只想临时跑一次、不改 `config.toml`：
 
 ```bash
 holdback run codex

@@ -637,7 +637,15 @@ pub async fn cmd(args: &[String]) -> Result<()> {
     let action = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
     let report = match action {
         Some("install") => install(port, dry_run).await?,
-        Some("uninstall") => uninstall(port, dry_run).await?,
+        Some("uninstall") => {
+            let mut report = uninstall(port, dry_run).await?;
+            if crate::setup::harnesses_need_proxy(port) {
+                report.notes.push(format!(
+                    "configured clients still send requests to port {port} and fail closed without the proxy; `holdback doctor` names them, and `holdback init --undo` takes out what init wrote"
+                ));
+            }
+            report
+        }
         Some("status") => status(port).await,
         other => bail!("usage: holdback service <install|uninstall|status> [--port N] [--dry-run] [--json] (got {other:?})"),
     };

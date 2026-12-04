@@ -43,7 +43,18 @@ through the proxy, `--no-service` to skip installing the background service, or 
 
 `holdback service status|install|uninstall` manages the background `holdback serve` service. `holdback doctor
 [--json]` checks the installation, proxy, service and harness configs and names the fix for anything wrong.
-`sh install.sh --uninstall` removes the binary.
+
+### Turn holdback off
+
+`holdback init --undo` takes out what `holdback init` wrote for every installed client, then removes the
+background service. Add `--harness NAME` to switch off one client and keep the service for the others, or
+`--dry-run` to preview the changes. Values you set yourself, such as a custom gateway URL, stay. A session started
+with `holdback run` changes no config and needs no undo, and session review has nothing to switch off.
+
+`sh install.sh --uninstall` runs `holdback init --undo` and `holdback service uninstall` before it removes the
+binary. With Homebrew, run `holdback init --undo` before `brew uninstall holdback`: a client left pointing at the
+proxy cannot reach its model, and the Claude Code plugin in hook mode refuses tool calls once the `holdback`
+command is gone.
 
 ### Build from source
 
@@ -137,7 +148,9 @@ holdback init --harness codex
 ```
 
 This adds `[model_providers.holdback]` (`wire_api = "responses"`) and sets `model_provider = "holdback"` in
-`~/.codex/config.toml` (mode `0600`), and installs the background service so `holdback serve` stays running. For a
+`~/.codex/config.toml` (mode `0600`), and installs the background service so `holdback serve` stays running. Codex
+reads that provider's key only from `OPENAI_API_KEY`, so when the variable is not set, `init` leaves Codex on its
+own sign-in and reports it as `manual`, and `holdback doctor` flags a routed Codex whose key is missing. For a
 single session without editing `~/.codex/config.toml`:
 
 ```bash
