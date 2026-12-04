@@ -1,8 +1,18 @@
 # holdback agent guide
 
-holdback is a local proxy for coding agents. It replaces personal data and secrets in each request with numbered
-placeholders and restores the real values in the reply. The README describes the behavior users rely on; this
-file covers how to work on the code.
+holdback is a local privacy proxy and session review workbench for coding agents. The proxy redacts requests and
+restores values in replies. The workbench reads agent transcripts, Git changes and test evidence.
+
+## Project rules
+
+- Keep each commit message to one line and fewer than eight words. A one-word message such as `update` is fine.
+- Keep the English and Simplified Chinese READMEs in sync. Lead with what holdback does, a runnable first example
+  and a real product demo. Use descriptive headings and link badges to the release, check or license they represent.
+- Keep client-specific setup and operational limits in the [user guide](docs/usage.md). Keep full result tables,
+  measurement conditions and reproduction commands in the [benchmarks](docs/benchmarks.md) and technical reports.
+  Update the corresponding Chinese guide when editing a bilingual page.
+- Use the [changelog](CHANGELOG.md) for release history, [model pins](rust/holdback/src/models.rs) for the shipped
+  detector and the [privacy](docs/report.md) and [oversight](docs/report-oversight.md) reports for measured results.
 
 ## Layout
 
@@ -116,8 +126,6 @@ the generated tasks, so the public sets are the held-out check: report both.
 | `HOLDBACK_STATE_DIR` | Where hook mode saves its placeholder map, default `~/.local/state/holdback` |
 | `HOLDBACK_CONFIG_DIR` | Where `holdback keep` and `holdback replace` store their lists, default `~/.config/holdback` |
 
-## Code and docs
+## Code changes
 
 - Delete superseded code instead of keeping it for reference.
-- Keep `README.md` and `README.zh-CN.md` in sync. Every number in them comes from a bench script that a reader
-  can rerun; update the tables when a change moves them.

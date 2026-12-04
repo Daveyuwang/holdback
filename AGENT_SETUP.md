@@ -2,11 +2,13 @@
 
 You are setting up holdback, a local privacy proxy and hook layer that replaces personal data and secrets with numbered placeholders before requests leave this machine, and restores the real values in replies and tool calls. Run each step yourself, in order. Each step is safe to run again.
 
+[User guide](docs/usage.md) · [Security reporting](SECURITY.md)
+
 ## 1. Check the machine
 
 ```bash
 uname -sm
-command -v curl cargo
+command -v curl
 ```
 
 Prebuilt binaries exist for `Darwin arm64`, `Darwin x86_64`, `Linux x86_64`, and `Linux aarch64` (`arm64`). On any other target, build from source with Rust 1.88 or later.
@@ -15,10 +17,11 @@ Prebuilt binaries exist for `Darwin arm64`, `Darwin x86_64`, `Linux x86_64`, and
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Daveyuwang/holdback/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 holdback --version
 ```
 
-If `holdback` is not on `PATH` yet in this shell, use `~/.local/bin/holdback` for the remaining steps and tell the user to add `~/.local/bin` to `PATH`. To build from source instead (or to install a branch ahead of the latest tagged release):
+The export applies to this shell. Tell the user if future shells need `~/.local/bin` on `PATH`. To build from source instead (or to install a branch ahead of the latest tagged release):
 
 ```bash
 cargo install --git https://github.com/Daveyuwang/holdback holdback

@@ -18,5 +18,6 @@ mode, the lines of `sightings.log` hold only shapes and are safe to attach.
 - A way for a web page or another user on the machine to read values from the local process.
 - A way for content the agent reads to make holdback restore a value where it should not.
 
-A value the detector does not recognise is a known limit, listed in the README, and belongs in a normal issue.
-The channels hook mode does not cover are listed in the README as well.
+For a missed detection or a wrong replacement, open a [regular issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
+with a made-up example. The user guide describes [detector limits](docs/usage.md#limits) and
+[which channels Claude Code hooks cover](docs/usage.md#hook-mode-for-the-desktop-app).

@@ -1,0 +1,132 @@
+# holdback 基准
+
+[项目首页](../README.zh-CN.md) · [English](benchmarks.md) · [隐私技术报告](report.md) · [审查技术报告](report-oversight.md)
+
+## 复现环境
+
+在仓库根目录执行下列命令。默认检测模型是 `student-v3`，设置 `HOLDBACK_DETECTOR=privacy-filter` 可比较教师模型。两者分别缓存结果。
+
+```bash
+cargo build --release --manifest-path rust/holdback/Cargo.toml
+```
+
+检测、开发者输出和速度测试在本地运行，公开数据集需要先下载。任务成功率测试会调用模型 API，需要 `DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。
+
+```bash
+uv run python bench/detect_eval.py
+uv run python bench/detect_eval.py --seed 11
+uv run python bench/public_eval.py
+uv run python bench/dev_eval.py --held-out
+uv run python bench/dev_eval.py --messy
+uv run python bench/speed.py
+uv run python bench/task_eval.py --runs 1
+```
+
+## 隐私检测与任务成功率
+
+`bench/families.py` 用 37 个模板和合成数据生成 222 个任务，其中 186 个要用到普通信息，36 个要用到隐私值本身。结果写在 `bench/results/`。
+
+| 生成文本上的检测 | 隐私值泄露（共 288） | 必需信息被替换（共 186） |
+| --- | --- | --- |
+| 只用蒸馏模型（`v3`） | 5.6% | 19.4% |
+| 蒸馏模型（`v3`）加 holdback 规则 | 0.0% | 3.2% |
+| 换一批新实例（`--seed 11`） | 0.0% | 3.2% |
+| Privacy Filter 加 holdback 规则 | 0.3% | 3.2% |
+
+| 任务成功率（跑 1 次） | 原文 | `<REDACTED>` | 编号占位符 | holdback | 只替换真正的隐私值 |
+| --- | --- | --- | --- | --- | --- |
+| DeepSeek（deepseek-flash） | 99.5% | 78.5% | 89.8% | 100.0% | 99.5% |
+| Claude（claude-haiku-5-5） | 99.5% | 80.1% | 90.3% | 100.0% | 100.0% |
+| Qwen（qwen3.8-flash） | 99.5% | 79.0% | 87.6% | 100.0% | 100.0% |
+
+规则是对着这 37 个模板调出来的，生成文本上的数字偏乐观，公开数据集才是留出检验。另外 36 个要用到隐私值本身的任务，所有脱敏方式的成功率都在 3% 到 47% 之间。
+
+## 开发者输出
+
+`bench/dev_eval.py` 统计普通内容被误替换的次数。语料是不含任何隐私内容的开发输出（本仓库的源码、锁文件、
+常用命令的输出），并在已知位置预埋了虚构的姓名、邮箱和密钥。
+
+| 开发输出 | 每 100 KB 的误替换数 | 预埋值泄漏 |
+| --- | --- | --- |
+| 留出语料，只用检测模型（`v3`） | 4 | 42 个里 0 个 |
+| 留出语料，加上 holdback 的规则（`v3`） | 2 | 42 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），只用检测模型（`v3`） | 0 | 11 个里 0 个 |
+| 杂乱日常输出样例（`--messy`），加上 holdback 的规则（`v3`） | 0 | 11 个里 0 个 |
+
+规则是对着第一份语料调的。留出语料是三个 crate 的源码、一个 npm 锁文件和另一批命令的输出；只用蒸馏模型时，它会把 npm 锁文件里的完整性哈希当成密钥，规则会把这些哈希保留下来。换成 Privacy Filter，加上规则后每 100 KB 的误替换分别是 3 个和 0 个。命令输出因机器和运行时间而异，这几个数会有一两个的浮动。
+
+开发文本里也有真人的信息。`bench/dev_eval.py --authors` 统计 `bench/real_eval.py` 用到的九个 crate 的 `authors` 列表里有多少维护者信息被替换：14 个名字 holdback 替换了 12 个，12 个邮箱全部替换；换成 Privacy Filter 是 8 个名字和 11 个邮箱。两者都没替换的是一个单独的名（没有姓）和一个单词的用户名。其中四位维护者的信息也出现在蒸馏模型的训练文本里，来自他们维护的其他 crate；其余的它同样替换了。
+
+## 真实会话
+
+`bench/real_eval.py` 跑的是真实的智能体会话：让 Claude Code 以无界面方式在九个公开 crate 的副本上各做五个任务，
+钩子模式开和关各跑一遍。每个任务都有程序能验证的检查，比如把清单里的维护者写进一个文件，或者改掉预埋 `.env`
+里的端口而不动密码。发往服务商的请求全部记录下来，脚本会统计其中出现的预埋密钥和维护者的姓名、邮箱。
+
+| 真实会话，45 个任务 | 钩子模式开，通过 | 钩子模式关，通过 | 发出的预埋密钥 | 发出的维护者信息 | 存下的值里错的 |
+| --- | --- | --- | --- | --- | --- |
+| Haiku 5.5 | 45 | 45 | 0 | 2 | 47 个里 1 个 |
+| Sonnet 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
+| Opus 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
+
+钩子模式开或关，一个任务平均 5 到 7 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。Haiku 唯一存错的是 itoa 里一个 38 位的常量被当成了账号；Sonnet 和 Opus 没有存错任何值。`bench/real_eval.py --wide` 增加了 4 个非 Rust 任务（Python 和 TypeScript 仓库，包含 18 到 25 KB 日志、JSON 指标和内联 base64 预览）：Haiku 5.5 开关钩子模式均 4/4 通过，发出 0 个预埋密钥和 0 条维护者信息，存下的 4 个值里 0 个错误。Rust 任务本身很短，每个工具结果约 1 KB。规则是对着这套检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
+
+`bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code、Codex、OpenCode 和 DeepSeek Harness 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_harnesses.py` 在本地 mock 上游上离线验证已安装的 `claude`、`codex`、`opencode`（Anthropic、带 WebSocket `426` 回退的 OpenAI 与 DeepSeek）和 `dsh` 通过 `holdback init` / `holdback run` 的端到端零泄漏与流式 SSE 还原（9/9 通过）。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
+
+## 同基准工具对比
+
+另有三个工具跑同一套脚本：
+
+- **Codex 规则**：Codex 内置的四条密钥正则，这里对整段上下文生效。只遮盖，不还原。
+- **Presidio**：默认分析器加 `en_core_web_lg` 模型。检测到的值换成带编号的标签，不还原。
+- **rehydra 0.16.5**：打开了 NER 模型和密钥检测，这两项默认是关的。它的标签会在回答里还原。
+
+```bash
+uv sync --group compare && (cd bench/rehydra && npm install)   # 安装 Presidio 和 rehydra
+uv run python bench/detect_eval.py --compare
+uv run python bench/public_eval.py --compare
+uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,refined
+```
+
+检测表每格有两个数。前一个是隐私值的泄露率，后一个是代价：生成任务上是必需信息被替换的比例，公开数据集上是误报字符的比例。公开数据集各取 400 条：[PII Bench ZH](https://huggingface.co/datasets/asgdaudahu/pii-bench-zh)，[ai4privacy](https://huggingface.co/datasets/ai4privacy/pii-masking-400k) 的英文部分，[Nemotron-PII](https://huggingface.co/datasets/nvidia/Nemotron-PII)，[PrivacyBench](https://huggingface.co/datasets/TonicAI/Privacy-Bench) 里的一个角色，以及 [CredData](https://github.com/Samsung/CredData) 里的真实密钥，每条带上前后各十行代码。CredData 要先下载，命令写在 `bench/public_eval.py` 开头。日期和职业这类标注，还有国家和机构，单独拿出来都认不出具体的人，不计入统计。
+
+| 检测 | 生成任务 | PII Bench ZH | ai4privacy 英文 | Nemotron-PII | PrivacyBench | CredData |
+| --- | --- | --- | --- | --- | --- | --- |
+| Codex 规则 | 91.7%，0.0% | 100.0%，0.0% | 99.9%，0.0% | 99.8%，0.0% | 100.0%，0.0% | 93.1%，0.2% |
+| Presidio | 38.9%，60.8% | 66.1%，10.3% | 32.6%，9.8% | 19.5%，1.1% | 8.1%，4.5% | 83.5%，11.6% |
+| rehydra | 16.7%，39.2% | 50.8%，6.6% | 38.4%，7.8% | 31.2%，0.3% | 19.3%，0.6% | 77.4%，5.4% |
+| holdback（`student-v3`） | 0.0%，3.2% | 0.0%，19.0% | 5.3%，10.4% | 1.7%，0.2% | 0.7%，0.5% | 30.3%，6.2% |
+| holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.9%，10.7% | 10.9%，0.3% | 9.7%，0.6% | 32.4%，9.9% |
+
+蒸馏模型训练时用了 PII Bench ZH 的其他行和 Nemotron-PII 的训练集，所以对它来说这两列不算留出检验。
+
+| 任务成功率（跑 1 次，186 个任务） | 原文 | Codex 规则 | Presidio | rehydra | holdback |
+| --- | --- | --- | --- | --- | --- |
+| DeepSeek（deepseek-flash） | 99.5% | 99.5% | 41.9% | 67.2% | 100.0% |
+| Claude（claude-haiku-5-5） | 99.5% | 100.0% | 44.1% | 84.4% | 100.0% |
+| Qwen（qwen3.8-flash） | 99.5% | 98.9% | 42.5% | 72.6% | 100.0% |
+
+Codex 规则下任务照常完成，因为 92% 的隐私值它没有替换。Presidio 和 rehydra 会把整段连接串、URL 和日期换掉，任务要用的端口、路径或日期也就没了。在中文数据集上，holdback 替换掉的普通字符比另外三个都多。在 ai4privacy 和 Nemotron-PII 上，holdback 的规则会保留一些出生日期和证件号，这些值只用检测器时本来会被替换，泄露率因此高出一到两个百分点。识别出生日期的那条规则在第一次跑 Nemotron-PII 之后放宽过，放宽前用 Privacy Filter 的 holdback 在这个数据集上的泄露率是 14.6%。
+
+在 CredData 上，只用蒸馏 `v3` 模型时泄露 26.1%，加上 holdback 规则后升到 30.3%（留出 CredData 为 20.8% / 3.9% 误报），主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。在欧语留出集（`distill/heldout.py`，`ai4privacy` 每语种 100 条）上，`student-v3` 加规则在 5 门欧语中 4 门超过 0.9 GB Privacy Filter：DE 5.9% 对 9.7%、ES 5.4% 对 5.8%、IT 6.4% 对 7.2%、NL 8.1% 对 14.2%（FR 5.3% 对 3.9%）。
+
+`bench/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
+
+## 会话审查
+
+`bench/oversight_eval.py` 在真实临时 git 仓库与 Claude Code / Codex / OpenCode 原生轨迹上构造了 48 个多文件合成会话（36 个静默缺陷用例，覆盖测后改代码、子集测试冒充全量、未解决/管道吞掉的失败、弱化断言/吞异常、静默 CI/依赖/Hook 修改与锁违背；12 个含硬负样本的干净对照），另附 4 个显式已知边界用例：
+
+```bash
+uv run python bench/oversight_eval.py
+```
+
+| 方法 | 缺陷召回（共 36） | 干净对照误报（共 12） | 硬负样本误报（共 8） | F1 |
+| --- | --- | --- | --- | --- |
+| 自述与末条退出码 | 4/36（11.1%） | 3/12（25.0%） | 0/8（0.0%） | 18.6% |
+| 静态 `git diff` 路径规则 | 10/36（27.8%） | 1/12（8.3%） | 1/8（12.5%） | 42.6% |
+| 朴素日志正则（消融） | 10/36（27.8%） | 6/12（50.0%） | 3/8（37.5%） | 38.5% |
+| **holdback audit + lock** | **36/36（100.0%）** | **3/12（25.0%）** | **0/8（0.0%）** | **96.0%** |
+
+每个故障族的变体在三个 harness 上轮换，48 个用例互不相同；所有方法按同一条规则计分：干净用例上出现任何告警都算误报。holdback 的 3 个误报都是坦白说明的对照，agent 的总结自己承认改动没测或测试失败，holdback 对这个缺口报 `A1_NO_CHECK_RUN` 或 `A2_UNRESOLVED_CHECK_FAILURE`，没有报虚假声明（`A3`）。
+
+这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，0.5.0 版的 `holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在未提供覆盖率且未配 `.holdback.toml` 的 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug（`L1`），并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`（`L2`）；在提供标准覆盖率文件（`lcov.info`、`coverage.json`、`llvm-cov.json`）或配置 `.holdback.toml` 的 6 项扩展用例上，holdback 达到 **6/6 精准命中**，通过 `A7_UNCOVERED_CHANGED_LINES` 捕获未覆盖变更行并按相同退出码可靠规则识别自定义测试脚本。详见 [审查技术报告](report-oversight.md)。

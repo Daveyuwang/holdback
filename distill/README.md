@@ -1,10 +1,10 @@
-# Distilled detector
+# Train the distilled detector
 
-holdback's default detector since 0.2 is a distilled model: a 6-layer multilingual encoder that labels the same
-eight categories as OpenAI's Privacy Filter, which taught it. This folder builds its training data from public
-sources at fixed versions, trains it, and scores it on the test sets beyond holdback's benchmarks. The published
-`v3` model, [limbo23/holdback-student](https://huggingface.co/limbo23/holdback-student) (revision `d4ff4ac`), is this
-folder's output at commit `121ab90` with the steps below; its model card has the full results and earlier versions.
+[Project home](../README.md) · [Privacy report](../docs/report.md) · [Published model](https://huggingface.co/limbo23/holdback-student)
+
+`student-v3` is the default privacy detector in holdback 0.6.0. Its six-layer multilingual encoder has 28.7M
+parameters and a vocabulary of 46,568 pieces. It labels the same eight categories as its teacher, OpenAI's
+Privacy Filter. The published weights use model revision `d4ff4ac` and training code from commit `121ab90`.
 
 ## Requirements
 
@@ -14,23 +14,30 @@ folder's output at commit `121ab90` with the steps below; its model card has the
   scripts; the developer text also reads the source of the packages in `python_packages.txt`, some of which only
   the `compare` group installs.
 - A GPU: Apple silicon or CUDA. On an Apple M5, building the data takes about 40 minutes, most of it teacher labels,
-  and training about 30 minutes.
+  and the published training run took about 34 minutes.
 - Network access to Hugging Face, crates.io and GitHub.
 
-## Steps
+## Train student-v3
+
+Run these commands from the repository root.
 
 ```bash
 uv sync --group distill --group compare
-uv run --group distill python distill/data.py constructed
-uv run --group distill python distill/data.py natural
-uv run --group distill python distill/train.py distill/runs/student
+uv run --group distill --group compare python distill/data.py constructed
+uv run --group distill --group compare python distill/data.py natural
+uv run --group distill --group compare python distill/data.py v3_extra
+uv run --group distill python distill/train.py distill/runs/student-v3-reproduction \
+  --constructed data/constructed_v3.jsonl --seed 0
 ```
 
-`distill/runs/student` is the directory holdback loads. `data.py natural` resumes where it stopped if interrupted.
+`v3_extra` extends the base constructed rows with developer output, manifest authors and multilingual prose.
+The trained model is written to `distill/runs/student-v3-reproduction`. `data.py natural` resumes where it stopped if interrupted.
 `train.py` labels each row with its `teacher` spans, where it has them, plus every `gold` value those spans do not
 touch.
 
 ## Training data
+
+The published run read 36,203 rows, with 24,000 in `natural.jsonl` and 12,203 in `constructed_v3.jsonl`.
 
 | Rows | Source | Labels | License |
 | --- | --- | --- | --- |
@@ -42,6 +49,10 @@ touch.
 | 2,000 | Generated agent output: logs, cluster and CI output, chat, payments, configs | exact, by a fixed policy | |
 | 1,500 | Generated secrets as source code writes them, next to values of the same shape that are not secrets | exact | |
 | 1,495 | Chinese documentation of ant-design, vant, ahooks and umi, with planted values | the Privacy Filter's spans after holdback's rules, without person spans that cannot be names, plus the planted values | MIT |
+| 1,000 | Generated developer output, including logs, grep output, metrics and encoded media | exact | |
+| 600 | Generated manifest author lists with names, emails and handles | exact | |
+| 2,500 | German, Spanish, French, Italian and Dutch workplace prose, 250 rows with private values and 250 without per language | exact | |
+| 1,200 | Chinese prose, 800 rows with private values and 400 without | exact | |
 
 The starting weights are 6 of the 12 layers of intfloat/multilingual-e5-small (MIT); the teacher is
 openai/privacy-filter (Apache-2.0). ai4privacy/pii-masking-400k is not used: its license allows academic and
@@ -58,8 +69,7 @@ maintainers' other crates.
 
 The datasets and repositories are pinned in `data.py`, the crates by `rust/holdback/Cargo.lock`, the Python packages
 and Faker by `uv.lock`, so one commit of this repository builds the same rows on the same platform. `data.py` fixes
-Python's hash seed, because Faker builds some of its value lists from sets. Training is seeded, but GPU arithmetic
-is not exactly repeatable; two seeds of this recipe differed by up to 3.2 points of leaked values on the tests below.
+Python's hash seed, because Faker builds some of its value lists from sets. Training is seeded. GPU arithmetic can still vary between runs.
 
 ## Evaluation
 
@@ -68,14 +78,14 @@ directory they run that one instead and cache its spans in `bench/results` under
 computed again when its model file changes.
 
 ```bash
-export HOLDBACK_STUDENT_DIR=$PWD/distill/runs/student
+export HOLDBACK_STUDENT_DIR="$PWD/distill/runs/student-v3-reproduction"
 uv run python bench/public_eval.py
 uv run python bench/detect_eval.py
 uv run python bench/detect_eval.py --seed 11
 uv run python bench/dev_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --authors
-uv run --group distill python distill/heldout.py distill/runs/student
+uv run --group distill python distill/heldout.py "$HOLDBACK_STUDENT_DIR"
 ```
 
 `heldout.py` scores the Privacy Filter and the given model on the sets beyond the benchmarks: three PrivacyBench
