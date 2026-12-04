@@ -1,7 +1,9 @@
 export interface SessionItem {
   path: string;
-  harness: "claude" | "codex" | string;
+  harness: "claude" | "codex" | "opencode" | string;
   label: string;
+  /** The session's first prompt, when the transcript has one. */
+  title?: string;
   size_kb: number;
   modified_unix: number;
 }

@@ -47,10 +47,10 @@ The oversight subsystem lives under `rust/holdback/src/oversight/` (`trace.rs`, 
 
 **Diff line-coverage mapping and repo config (`coverage.rs`, `config.rs`, added in `0.6.0`).** Intersects `git diff -U0` added lines (plus untracked logic files) against standard coverage artifacts in pure Rust: LCOV (`lcov.info`), Python `coverage.py` JSON (`coverage.json`), Rust `cargo llvm-cov --json` (`llvm-cov.json`), and Go `coverprofile` (`coverage.out`). Auto-discovered coverage reports older than edited logic files are ignored as stale so post-coverage edits never appear covered. Optional `<repo-root>/.holdback.toml` (`[oversight]` `test_runners`, `lint_runners`, `typecheck_runners`, `build_runners`, `coverage_paths`) lets repositories declare custom verification wrappers evaluated under the same exit-reliability rules as built-in runners.
 
-**Lock-and-Steer workbench (`steer.rs`, `watch.rs`, `web/oversight/`).** `holdback lock` stores SHA-256 hashes of verified units in `.git/holdback-locks.json` (keeping `git status` clean) and flags `A6_LOCK_VIOLATION` if a later turn alters or deletes locked files. `holdback watch` serves a single-file React/TypeScript UI (`263 KB` embedded via `include_str!`) on `127.0.0.1:8788` with localhost-only Host-header enforcement, providing three progressive zoom levels:
-1. **Level 1 (Semantic Decision Map):** Risk-ordered units with verification and line-coverage badges (`N uncovered` / `N/N hit`), changed symbols, churn counts, cross-unit links, and inline `Lock` / `Steer` / `Diff` controls.
-2. **Level 2/3 (Execution Proof & Diff Proof):** Chronological per-segment command and edit timeline highlighting `EDITED AFTER TEST` rows alongside unified diff hunks.
-3. **Steering Packet Exporter:** Compiles active locks, open verification gaps, and user rejection notes into a concise Markdown constraint block ready to paste into Claude Code, Codex, OpenCode, T3 Code, or Orca.
+**Lock-and-Steer workbench (`steer.rs`, `watch.rs`, `web/oversight/`).** `holdback lock` stores SHA-256 hashes of verified units in `.git/holdback-locks.json` (keeping `git status` clean) and flags `A6_LOCK_VIOLATION` if a later turn alters or deletes locked files. `holdback watch` serves a single-file React/TypeScript UI (`270 KB` embedded via `include_str!`) on `127.0.0.1:8788` with localhost-only Host-header enforcement. The page is one report with a side column:
+1. **Verdict and flagged turns:** A one-sentence verdict, then the turns that have findings. Each opens with the agent's summary (the unsupported claim highlighted), the findings in plain wording beside their ledger codes, and the edits and checks in order. A divider marks the last passing test, and the edits after it open with their diff hunks.
+2. **Changed files:** Semantic units with a verification state, untested-line counts per file from coverage, churn counts, changed symbols and a `Lock` control. Selecting a file highlights every edit to it across turns.
+3. **Send back to the agent:** Compiles active locks, open verification gaps, and reviewer notes into a concise Markdown constraint block, copied in one click and ready to paste into Claude Code, Codex, OpenCode, T3 Code, or Orca.
 
 ## 3. Evaluation
 
@@ -96,7 +96,7 @@ Running the `0.5.0` release binary on 20 real local Claude Code and Codex sessio
 To measure human comprehension and review calibration beyond automated precision/recall, the planned within-subjects study compares three interfaces on 6 PR-sized agent runs (4 containing realistic subtle defects from `F1` to `F6`, 2 clean controls, order counterbalanced):
 - **Condition A:** Raw harness transcript + `git diff`.
 - **Condition B:** Turn-by-turn diff viewer (Orca / T3 Code style).
-- **Condition C:** `holdback watch` (Semantic Decision Map + Execution Proof + Lock-and-Steer).
+- **Condition C:** `holdback watch` (verdict, flagged turns with their execution timeline, Lock-and-Steer).
 
 Primary outcomes per participant (30 minutes total): (1) silent-defect catch rate (avoiding blind acceptance), (2) clean-run approval accuracy (avoiding false rejections), (3) time-to-verdict per run, and (4) 3-question mental-model comprehension check plus NASA-TLX cognitive load rating.
 

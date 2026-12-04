@@ -1611,8 +1611,12 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                 if !txt.trim().is_empty()
                     && let Some(cur) = turns.last_mut()
                 {
-                    if role == "user" && cur.user_prompt.is_empty() {
-                        cur.user_prompt = truncate_chars(&txt, 400);
+                    if role == "user" {
+                        if cur.user_prompt.is_empty()
+                            && let Some(typed) = typed_text(pobj.get("content"))
+                        {
+                            cur.user_prompt = truncate_chars(typed, 400);
+                        }
                     } else if role == "assistant" {
                         cur.assistant_texts.push(txt.trim().to_string());
                     }
@@ -1750,6 +1754,8 @@ pub struct SessionInfo {
     pub path: PathBuf,
     pub harness: &'static str,
     pub label: String,
+    /// What the session is about: its first typed prompt, or the title OpenCode gave it. Empty when unknown.
+    pub title: String,
     pub size_kb: u64,
     pub modified_unix: u64,
 }
@@ -1761,7 +1767,7 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
     };
     let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
     let repo_str = canonical.to_string_lossy().to_string();
-    let mut candidates: Vec<(SystemTime, &'static str, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(SystemTime, &'static str, PathBuf, String)> = Vec::new();
 
     // 1. Claude Code: ~/.claude/projects/<encoded-cwd>/*.jsonl
     let encoded = repo_str.replace('/', "-");
@@ -1773,7 +1779,7 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
                 && let Ok(meta) = p.metadata()
                 && let Ok(mt) = meta.modified()
             {
-                candidates.push((mt, "claude", p));
+                candidates.push((mt, "claude", p, String::new()));
             }
         }
     }
@@ -1785,7 +1791,7 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
     codex_files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (mt, p) in codex_files.into_iter().take(30) {
         if codex_session_cwd(&p).is_some_and(|c| c == repo_str || c.starts_with(&format!("{repo_str}/"))) {
-            candidates.push((mt, "codex", p));
+            candidates.push((mt, "codex", p, String::new()));
         }
     }
 
@@ -1806,7 +1812,8 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
                     // OpenCode stores ms timestamps; normalize to seconds
                     let secs = if upd > 10_000_000_000 { upd / 1000 } else { upd };
                     let mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                    candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}"))));
+                    let title = r.get("title").and_then(Value::as_str).filter(|t| *t != id).unwrap_or("");
+                    candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}")), one_line(title, 80)));
                 }
             }
         }
@@ -1816,7 +1823,7 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
     candidates
         .into_iter()
         .take(25)
-        .map(|(mt, harness, path)| {
+        .map(|(mt, harness, path, title)| {
             let size_kb = path.metadata().map_or(0, |m| m.len() / 1024);
             let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
@@ -1824,15 +1831,63 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
             } else {
                 path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string()
             };
+            let title = if harness == "opencode" { title } else { session_title(&path) };
             SessionInfo {
                 path,
                 harness,
                 label: truncate_chars(&label, 36),
+                title,
                 size_kb,
                 modified_unix,
             }
         })
         .collect()
+}
+
+/// The first prompt the user typed in a Claude Code or Codex transcript, on one line.
+/// Reads only the head of the file, so a long session costs no more than a short one.
+pub fn session_title(path: &Path) -> String {
+    use std::io::Read;
+    const HEAD_BYTES: u64 = 1024 * 1024;
+    let Ok(file) = File::open(path) else { return String::new() };
+    for line in BufReader::new(file.take(HEAD_BYTES)).lines().map_while(Result::ok) {
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else { continue };
+        let content = match obj.get("type").and_then(Value::as_str) {
+            Some("user") if obj.get("isSidechain").and_then(Value::as_bool) != Some(true) => {
+                obj.get("message").and_then(|m| m.get("content"))
+            }
+            Some("response_item") => obj
+                .get("payload")
+                .filter(|p| p.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|p| p.get("content")),
+            _ => None,
+        };
+        if let Some(t) = typed_text(content) {
+            return one_line(t, 80);
+        }
+    }
+    String::new()
+}
+
+/// The text a person typed in a user message. The harness sends its own context as user messages too:
+/// tagged blocks, the AGENTS.md copy Codex prepends, interruption notes and compaction summaries.
+fn typed_text(content: Option<&Value>) -> Option<&str> {
+    let texts: Vec<&str> = match content {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(blocks)) => blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect(),
+        _ => return None,
+    };
+    texts.into_iter().map(str::trim).find(|t| {
+        !t.is_empty()
+            && !(t.starts_with('<') && t.ends_with('>'))
+            && !t.starts_with("# AGENTS.md instructions")
+            && !t.starts_with("[Request interrupted")
+            && !t.to_lowercase().contains("continued from a previous conversation")
+    })
+}
+
+fn one_line(s: &str, max_chars: usize) -> String {
+    truncate_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max_chars)
 }
 
 /// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
@@ -1946,6 +2001,54 @@ mod tests {
             assert!(parsed.turns[0].edits[0].path.ends_with("src/parser.py"));
         }
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn session_title_is_the_first_typed_prompt() {
+        let claude = write_jsonl(
+            "hb-title-claude",
+            &[
+                serde_json::json!({"type": "summary", "summary": "Earlier work"}),
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": "<command-name>/model</command-name>"}}),
+                serde_json::json!({"type": "user", "isSidechain": true, "message": {"role": "user", "content": "Search the tests"}}),
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>context</system-reminder>"},
+                    {"type": "text", "text": "Raise the discount\n  and add a volume tier."},
+                ]}}),
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": "A later prompt"}}),
+            ],
+        );
+        assert_eq!(session_title(&claude), "Raise the discount and add a volume tier.");
+
+        let codex = write_jsonl(
+            "rollout-hb-title",
+            &[
+                serde_json::json!({"type": "session_meta", "payload": {"cwd": "/work/acme"}}),
+                serde_json::json!({"type": "event_msg", "payload": {"type": "task_started"}}),
+                serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "# AGENTS.md instructions for /work/acme\n\nKeep commits small."},
+                    {"type": "input_text", "text": "<environment_context>cwd</environment_context>"},
+                ]}}),
+                serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Looking at the parser."},
+                ]}}),
+                serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "Fix the invoice rounding helper"},
+                ]}}),
+            ],
+        );
+        assert_eq!(session_title(&codex), "Fix the invoice rounding helper");
+        assert_eq!(parse_session(&codex).unwrap().turns[0].user_prompt, "Fix the invoice rounding helper");
+
+        let long = write_jsonl(
+            "hb-title-long",
+            &[serde_json::json!({"type": "user", "message": {"role": "user", "content": "word ".repeat(40)}})],
+        );
+        assert_eq!(session_title(&long).chars().count(), 83);
+
+        for p in [claude, codex, long] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     fn temp_path(prefix: &str, ext: &str) -> PathBuf {

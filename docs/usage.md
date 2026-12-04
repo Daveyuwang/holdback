@@ -244,7 +244,7 @@ holdback lock tests/billing_test.rs
 holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-Locking records a file hash so a later audit can detect edits to the approved version. [Workbench design and evaluation](report-oversight.md)
+Locking records a file hash so a later audit can detect edits to the approved version. The workbench offers both actions as buttons: `Lock` on a group of changed files and `Copy instructions`. [Workbench design and evaluation](report-oversight.md)
 
 ## Behavior
 

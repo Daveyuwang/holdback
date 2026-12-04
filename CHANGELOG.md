@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Workbench redesign (`holdback watch`):** The page now opens with a one-sentence verdict and the turns that need another look. Each flagged turn shows the agent's summary with the unsupported claim highlighted, its findings in plain wording beside the ledger codes, and its edits and checks in order with a marker after the last passing test. `Copy instructions` replaces the steering packet dialog, file groups can be locked from the side column, and the page follows the system light or dark theme.
+- **Session picker and prompts:** `/api/sessions` returns a `title` for each session (its first typed prompt, or OpenCode's own title), so the picker no longer lists transcript IDs. Codex turn prompts skip the AGENTS.md and environment blocks the client sends first.
+
 ## 0.6.0
 
 - **Distilled model `student-v3` (`limbo23/holdback-student@d4ff4ac`, 28.7M params):** Published and pinned `v3` built from `distill/` commit `121ab90` (36,203 rows adding messy developer hard negatives, rebalanced European prose, and Chinese prose) with regenerated PyTorch parity fixture (`student_logits.json`). Cuts detector-only false replacements on messy developer output from 793 to 0 per 100 KB (`dev_eval --messy`) and on held-out developer text from 31 to 4 (`2` with rules, 0/42 leaked), improves English held-out recall (`PrivacyBench` `0.7% / 0.5%`, `ai4privacy EN` `5.3% / 10.4%`), cuts Chinese developer request FP from `0.5%` to `0.3%` (`0/10` leaked), and beats the 0.9 GB Privacy Filter on 4 of 5 European languages (DE `5.9%` vs `9.7%`, ES `5.4%` vs `5.8%`, IT `6.4%` vs `7.2%`, NL `8.1%` vs `14.2%`).

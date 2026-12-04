@@ -189,7 +189,7 @@ holdback lock tests/billing_test.rs
 holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-锁定会记录文件的哈希值。文件之后若有改动，下一次审查能发现。[工作台设计与评估](report-oversight.md)
+锁定会记录文件的哈希值。文件之后若有改动，下一次审查能发现。工作台里也有这两个操作的按钮：变更文件分组上的 `Lock` 和 `Copy instructions`。[工作台设计与评估](report-oversight.md)
 
 ## 处理规则
 

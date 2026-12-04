@@ -1,5 +1,5 @@
 //! Localhost-only interactive Oversight Workbench server (`holdback watch`).
-//! Serves the embedded React/TypeScript Decision Map & Lock-and-Steer UI and live `/api/*` endpoints.
+//! Serves the embedded React/TypeScript review UI and live `/api/*` endpoints.
 use crate::oversight::{config, git, ledger, steer, trace};
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -123,6 +123,7 @@ async fn api_sessions(State(st): State<Arc<WatchState>>, headers: HeaderMap) -> 
                 "path": s.path.display().to_string(),
                 "harness": s.harness,
                 "label": s.label,
+                "title": s.title,
                 "size_kb": s.size_kb,
                 "modified_unix": s.modified_unix,
             })
@@ -140,6 +141,7 @@ async fn api_sessions(State(st): State<Arc<WatchState>>, headers: HeaderMap) -> 
                     "path": p_str,
                     "harness": harness,
                     "label": trace::truncate_chars(label, 36),
+                    "title": trace::session_title(pinned),
                     "size_kb": size_kb,
                     "modified_unix": 0,
                 }),

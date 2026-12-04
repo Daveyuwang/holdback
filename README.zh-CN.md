@@ -47,9 +47,9 @@ printf '%s\n' '{"texts":["Email dev@example.com about port 5432."]}' | holdback 
 holdback watch
 ```
 
-工作台会在浏览器中打开 `127.0.0.1:8788`。在下面的示例里，agent 声称 14 项测试全部通过，但时间线显示它在测试结束后又改了 `discount.rs`，覆盖率报告还指出有一行变更没有被测试执行。
+工作台会在浏览器中打开 `127.0.0.1:8788`，并把需要复查的轮次排在最前面。在下面的示例里，agent 声称 14 项测试全部通过。页面高亮这句话，显示 agent 在测试结束后又改了 `discount.rs`，并列出一行没有被测试执行的变更。点击 `Copy instructions` 可以把这些发现复制成给 agent 的指令。
 
-![账单代码的审查示例。时间线标出 discount.rs 在测试后又被修改，覆盖率卡片指出有一行变更未覆盖。](docs/oversight-demo.png)
+![账单代码的审查示例。页面标出两个需要复查的轮次，高亮“14 项测试全部通过”的说法，并标明 discount.rs 在最后一次测试后又被修改。](docs/oversight-demo.png)
 
 在终端运行 `holdback audit` 也能查看结果。还可以指定覆盖率文件、登记自定义测试命令，或锁定已审文件以便发现后续改动。[会话审查指南](docs/usage.zh-CN.md#会话审查)
 

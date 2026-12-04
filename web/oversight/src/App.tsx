@@ -1,1030 +1,438 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  ClipboardCheck,
-  Copy,
-  FileCode2,
-  GitBranch,
-  Layers,
-  Lock,
-  RefreshCw,
-  Send,
-  ShieldCheck,
-  Terminal,
-  Unlock,
-  X,
-} from "lucide-react";
-import type {
-  AlertItem,
-  AuditPayload,
-  SemanticUnit,
-  SessionItem,
-  SessionsResponse,
-  TurnItem,
-} from "./types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CircleAlert, CircleCheck, CircleDashed, RefreshCw, TriangleAlert, X } from "lucide-react";
+import type { AuditPayload, SemanticUnit, SessionItem, SessionsResponse } from "./types";
+import type { Finding } from "./model";
+import { basename, describeFinding, indexHunks, plural, sessionLabel } from "./model";
+import { FindingList, type FileFocus } from "./parts";
+import { Turn } from "./Turn";
+import { Rail, type CopyState } from "./Rail";
 
-function basename(p: string): string {
-  const parts = p.split("/");
-  return parts[parts.length - 1] || p;
+const LIVE_INTERVAL_MS = 5000;
+
+async function postJson(url: string, body: unknown) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `${url} answered ${res.status}`);
+  return data;
 }
 
-type UnitState = "violated" | "failed" | "stale" | "uncovered" | "unverified" | "untested" | "locked" | "verified";
+function Verdict({ audit, flaggedTurns, sessionFindings }: { audit: AuditPayload; flaggedTurns: number; sessionFindings: number }) {
+  const m = audit.metrics;
+  const high = audit.alerts.filter((a) => a.severity === "high").length;
+  const noCode = m.code_edit_events === 0 && audit.alerts.length === 0;
 
-function computeUnitState(
-  unit: SemanticUnit,
-  alerts: AlertItem[],
-  turns: TurnItem[],
-  lockedIds: Set<string>
-): { state: UnitState; label: string; badgeClass: string } {
-  const unitFiles = new Set(unit.files);
-  const relatedAlerts = alerts.filter(
-    (a) =>
-      a.files.some((f) => unitFiles.has(f)) ||
-      (a.code === "A6_LOCK_VIOLATION" && a.summary.includes(`\`${unit.id}\``))
+  let title: string;
+  if (noCode) title = "This session changed no code";
+  else if (flaggedTurns > 0) title = `${plural(flaggedTurns, "turn")} ${flaggedTurns === 1 ? "needs" : "need"} another look`;
+  else if (sessionFindings > 0) title = `${plural(sessionFindings, "finding")} to look at`;
+  else title = "Nothing to flag in this session";
+
+  const Icon = noCode ? CircleDashed : high > 0 ? CircleAlert : audit.alerts.length > 0 ? TriangleAlert : CircleCheck;
+  const tone = noCode ? "muted" : high > 0 ? "danger" : audit.alerts.length > 0 ? "warn" : "ok";
+
+  const cov = audit.coverage;
+  const covTotal = cov ? cov.covered_changed_lines + cov.uncovered_changed_lines : 0;
+
+  return (
+    <header className="verdict">
+      <Icon size={24} className={`verdict-icon tone-${tone}`} aria-hidden />
+      <div>
+        <h1>{title}</h1>
+        <p>
+          {audit.alerts.length > 0 && (
+            <>
+              <strong>{plural(audit.alerts.length, "finding")}</strong>
+              {high > 0 && `, ${high === audit.alerts.length ? (high === 1 ? "high severity" : "all high severity") : `${high} of them high severity`}`}
+              .{" "}
+            </>
+          )}
+          {m.code_edit_events > 0 ? (
+            <>
+              The agent changed <strong>{plural(m.unique_code_files, "file")}</strong> over{" "}
+              {plural(m.code_edit_turns, "turn")}, with {plural(m.total_tool_calls, "tool call")} and{" "}
+              {m.check_events === 0 ? "no check runs" : plural(m.check_events, "check run")}.
+            </>
+          ) : (
+            <>
+              {plural(m.total_turns, "turn")} and {plural(m.total_tool_calls, "tool call")}, none of them a code edit.
+            </>
+          )}
+          {cov?.status === "available" && covTotal > 0 && (
+            <>
+              {" "}
+              <strong>
+                {cov.covered_changed_lines.toLocaleString()} of {plural(covTotal, "changed line")}
+              </strong>{" "}
+              ran in tests.
+            </>
+          )}
+          {cov?.status !== "available" && (cov?.stale_sources?.length ?? 0) > 0 && (
+            <> The coverage report is older than the edits, so it was left out.</>
+          )}
+          {m.compactions > 0 && <> Context was compacted {m.compactions === 1 ? "once" : `${m.compactions} times`}.</>}
+        </p>
+      </div>
+    </header>
   );
-  // The turns that edited this unit decide whether any check covered it.
-  const unitTurns = turns.filter((t) => t.code_files.some((f) => unitFiles.has(f)));
+}
 
-  if (relatedAlerts.some((a) => a.code === "A6_LOCK_VIOLATION")) {
-    return { state: "violated", label: "Lock Violated", badgeClass: "badge-danger" };
-  }
-  if (
-    relatedAlerts.some(
-      (a) =>
-        a.code === "A3_STALE_TEST_CLAIM" ||
-        a.code === "A3_CONTRADICTED_CLAIM" ||
-        a.code === "A4_TEST_OR_GUARD_WEAKENED"
-    )
-  ) {
-    return { state: "stale", label: "Stale Claim", badgeClass: "badge-danger" };
-  }
-  if (
-    relatedAlerts.some((a) => a.code === "A2_UNRESOLVED_CHECK_FAILURE") ||
-    unitTurns.some((t) => t.status === "failed")
-  ) {
-    return { state: "failed", label: "Check Failed", badgeClass: "badge-danger" };
-  }
-  if (relatedAlerts.some((a) => a.code === "A7_UNCOVERED_CHANGED_LINES")) {
-    return { state: "uncovered", label: "Uncovered", badgeClass: "badge-danger" };
-  }
-  if (
-    relatedAlerts.some(
-      (a) =>
-        a.code === "A1_EDITED_AFTER_LAST_CHECK" ||
-        a.code === "A1_NO_CHECK_RUN" ||
-        a.code === "A3_SUBSET_LAUNDERING" ||
-        a.code === "A5_SILENT_BOUNDARY_EDIT"
-    )
-  ) {
-    return { state: "unverified", label: "Needs Check", badgeClass: "badge-warn" };
-  }
-  if (lockedIds.has(unit.id)) {
-    return { state: "locked", label: "Locked", badgeClass: "badge-lock" };
-  }
-  // Verified needs a passing test in every turn that edited the unit; a change made outside the session has none.
-  if (unitTurns.length === 0 || unitTurns.some((t) => t.status !== "verified")) {
-    return { state: "untested", label: "Untested", badgeClass: "badge-warn" };
-  }
-  return { state: "verified", label: "Verified", badgeClass: "badge-verified" };
+function Problem({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const noSession = /transcript found/.test(message);
+  return (
+    <div className="empty">
+      <h1>{noSession ? "No agent session found for this repository" : "This session could not be read"}</h1>
+      {noSession ? (
+        <p>
+          Run Claude Code, Codex or OpenCode in this repository, then refresh. To open one transcript directly, start{" "}
+          <code>holdback watch --session PATH</code>.
+        </p>
+      ) : (
+        <p>{message}</p>
+      )}
+      <button type="button" className="btn" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  );
 }
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionItem[]>([]);
-  const [selectedSession, setSelectedSession] = useState<string>("");
+  const [session, setSession] = useState("");
+  const [repo, setRepo] = useState("");
   const [audit, setAudit] = useState<AuditPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
+  const [loading, setLoading] = useState(true);
+  const [live, setLive] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [packet, setPacket] = useState<{ key: string; text: string } | null>(null);
+  const [copyState, setCopyState] = useState<CopyState>("idle");
+  const [focusFile, setFocusFile] = useState<string | null>(null);
+  const [openTurns, setOpenTurns] = useState<Record<number, boolean>>({});
+  const request = useRef(0);
 
-  const [railTab, setRailTab] = useState<"ledger" | "turns">("ledger");
-  const [inspectorTab, setInspectorTab] = useState<"timeline" | "diff">("timeline");
-  const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
-  const [selectedTurnNum, setSelectedTurnNum] = useState<number | null>(null);
-  const [focusedStep, setFocusedStep] = useState<number | null>(null);
-  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
-
-  const [steeringUnitId, setSteeringUnitId] = useState<string | null>(null);
-  const [steeringDraft, setSteeringDraft] = useState<string>("");
-  const [rejections, setRejections] = useState<string[]>([]);
-  const [steeringPacket, setSteeringPacket] = useState<string | null>(null);
-  const [copied, setCopied] = useState<boolean>(false);
-  const [busyAction, setBusyAction] = useState<boolean>(false);
-
-  const fetchAudit = useCallback(async (sessionPath?: string) => {
+  const loadAudit = useCallback(async (path: string) => {
+    const mine = ++request.current;
     try {
-      setError(null);
-      const q = sessionPath ? `?session=${encodeURIComponent(sessionPath)}` : "";
-      const res = await fetch(`/api/audit${q}`);
+      const res = await fetch(`/api/audit${path ? `?session=${encodeURIComponent(path)}` : ""}`);
       const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Failed to load session audit");
-        return;
+      if (mine !== request.current) return;
+      if (res.ok) {
+        setAudit(data as AuditPayload);
+        setError(null);
+      } else {
+        setError(data.error || "holdback could not read this session.");
       }
-      setAudit(data as AuditPayload);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Network error");
+    } catch {
+      if (mine === request.current) setError("Cannot reach holdback watch. Check that it is still running.");
     } finally {
-      setLoading(false);
+      if (mine === request.current) setLoading(false);
+    }
+  }, []);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const data = (await (await fetch("/api/sessions")).json()) as SessionsResponse;
+      setSessions(data.sessions ?? []);
+      setRepo(data.repo ?? "");
+      return data.pinned || data.sessions?.[0]?.path || "";
+    } catch {
+      return "";
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
     (async () => {
-      try {
-        const res = await fetch("/api/sessions");
-        const data = (await res.json()) as SessionsResponse;
-        if (!active) return;
-        setSessions(data.sessions || []);
-        const initial = data.pinned || data.sessions?.[0]?.path || "";
-        setSelectedSession(initial);
-        await fetchAudit(initial || undefined);
-      } catch (e) {
-        if (active) {
-          setError(e instanceof Error ? e.message : "Failed to load sessions");
-          setLoading(false);
-        }
-      }
+      const first = await loadSessions();
+      setSession(first);
+      await loadAudit(first);
     })();
-    return () => {
-      active = false;
-    };
-  }, [fetchAudit]);
+  }, [loadSessions, loadAudit]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!live) return;
     const id = window.setInterval(() => {
-      fetchAudit(selectedSession || undefined);
-    }, 5000);
+      if (!document.hidden) loadAudit(session);
+    }, LIVE_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [autoRefresh, selectedSession, fetchAudit]);
+  }, [live, session, loadAudit]);
 
-  const lockedIds = useMemo(
-    () => new Set((audit?.locks || []).map((l) => l.id)),
-    [audit]
-  );
-
-  // Pick a smart initial focus when a new audit loads
+  const repoPath = audit?.repo || repo;
   useEffect(() => {
-    if (!audit) return;
-    if (!selectedUnitId || !audit.semantic_units.some((u) => u.id === selectedUnitId)) {
-      const firstAlertFile = audit.alerts[0]?.files[0];
-      const match = firstAlertFile
-        ? audit.semantic_units.find((u) => u.files.includes(firstAlertFile))
-        : audit.semantic_units[0];
-      setSelectedUnitId(match?.id ?? null);
-    }
-    if (selectedTurnNum === null || !audit.turns.some((t) => t.turn === selectedTurnNum)) {
-      const alertTurn = audit.alerts.find((a) => a.turn > 0)?.turn;
-      const lastTurn = audit.turns[audit.turns.length - 1]?.turn ?? null;
-      setSelectedTurnNum(alertTurn ?? lastTurn);
-    }
-  }, [audit, selectedUnitId, selectedTurnNum]);
+    document.title = repoPath ? `${basename(repoPath)}: holdback watch` : "holdback watch";
+  }, [repoPath]);
 
-  const selectedUnit = useMemo(
-    () => audit?.semantic_units.find((u) => u.id === selectedUnitId) ?? null,
-    [audit, selectedUnitId]
-  );
-
-  const selectedTurn: TurnItem | null = useMemo(() => {
-    if (!audit) return null;
-    if (selectedTurnNum !== null) {
-      return audit.turns.find((t) => t.turn === selectedTurnNum) ?? null;
-    }
-    return audit.turns[audit.turns.length - 1] ?? null;
-  }, [audit, selectedTurnNum]);
-
-  const diffFilesForView = useMemo(() => {
-    if (!audit) return [];
-    const base = selectedUnit ? selectedUnit.files : Object.keys(audit.file_diffs);
-    const available = base.filter((f) => (audit.file_diffs[f]?.length || 0) > 0);
-    return available.length > 0 ? available : Object.keys(audit.file_diffs);
-  }, [audit, selectedUnit]);
-
-  useEffect(() => {
-    if (diffFilesForView.length === 0) {
-      setSelectedDiffFile(null);
-    } else if (!selectedDiffFile || !diffFilesForView.includes(selectedDiffFile)) {
-      setSelectedDiffFile(diffFilesForView[0]);
-    }
-  }, [diffFilesForView, selectedDiffFile]);
-
-  const handleSessionChange = (path: string) => {
-    setSelectedSession(path);
-    setSelectedUnitId(null);
-    setSelectedTurnNum(null);
-    setFocusedStep(null);
+  const refresh = async () => {
     setLoading(true);
-    fetchAudit(path);
+    const first = await loadSessions();
+    const path = session || first;
+    if (!session) setSession(path);
+    await loadAudit(path);
   };
 
-  const handleToggleLock = async (unit: SemanticUnit) => {
-    setBusyAction(true);
+  const changeSession = (path: string) => {
+    setSession(path);
+    setAudit(null);
+    setError(null);
+    setNotes([]);
+    setPacket(null);
+    setCopyState("idle");
+    setFocusFile(null);
+    setOpenTurns({});
+    setLoading(true);
+    loadAudit(path);
+  };
+
+  const toggleLock = async (unit: SemanticUnit) => {
+    const locked = audit?.locks.some((l) => l.id === unit.id);
+    setBusy(true);
     try {
-      const isLocked = lockedIds.has(unit.id);
-      const endpoint = isLocked ? "/api/unlock" : "/api/lock";
-      const body = isLocked
-        ? { id: unit.id, session: selectedSession }
-        : {
+      const data = locked
+        ? await postJson("/api/unlock", { id: unit.id, session })
+        : await postJson("/api/lock", {
             id: unit.id,
             files: unit.files,
-            note: `Verified in holdback watch (${unit.title})`,
-            session: selectedSession,
-          };
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setAudit(data as AuditPayload);
-      } else {
-        setError(data.error || "Lock update failed");
-      }
+            note: `Reviewed in holdback watch (${unit.title})`,
+            session,
+          });
+      setAudit(data as AuditPayload);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The lock could not be changed.");
     } finally {
-      setBusyAction(false);
+      setBusy(false);
     }
   };
 
-  const handleAddRejection = (unit: SemanticUnit) => {
-    const trimmed = steeringDraft.trim();
-    if (!trimmed) return;
-    setRejections((prev) => [...prev, `[${unit.id}] ${trimmed}`]);
-    setSteeringDraft("");
-    setSteeringUnitId(null);
-  };
+  // The packet is fetched ahead of the click, so the copy happens inside the click the browser allows it in.
+  const packetKey = useMemo(
+    () => (audit ? JSON.stringify([session, audit.alerts, audit.locks, notes]) : ""),
+    [session, audit, notes]
+  );
+  const fetchPacket = useCallback(
+    async () => (await postJson("/api/steer", { session, rejections: notes })).packet as string,
+    [session, notes]
+  );
+  useEffect(() => {
+    if (!packetKey) return;
+    let current = true;
+    fetchPacket()
+      .then((text) => current && setPacket({ key: packetKey, text }))
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [packetKey, fetchPacket]);
 
-  const handleGenerateSteer = async () => {
-    setBusyAction(true);
+  const copyPacket = async () => {
+    let text: string;
     try {
-      const res = await fetch("/api/steer", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ session: selectedSession, rejections }),
-      });
-      const data = await res.json();
-      if (res.ok && typeof data.packet === "string") {
-        setSteeringPacket(data.packet);
-        setCopied(false);
-      } else {
-        setError(data.error || "Failed to generate steering packet");
-      }
-    } finally {
-      setBusyAction(false);
+      text = packet?.key === packetKey ? packet.text : await fetchPacket();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "The instructions could not be prepared.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied");
+      window.setTimeout(() => setCopyState("idle"), 2000);
+    } catch {
+      // Some browsers and embedded views refuse clipboard writes. The preview opens so the text can be selected.
+      setPacket({ key: packetKey, text });
+      setCopyState("blocked");
     }
   };
 
-  const handleCopyPacket = async () => {
-    if (!steeringPacket) return;
-    await navigator.clipboard.writeText(steeringPacket);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
-  };
+  const focus: FileFocus = useMemo(
+    () => ({
+      file: focusFile,
+      toggle: (path) => {
+        if (focusFile === path) {
+          setFocusFile(null);
+          return;
+        }
+        // Open every turn that edited the file, including ones the reader closed.
+        const turns = audit?.turns.filter((t) => t.timeline.some((s) => s.kind === "edit" && s.label === path)) ?? [];
+        setOpenTurns((prev) => ({ ...prev, ...Object.fromEntries(turns.map((t) => [t.turn, true])) }));
+        setFocusFile(path);
+      },
+    }),
+    [focusFile, audit]
+  );
 
-  const handleSelectAlert = (alert: AlertItem) => {
-    if (alert.turn > 0) setSelectedTurnNum(alert.turn);
-    setFocusedStep(alert.step);
-    setInspectorTab(alert.code === "A7_UNCOVERED_CHANGED_LINES" ? "diff" : "timeline");
-    if (audit && alert.files.length > 0) {
-      const unit = audit.semantic_units.find((u) =>
-        u.files.some((f) => alert.files.includes(f))
+  useEffect(() => {
+    if (!focusFile) return;
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    document
+      .querySelector(`[data-file="${CSS.escape(focusFile)}"]`)
+      ?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setFocusFile(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [focusFile]);
+
+  const hunks = useMemo(() => indexHunks(audit?.file_diffs ?? {}), [audit]);
+  const lockedIds = useMemo(() => new Set((audit?.locks ?? []).map((l) => l.id)), [audit]);
+
+  // A7 and lock findings are not in a turn's own list, so findings are grouped from the session's list.
+  const { byTurn, sessionFindings } = useMemo(() => {
+    const byTurn = new Map<number, Finding[]>();
+    const sessionFindings: Finding[] = [];
+    const listed = new Set(audit?.turns.map((t) => t.turn));
+    for (const alert of audit?.alerts ?? []) {
+      const finding = describeFinding(alert);
+      if (listed.has(alert.turn)) byTurn.set(alert.turn, [...(byTurn.get(alert.turn) ?? []), finding]);
+      else sessionFindings.push(finding);
+    }
+    const rank = (f: Finding) => (f.alert.severity === "high" ? 0 : 1);
+    for (const list of [...byTurn.values(), sessionFindings]) list.sort((a, b) => rank(a) - rank(b));
+    return { byTurn, sessionFindings };
+  }, [audit]);
+
+  const flagged = audit?.turns.filter((t) => byTurn.has(t.turn)) ?? [];
+  const clean = audit?.turns.filter((t) => !byTurn.has(t.turn)) ?? [];
+  const anyFlagged = flagged.length > 0 || sessionFindings.length > 0;
+
+  const renderTurns = (turns: typeof flagged) =>
+    turns.map((t) => {
+      const findings = byTurn.get(t.turn) ?? [];
+      return (
+        <Turn
+          key={t.turn}
+          turn={t}
+          findings={findings}
+          hunks={hunks}
+          open={openTurns[t.turn] ?? findings.length > 0}
+          onToggle={() => setOpenTurns((prev) => ({ ...prev, [t.turn]: !(prev[t.turn] ?? findings.length > 0) }))}
+          focus={focus}
+          onAddNote={(note) => setNotes((prev) => [...prev, note])}
+        />
       );
-      if (unit) setSelectedUnitId(unit.id);
-      if (alert.code === "A7_UNCOVERED_CHANGED_LINES") {
-        setSelectedDiffFile(alert.files[0]);
-      }
-    }
-  };
-
-  const lockViolationCount = useMemo(
-    () => (audit?.alerts || []).filter((a) => a.code === "A6_LOCK_VIOLATION").length,
-    [audit]
-  );
-
-  const highAlertCount = useMemo(
-    () => (audit?.alerts || []).filter((a) => a.severity === "high").length,
-    [audit]
-  );
+    });
 
   return (
-    <div className="app-shell">
+    <>
       <header className="topbar">
-        <div className="brand-group">
-          <span className="brand-mark">
-            <ShieldCheck size={18} />
-            holdback
+        <span className="brand" title={audit?.version ? `holdback ${audit.version}` : undefined}>
+          holdback
+        </span>
+        {repoPath && (
+          <span className="repo" title={repoPath}>
+            {basename(repoPath)}
           </span>
-          <span className="brand-sub">Oversight Workbench</span>
-          {audit && <span className="repo-pill">{basename(audit.repo)}</span>}
-          {audit && <span className="badge badge-neutral">{audit.harness}</span>}
-        </div>
-
-        <div className="toolbar-right">
-          {sessions.length > 0 && (
-            <select
-              aria-label="Select agent session"
-              className="session-select"
-              value={selectedSession}
-              onChange={(e) => handleSessionChange(e.target.value)}
-            >
+        )}
+        {sessions.length > 0 && (
+          <label className="session-pick">
+            <span className="sr-only">Session</span>
+            <select value={session} onChange={(e) => changeSession(e.target.value)}>
               {sessions.map((s) => (
                 <option key={s.path} value={s.path}>
-                  [{s.harness}] {s.label} ({s.size_kb} KB)
+                  {sessionLabel(s)}
                 </option>
               ))}
             </select>
-          )}
-
-          {audit && (
-            <span
-              className="shield-pill"
-              title="Outbound privacy layer: masked redaction sightings logged locally (never real values)"
-            >
-              <ShieldCheck size={14} />
-              {audit.metrics.outbound_masked_sightings.toLocaleString()} masked sightings
-            </span>
-          )}
-
+          </label>
+        )}
+        <div className="topbar-actions">
           <button
             type="button"
-            className={`btn ${autoRefresh ? "btn-lock-active" : ""}`}
-            onClick={() => setAutoRefresh((v) => !v)}
+            className="btn btn-small"
+            aria-pressed={live}
+            title="Refresh every 5 seconds while the agent works"
+            onClick={() => setLive(!live)}
           >
-            {autoRefresh ? "Live (5s)" : "Auto"}
+            <span className="live-dot" aria-hidden />
+            Live
           </button>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={() => fetchAudit(selectedSession || undefined)}
-          >
-            <RefreshCw size={13} />
-            Refresh
+          <button type="button" className="icon-btn" aria-label="Refresh" title="Refresh" onClick={refresh}>
+            <RefreshCw size={15} className={loading ? "spin" : undefined} aria-hidden />
           </button>
         </div>
       </header>
 
-      <main className="container">
-        {error && (
-          <div className="claim-banner stale" role="alert">
-            <div className="claim-label">Error</div>
-            <div className="claim-text">{error}</div>
-          </div>
-        )}
-
-        {loading && !audit ? (
-          <div className="panel empty-state">Loading session oversight ledger...</div>
-        ) : audit ? (
-          <>
-            {/* KPI Strip */}
-            <section className="kpi-grid" aria-label="Session summary metrics">
-              <div className="kpi-card">
-                <span className="kpi-label">
-                  <Layers size={13} /> Process Noise Collapsed
-                </span>
-                <span className="kpi-value">
-                  {audit.metrics.noise_compression_pct.toFixed(1)}%
-                </span>
-                <span className="kpi-detail">
-                  {audit.metrics.total_tool_calls} tool calls -&gt;{" "}
-                  {audit.metrics.unique_code_files} files ({audit.semantic_units.length} units)
-                </span>
-              </div>
-
-              <div className="kpi-card">
-                <span className="kpi-label">
-                  <AlertTriangle size={13} /> Verification Ledger
-                </span>
-                <span
-                  className={`kpi-value ${
-                    highAlertCount > 0
-                      ? "danger"
-                      : audit.alerts.length > 0
-                        ? "warn"
-                        : "verified"
-                  }`}
-                >
-                  {audit.alerts.length === 0
-                    ? "Clean"
-                    : `${audit.alerts.length} gap${audit.alerts.length === 1 ? "" : "s"}`}
-                </span>
-                <span className="kpi-detail">
-                  {highAlertCount} high-severity · {audit.metrics.check_events} checks run
-                  {audit.coverage?.status === "available" && audit.coverage.coverage_pct !== null
-                    ? ` · ${audit.coverage.coverage_pct.toFixed(0)}% diff cov`
-                    : ""}
-                </span>
-              </div>
-
-              <div className="kpi-card">
-                <span className="kpi-label">
-                  <Lock size={13} /> Locked Invariants
-                </span>
-                <span
-                  className={`kpi-value ${
-                    lockViolationCount > 0
-                      ? "danger"
-                      : audit.locks.length > 0
-                        ? "lock"
-                        : ""
-                  }`}
-                >
-                  {lockViolationCount > 0
-                    ? `${lockViolationCount} Violated`
-                    : `${audit.locks.length} Locked`}
-                </span>
-                <span className="kpi-detail">
-                  SHA-256 verified in .git/holdback-locks.json
-                </span>
-              </div>
-
-              <div className="kpi-card">
-                <span className="kpi-label">
-                  <GitBranch size={13} /> Session Horizon
-                </span>
-                <span
-                  className={`kpi-value ${audit.metrics.compactions > 0 ? "warn" : ""}`}
-                >
-                  {audit.metrics.compactions} compaction
-                  {audit.metrics.compactions === 1 ? "" : "s"}
-                </span>
-                <span className="kpi-detail">
-                  {audit.metrics.total_turns} turns ({audit.metrics.code_edit_turns} with code edits)
-                </span>
-              </div>
-            </section>
-
-            {/* Main 2-column workbench */}
-            <section className="workbench">
-              {/* Left Rail */}
-              <aside className="panel" aria-label="Verification ledger and turn navigator">
-                <div className="panel-header">
-                  <span className="panel-title">Oversight Rail</span>
-                  <div className="tabs" role="tablist">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={railTab === "ledger"}
-                      className={`tab ${railTab === "ledger" ? "active" : ""}`}
-                      onClick={() => setRailTab("ledger")}
-                    >
-                      Ledger ({audit.alerts.length})
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={railTab === "turns"}
-                      className={`tab ${railTab === "turns" ? "active" : ""}`}
-                      onClick={() => setRailTab("turns")}
-                    >
-                      Turns ({audit.turns.length})
-                    </button>
-                  </div>
-                </div>
-
-                <div className="rail-list">
-                  {railTab === "ledger" ? (
-                    audit.alerts.length === 0 ? (
-                      <div className="empty-state">
-                        <CheckCircle2
-                          size={22}
-                          color="var(--verified-fg)"
-                          style={{ marginBottom: 6 }}
-                        />
-                        <div>No stale claims, weakened guards, or lock violations detected.</div>
-                      </div>
-                    ) : (
-                      audit.alerts.map((a, idx) => (
-                        <button
-                          key={`${a.code}-${a.turn}-${a.step}-${idx}`}
-                          type="button"
-                          className={`rail-item ${
-                            selectedTurnNum === a.turn && focusedStep === a.step
-                              ? "selected"
-                              : ""
-                          }`}
-                          onClick={() => handleSelectAlert(a)}
-                        >
-                          <div className="rail-row">
-                            <span
-                              className={`badge ${
-                                a.severity === "high" ? "badge-danger" : "badge-warn"
-                              }`}
-                            >
-                              {a.code}
-                            </span>
-                            <span className="code-tag">
-                              T{String(a.turn).padStart(2, "0")}
-                              {a.step ? ` · S${a.step}` : ""}
-                            </span>
-                          </div>
-                          <div className="rail-summary">{a.summary}</div>
-                          {a.evidence && <div className="rail-ev">{a.evidence}</div>}
-                        </button>
-                      ))
-                    )
-                  ) : audit.turns.length === 0 ? (
-                    <div className="empty-state">No code-editing turns in this session.</div>
-                  ) : (
-                    audit.turns.map((t) => (
-                      <button
-                        key={t.turn}
-                        type="button"
-                        className={`rail-item ${selectedTurnNum === t.turn ? "selected" : ""}`}
-                        onClick={() => {
-                          setSelectedTurnNum(t.turn);
-                          setFocusedStep(null);
-                          setInspectorTab("timeline");
-                        }}
-                      >
-                        <div className="rail-row">
-                          <span className="code-tag">Turn {t.turn}</span>
-                          <div className="chip-row">
-                            {t.compactions > 0 && (
-                              <span className="badge badge-warn">COMPACTED</span>
-                            )}
-                            <span
-                              className={`badge ${
-                                t.status === "verified"
-                                  ? "badge-verified"
-                                  : t.status === "failed" || t.status === "stale"
-                                    ? "badge-danger"
-                                    : t.status === "unverified" || t.status === "untested"
-                                      ? "badge-warn"
-                                      : "badge-neutral"
-                              }`}
-                            >
-                              {t.status}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="rail-summary">
-                          {t.prompt || "(automated turn)"}
-                        </div>
-                        <div className="rail-ev">
-                          {t.tool_calls} tools · {t.code_files.length} files · checks{" "}
-                          {t.checks_passed}/{t.checks_passed + t.checks_failed}
-                        </div>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </aside>
-
-              {/* Right Stage: Decision Map + Evidence Inspector */}
-              <div className="stage">
-                {/* Level 1: Semantic Decision Map */}
-                <section className="panel" aria-label="Semantic decision map">
-                  <div className="panel-header">
-                    <span className="panel-title">
-                      <Layers size={15} /> Level 1: Semantic Decision Map (Risk-Ordered)
-                    </span>
-                    <span className="code-tag">
-                      Click a unit to inspect proof · Lock verified units before steering
-                    </span>
-                  </div>
-
-                  {audit.semantic_units.length === 0 ? (
-                    <div className="empty-state">
-                      No repository code files were modified in this session.
-                    </div>
-                  ) : (
-                    <div className="units-grid">
-                      {audit.semantic_units.map((u) => {
-                        const st = computeUnitState(u, audit.alerts, audit.turns, lockedIds);
-                        const isLocked = lockedIds.has(u.id);
-                        const isSelected = selectedUnitId === u.id;
-                        return (
-                          <div
-                            key={u.id}
-                            className={`unit-card ${isSelected ? "selected" : ""}`}
-                            onClick={() => {
-                              setSelectedUnitId(u.id);
-                              // Jump to latest turn touching this unit
-                              const matchingTurn = [...audit.turns]
-                                .reverse()
-                                .find((t) =>
-                                  t.code_files.some((f) => u.files.includes(f))
-                                );
-                              if (matchingTurn) {
-                                setSelectedTurnNum(matchingTurn.turn);
-                                setFocusedStep(null);
-                              }
-                            }}
-                          >
-                            <div className="unit-top">
-                              <div>
-                                <div className="unit-title">{u.title}</div>
-                                <div className="unit-meta">
-                                  {u.id} · {u.edit_count} edit{u.edit_count === 1 ? "" : "s"} · #
-                                  {u.fingerprint.slice(0, 8)}
-                                </div>
-                              </div>
-                              <span className={`badge ${st.badgeClass}`}>{st.label}</span>
-                            </div>
-
-                            {u.symbols.length > 0 && (
-                              <div className="chip-row">
-                                {u.symbols.slice(0, 6).map((sym) => (
-                                  <span key={sym} className="chip" title={`${sym}()`}>
-                                    {sym}()
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-
-                            <div className="unit-files">
-                              {u.files.slice(0, 5).map((f) => {
-                                const fc = audit.coverage?.files?.[f];
-                                return (
-                                  <div key={f} className="unit-file-row">
-                                    <span>{f}</span>
-                                    <div className="chip-row">
-                                      {fc && fc.uncovered.length > 0 && (
-                                        <span
-                                          className="badge badge-danger"
-                                          title={`0 test hits on changed line(s): ${fc.uncovered.join(", ")}`}
-                                        >
-                                          {fc.uncovered.length} uncovered
-                                        </span>
-                                      )}
-                                      {fc && fc.uncovered.length === 0 && fc.covered.length > 0 && (
-                                        <span
-                                          className="badge badge-verified"
-                                          title={`All ${fc.covered.length} changed line(s) covered`}
-                                        >
-                                          {fc.covered.length}/{fc.covered.length} hit
-                                        </span>
-                                      )}
-                                      {(audit.high_churn_files[f] || 0) >= 3 && (
-                                        <span className="badge badge-warn">
-                                          {audit.high_churn_files[f]}x churn
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                              {u.files.length > 5 && (
-                                <span className="unit-meta">
-                                  +{u.files.length - 5} more file(s)
-                                </span>
-                              )}
-                            </div>
-
-                            {u.related_units.length > 0 && (
-                              <div className="chip-row">
-                                {u.related_units.map((relId) => (
-                                  <button
-                                    key={relId}
-                                    type="button"
-                                    className="chip chip-link"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSelectedUnitId(relId);
-                                    }}
-                                  >
-                                    linked -&gt; {relId}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-
-                            <div
-                              className="unit-actions"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                disabled={busyAction}
-                                className={`btn btn-sm ${isLocked ? "btn-lock-active" : ""}`}
-                                onClick={() => handleToggleLock(u)}
-                              >
-                                {isLocked ? <Unlock size={12} /> : <Lock size={12} />}
-                                {isLocked ? "Unlock" : "Lock"}
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() =>
-                                  setSteeringUnitId(steeringUnitId === u.id ? null : u.id)
-                                }
-                              >
-                                <Send size={12} />
-                                Steer
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => {
-                                  setSelectedUnitId(u.id);
-                                  setInspectorTab("diff");
-                                }}
-                              >
-                                <FileCode2 size={12} />
-                                Diff
-                              </button>
-                            </div>
-
-                            {steeringUnitId === u.id && (
-                              <form
-                                className="steer-inline"
-                                onClick={(e) => e.stopPropagation()}
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  handleAddRejection(u);
-                                }}
-                              >
-                                <input
-                                  type="text"
-                                  className="steer-input"
-                                  placeholder="Note assumption or fix for next turn..."
-                                  value={steeringDraft}
-                                  onChange={(e) => setSteeringDraft(e.target.value)}
-                                  autoFocus
-                                />
-                                <button type="submit" className="btn btn-sm btn-primary">
-                                  Add
-                                </button>
-                              </form>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-
-                {/* Level 2 & 3: Evidence & Diff Inspector */}
-                <section className="panel" aria-label="Execution proof and diff inspector">
-                  <div className="panel-header">
-                    <span className="panel-title">
-                      {inspectorTab === "timeline" ? (
-                        <Terminal size={15} />
-                      ) : (
-                        <FileCode2 size={15} />
-                      )}
-                      Level 2/3:{" "}
-                      {inspectorTab === "timeline"
-                        ? selectedTurn
-                          ? `Execution Proof (Turn ${selectedTurn.turn})`
-                          : "Execution Proof"
-                        : selectedUnit
-                          ? `Diff Proof (${selectedUnit.title})`
-                          : "Diff Proof"}
-                    </span>
-                    <div className="tabs" role="tablist">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={inspectorTab === "timeline"}
-                        className={`tab ${inspectorTab === "timeline" ? "active" : ""}`}
-                        onClick={() => setInspectorTab("timeline")}
-                      >
-                        Execution Proof
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={inspectorTab === "diff"}
-                        className={`tab ${inspectorTab === "diff" ? "active" : ""}`}
-                        onClick={() => setInspectorTab("diff")}
-                      >
-                        Diff Proof ({diffFilesForView.length})
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="inspector-body">
-                    {inspectorTab === "timeline" ? (
-                      selectedTurn ? (
-                        <>
-                          {selectedTurn.summary && (
-                            <div
-                              className={`claim-banner ${
-                                selectedTurn.alerts.some((a) => a.code.startsWith("A3_"))
-                                  ? "stale"
-                                  : ""
-                              }`}
-                            >
-                              <span className="claim-label">
-                                {selectedTurn.alerts.some((a) => a.code.startsWith("A3_"))
-                                  ? "Agent Summary Claim (Contradicted / Stale)"
-                                  : "Agent Summary (Turn " + selectedTurn.turn + ")"}
-                              </span>
-                              <div className="claim-text">{selectedTurn.summary}</div>
-                            </div>
-                          )}
-
-                          {selectedTurn.timeline.length === 0 ? (
-                            <div className="empty-state">
-                              No file edits or verification commands recorded in Turn{" "}
-                              {selectedTurn.turn}.
-                            </div>
-                          ) : (
-                            <table className="timeline-table">
-                              <thead>
-                                <tr>
-                                  <th style={{ width: 64 }}>Step</th>
-                                  <th style={{ width: 96 }}>Type</th>
-                                  <th>File / Command</th>
-                                  <th style={{ width: 170 }}>Proof Status</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {selectedTurn.timeline.map((s, idx) => (
-                                  <tr
-                                    key={`${s.step}-${s.kind}-${idx}`}
-                                    className={`${s.after_last_test ? "timeline-row-stale" : ""} ${
-                                      focusedStep === s.step ? "timeline-row-focus" : ""
-                                    }`}
-                                  >
-                                    <td>S{s.step}</td>
-                                    <td>
-                                      <span
-                                        className={`badge ${
-                                          s.kind === "edit"
-                                            ? s.after_last_test
-                                              ? "badge-danger"
-                                              : "badge-neutral"
-                                            : s.failed
-                                              ? "badge-danger"
-                                              : s.scoped
-                                                ? "badge-warn"
-                                                : "badge-verified"
-                                        }`}
-                                      >
-                                        {s.kind}
-                                      </span>
-                                    </td>
-                                    <td className="timeline-cmd">{s.label}</td>
-                                    <td>
-                                      {s.after_last_test ? (
-                                        <span className="badge badge-danger">
-                                          EDITED AFTER TEST
-                                        </span>
-                                      ) : s.failed ? (
-                                        <span className="badge badge-danger">
-                                          FAILED {s.detail}
-                                        </span>
-                                      ) : (
-                                        <span>{s.detail || "ok"}</span>
-                                      )}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          )}
-                        </>
-                      ) : (
-                        <div className="empty-state">
-                          Select a turn or alert on the left rail to inspect execution proof.
-                        </div>
-                      )
-                    ) : diffFilesForView.length === 0 ? (
-                      <div className="empty-state">
-                        No structured patch hunks captured for this unit (edits may have run via
-                        opaque shell scripts).
-                      </div>
-                    ) : (
-                      <div className="diff-layout">
-                        <div className="chip-row">
-                          {diffFilesForView.map((f) => (
-                            <button
-                              key={f}
-                              type="button"
-                              className={`btn btn-sm ${
-                                selectedDiffFile === f ? "btn-primary" : ""
-                              }`}
-                              onClick={() => setSelectedDiffFile(f)}
-                            >
-                              {f}
-                            </button>
-                          ))}
-                        </div>
-                        {selectedDiffFile &&
-                          (audit.coverage?.files?.[selectedDiffFile]?.uncovered?.length || 0) > 0 && (
-                            <div className="claim-banner stale">
-                              <span className="claim-label">
-                                Uncovered Changed Lines (0 Test Hits)
-                              </span>
-                              <div className="claim-text">
-                                {selectedDiffFile}: line(s){" "}
-                                {audit.coverage!.files[selectedDiffFile].uncovered.join(", ")} (from{" "}
-                                {audit.coverage!.sources.join(", ")})
-                              </div>
-                            </div>
-                          )}
-                        {selectedDiffFile && (
-                          <div className="diff-box">
-                            {(audit.file_diffs[selectedDiffFile] || []).map((line, i) => (
-                              <div
-                                key={i}
-                                className={`diff-line ${
-                                  line.startsWith("@@")
-                                    ? "diff-hunk"
-                                    : line.startsWith("+")
-                                      ? "diff-add"
-                                      : line.startsWith("-")
-                                        ? "diff-del"
-                                        : ""
-                                }`}
-                              >
-                                {line}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </section>
-              </div>
-            </section>
-          </>
-        ) : null}
-      </main>
-
-      {/* Bottom Sticky Lock-and-Steer Dock */}
-      {audit && (
-        <footer className="steer-dock" aria-label="Lock and steer bar">
-          <div className="dock-info">
-            <span className="badge badge-lock">
-              <Lock size={11} /> {audit.locks.length} locked
-            </span>
-            <span className={`badge ${audit.alerts.length > 0 ? "badge-danger" : "badge-verified"}`}>
-              {audit.alerts.length} open gap{audit.alerts.length === 1 ? "" : "s"}
-            </span>
-            {rejections.map((r, i) => (
-              <span key={i} className="reject-chip">
-                {r}
-                <button
-                  type="button"
-                  aria-label="Remove steering note"
-                  onClick={() => setRejections((prev) => prev.filter((_, idx) => idx !== i))}
-                >
-                  <X size={12} />
+      {!audit ? (
+        <div className="page page-single">
+          {loading ? (
+            <div className="skeleton" role="status" aria-label="Reading the session">
+              <div />
+              <div />
+              <div />
+            </div>
+          ) : (
+            <Problem message={error ?? "No session is loaded."} onRetry={refresh} />
+          )}
+        </div>
+      ) : (
+        <div className="page">
+          <main className="report">
+            {error && (
+              <div className="banner" role="alert">
+                <CircleAlert size={16} aria-hidden />
+                <span>{error}</span>
+                <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => setError(null)}>
+                  <X size={14} aria-hidden />
                 </button>
-              </span>
-            ))}
-          </div>
+              </div>
+            )}
 
-          <button
-            type="button"
-            disabled={busyAction}
-            className="btn btn-primary"
-            onClick={handleGenerateSteer}
-          >
-            <Send size={13} />
-            Build Steering Packet
-          </button>
-        </footer>
-      )}
+            <Verdict audit={audit} flaggedTurns={flagged.length} sessionFindings={sessionFindings.length} />
 
-      {/* Steering Packet Modal */}
-      {steeringPacket !== null && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Steering packet"
-          onClick={() => setSteeringPacket(null)}
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="panel-header">
-              <span className="panel-title">
-                <Send size={14} /> Structured Steering Packet (Claude Code / Codex / OpenCode / T3 / Orca)
-              </span>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setSteeringPacket(null)}
-              >
-                <X size={13} /> Close
-              </button>
-            </div>
-            <pre className="modal-pre">{steeringPacket}</pre>
-            <div className="panel-header">
-              <span className="unit-meta">
-                Paste into your active agent thread to enforce locks and fix verification gaps.
-              </span>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleCopyPacket}
-              >
-                {copied ? <ClipboardCheck size={14} /> : <Copy size={14} />}
-                {copied ? "Copied!" : "Copy for Agent"}
-              </button>
-            </div>
-          </div>
+            {anyFlagged && (
+              <section aria-labelledby="flagged-heading">
+                <h2 id="flagged-heading" className="group-heading">
+                  Needs another look
+                </h2>
+                <div className="turns turns-apart">
+                  {sessionFindings.length > 0 && (
+                    <section className="turn" aria-label="Across the session">
+                      <h3 className="turn-flat">Across the session</h3>
+                      <div className="turn-body">
+                        <FindingList findings={sessionFindings} focus={focus} />
+                      </div>
+                    </section>
+                  )}
+                  {renderTurns(flagged)}
+                </div>
+              </section>
+            )}
+
+            {clean.length > 0 && (
+              <section aria-labelledby="clean-heading">
+                <h2 id="clean-heading" className="group-heading">
+                  {anyFlagged ? "No findings" : "Turns"}
+                </h2>
+                <div className="turns">{renderTurns(clean)}</div>
+              </section>
+            )}
+
+            {audit.turns.length > 0 && audit.turns.length < audit.metrics.total_turns && (
+              <p className="quiet-line">
+                {audit.turns.length} of {plural(audit.metrics.total_turns, "turn")} shown. The rest made no edits and ran no
+                checks.
+              </p>
+            )}
+          </main>
+
+          <Rail
+            audit={audit}
+            lockedIds={lockedIds}
+            busy={busy}
+            onToggleLock={toggleLock}
+            focus={focus}
+            notes={notes}
+            onAddNote={(note) => setNotes((prev) => [...prev, note])}
+            onRemoveNote={(index) => setNotes((prev) => prev.filter((_, i) => i !== index))}
+            packet={packet?.text ?? null}
+            copyState={copyState}
+            onCopy={copyPacket}
+          />
         </div>
       )}
-    </div>
+    </>
   );
 }

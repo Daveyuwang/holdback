@@ -45,7 +45,7 @@ usage:
   holdback audit [--session PATH] [--repo DIR] [--coverage PATH] [--json] [--all-turns]
                                                  audit an agent session: semantic units, claim-to-evidence ledger, coverage, locks
   holdback watch [--port N] [--session PATH] [--repo DIR] [--coverage PATH] [--no-open]
-                                                 open the interactive Decision Map & Lock-and-Steer workbench (default :8788)
+                                                 open the session review workbench in a browser (default :8788)
   holdback lock [FILE...] [--id NAME] [--note TEXT] [--list] [--unlock ID] [--clear]
                                                  lock verified files/units and detect post-lock agent regressions
   holdback steer [--session PATH] [--repo DIR] [--coverage PATH] [--reject TEXT]...

@@ -47,9 +47,9 @@ From a Git repository where Claude Code, Codex or OpenCode has run, open the wor
 holdback watch
 ```
 
-The workbench opens at `127.0.0.1:8788`. In the sample below, the agent reported “All 14 tests pass.” The timeline shows that it edited `discount.rs` after the test run, and the coverage report identifies one changed line the tests missed.
+The workbench opens at `127.0.0.1:8788` and lists the turns that need another look first. In the sample below, the agent reported “All 14 tests pass.” The page highlights that claim, shows that the agent edited `discount.rs` after the test run, and lists one changed line the tests missed. `Copy instructions` turns the findings into a prompt for the agent.
 
-![Sample review of a billing change. The timeline marks discount.rs as edited after the last test, and its coverage card shows one uncovered line.](docs/oversight-demo.png)
+![Sample review of a billing change. The page flags two turns, highlights the claim that all 14 tests pass, and marks discount.rs as edited after the last test run.](docs/oversight-demo.png)
 
 For a terminal review, run `holdback audit`. You can also supply coverage, register custom test commands and lock reviewed files to detect later changes. [Session review guide](docs/usage.md#session-review)
 
