@@ -354,8 +354,8 @@ fn weakest_link(a: Option<Sep>, b: Option<Sep>) -> Option<Sep> {
 }
 
 /// What a finished command says about one check: Some(true) failed, Some(false) passed, None unknown. A
-/// test runner's own failure summary always counts. Otherwise the exit status decides when it is the
-/// runner's own, then what the output says about the tests, then a nonzero exit means failed.
+/// test runner's own failure summary always counts. Otherwise the exit status decides only when it is the
+/// runner's own, and test output decides when the exit status belongs to a pipe or surrounding command.
 fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool> {
     let test = hit.kind == "test";
     if test && runner_failure_summary(output) {
@@ -365,7 +365,6 @@ fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool
     match (exit, verdict) {
         (Some(e), _) if hit.exit_reliable => Some(e != 0),
         (_, Some(passed)) => Some(!passed),
-        (Some(e), None) if e != 0 => Some(true),
         _ => None,
     }
 }
@@ -399,7 +398,8 @@ fn runner_failure_summary(out: &str) -> bool {
         concat!(
             r"(?m)\btest result:\s*FAILED\b|\berror: \d+ targets? failed\b|\berror: test failed, to rerun\b",
             r"|^=+[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b|^[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b[^\n]*\bin\s+[\d.]+m?s\b",
-            r"|\bFAILED\s*\((?:failures|errors)=|^FAILED\s|^\s*(?:---\s+)?FAIL\b",
+            r"|\bFAILED\s*\((?:failures|errors)=|^FAILED\s+\S+::\S+",
+            r"|^\s*---\s+FAIL:\s+\S+|^FAIL\t\S+|^FAIL:\s+\S+\s+\(|^\s*FAIL\s+\S+(?:/\S+|\.(?:[cm]?[jt]sx?|py|rs|go|spec|test)\b)",
             r"|^\s*Tests?:?\s+[^\n]*\b[1-9]\d*\s+failed\b|^#\s*fail\s+[1-9]",
         ),
     )
@@ -1948,6 +1948,15 @@ mod tests {
         assert_eq!(check_outcome(&hit("pytest -q"), None, ""), None);
         assert_eq!(check_outcome(&hit("cargo clippy"), Some(0), ""), Some(false));
         assert_eq!(check_outcome(&hit("cargo clippy || true"), Some(0), ""), None);
+        // Piped grep returning 1 on empty output or a later failing `;` command must not blame an earlier check.
+        assert_eq!(check_outcome(&hit("cargo clippy -- -D warnings 2>&1 | grep -E '^(error|warning)'"), Some(1), ""), None);
+        assert_eq!(check_outcome(&hit("cargo build --release 2>&1 | tail -1; pkill -f missing"), Some(1), "Finished"), None);
+        // Non-test status lines like `FAIL app not running` must not count as test-runner failure summaries.
+        assert!(!runner_failure_summary("FAIL app not running: vv up\n"));
+        assert!(runner_failure_summary("--- FAIL: TestBilling (0.01s)\nFAIL\tgithub.com/acme/billing\t0.02s\n"));
+        assert!(runner_failure_summary("FAIL: test_cap (tests.test_core.TestCore)\n"));
+        assert!(runner_failure_summary(" FAIL  src/billing.test.ts\n"));
+        assert!(runner_failure_summary("FAILED tests/test_api.py::test_x - AssertionError\n"));
     }
 
     #[test]

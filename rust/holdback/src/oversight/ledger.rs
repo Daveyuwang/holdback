@@ -213,15 +213,122 @@ fn count_masked_sightings() -> usize {
         .unwrap_or(0)
 }
 
-/// Whether a later passing check settles a failed one: the same runner, over the whole suite or the same
-/// filtered command. A bench script, or a runner holdback does not know by name, is its own suite, so it
-/// needs the same command.
+/// Normalize a check command for resolution matching: drop pipes/redirections, leading KEY=VAL env
+/// assignments, executable directory prefixes, and display-only verbosity flags.
+fn normalize_check_tokens(cmd: &str) -> Vec<String> {
+    let mut base = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            base.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            base.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '|' || ch == '>' {
+            break;
+        }
+        if (ch == '1' || ch == '2') && chars.get(i + 1) == Some(&'>') {
+            break;
+        }
+        base.push(ch);
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut saw_cmd = false;
+    for raw in base.split_whitespace() {
+        let tok = raw.trim_matches(|c| c == '(' || c == ')');
+        if tok.is_empty() {
+            continue;
+        }
+        if !saw_cmd && tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        if !saw_cmd {
+            saw_cmd = true;
+            let bin = tok.rsplit('/').next().unwrap_or(tok);
+            let norm_bin = if bin.starts_with("python") { "python" } else { bin };
+            out.push(norm_bin.to_string());
+            continue;
+        }
+        if matches!(tok, "-v" | "-q" | "--verbose" | "--quiet" | "--nocapture") {
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out
+}
+
+/// Whether `pass_toks` runs a superset of the test targets in `fail_toks` for the same runner.
+fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
+    if pass_toks == fail_toks {
+        return true;
+    }
+    if pass_toks.iter().any(|t| t == "-k" || t.starts_with("-k=") || t == "--filter") {
+        return false;
+    }
+    let targets = |toks: &[String]| -> Vec<String> {
+        let mut res = Vec::new();
+        let mut skip_next = false;
+        for t in toks.iter().skip(1) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if matches!(t.as_str(), "-m" | "-s" | "-t" | "-p" | "-k" | "--filter" | "--manifest-path" | "--package") {
+                skip_next = true;
+                continue;
+            }
+            if t.starts_with('-') || matches!(t.as_str(), "test" | "unittest" | "discover") {
+                continue;
+            }
+            res.push(t.clone());
+        }
+        res
+    };
+    let fail_t = targets(fail_toks);
+    let pass_t = targets(pass_toks);
+    if fail_t.is_empty() || pass_t.is_empty() {
+        return false;
+    }
+    fail_t.iter().all(|ft| {
+        pass_t.iter().any(|pt| {
+            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::"))
+        })
+    })
+}
+
+/// Whether a later passing check settles a failed one: the same runner, over the whole suite, the same
+/// normalized command (ignoring pipe/redirection/verbosity differences), or a broader module run covering
+/// an earlier filtered failure. A bench script, or a runner holdback does not know by name, is its own
+/// suite, so it needs the same normalized command.
 fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     let suite_is_command = matches!(pass.runner, "bench" | "custom" | "unknown");
-    pass.step > fail.step
-        && pass.kind == fail.kind
-        && pass.runner == fail.runner
-        && ((!pass.scoped && !suite_is_command) || pass.cmd == fail.cmd)
+    if !(pass.step > fail.step && pass.kind == fail.kind && pass.runner == fail.runner) {
+        return false;
+    }
+    if !pass.scoped && !suite_is_command {
+        return true;
+    }
+    let norm_pass = normalize_check_tokens(&pass.cmd);
+    let norm_fail = normalize_check_tokens(&fail.cmd);
+    if suite_is_command {
+        norm_pass == norm_fail
+    } else {
+        covers_targets(&norm_pass, &norm_fail)
+    }
 }
 
 pub fn build_report(trace: &SessionTrace, repo: &RepoContext, lock_violations: Vec<Alert>) -> AuditReport {
@@ -700,5 +807,14 @@ mod tests {
         let custom_fail = check(1, "custom", "make e2e", false, true);
         assert!(!resolves(&check(2, "custom", "make test", false, false), &custom_fail));
         assert!(resolves(&check(2, "custom", "make e2e", false, false), &custom_fail));
+        // Pipe/redirection/verbosity differences on the same test target still resolve it.
+        let piped_fail = check(1, "unittest", ".venv/bin/python -m unittest tests.test_core -v 2>&1 | tail -40", true, true);
+        assert!(resolves(&check(2, "unittest", ".venv/bin/python -m unittest tests.test_core 2>&1 | tail -15", true, false), &piped_fail));
+        assert!(!resolves(&check(2, "unittest", ".venv/bin/python -m unittest tests.test_other 2>&1 | tail -15", true, false), &piped_fail));
+        // Running the parent module without `-k` clears an earlier `-k` filtered failure, not vice versa.
+        let k_fail = check(1, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core -k foo 2>&1 | tail -3", true, true);
+        assert!(resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core tests.test_other", true, false), &k_fail));
+        assert!(!resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core -k bar", true, false), &k_fail));
+        assert!(!resolves(&check(2, "unittest", "PYTHONPATH=src .venv/bin/python -m unittest tests.test_core -k foo", true, false), &piped_fail));
     }
 }

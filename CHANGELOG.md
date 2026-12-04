@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - **Codex transcripts:** `holdback audit` now reads plain tool calls (`shell`, `local_shell`, `shell_command`,
   `exec_command`, `write_stdin`, and `apply_patch` in its custom, function and shell forms), not only code-mode
@@ -8,15 +8,19 @@
   keep their slots, a polled process is judged in the turn that sees its exit, and rejected or failed patches no
   longer count as edits. A backslash before a non-ASCII character no longer crashes the script parser.
 - **Exit status and runner output:** A command's exit status decides a check only when it is the runner's own (not
-  piped, in the background, after `||`, or followed by other commands outside an `&&` chain or `set -e`). Otherwise
-  the runner's own failure or pass summary decides, and a result holdback cannot tell is left out instead of
-  counting as a pass. Runner names inside quotes and line continuations are handled.
+  piped, in the background, after `||`, or followed by other commands outside an `&&` chain or `set -e`), including
+  for non-zero exits from downstream pipes or trailing `;` commands. Otherwise the runner's own failure or pass
+  summary decides, tightened so generic status lines such as `FAIL app not running` no longer count as failed tests,
+  and a result holdback cannot tell is left out instead of counting as a pass. Runner names inside quotes and line
+  continuations are handled.
 - **Claude Code and OpenCode:** Claude Code commands moved to the background and denied edits no longer count.
   OpenCode `patch` edits are recorded, and shells that timed out, were killed or are still running have no result.
-- **Ledger:** A failed check is cleared only by a later pass of the same runner over the whole suite, or of the same
-  command. A file written after the tests in the same shell command or Codex script counts as edited after them. A
-  turn with code edits but no passing test is `untested` instead of `verified`. Claims such as "passes", "12 passed, 0
-  failed" and "所有单元测试通过" are now checked, and a sentence that reports a failure is not read as a claim.
+- **Ledger:** A failed check is cleared only by a later pass of the same runner over the whole suite, the same
+  normalized command (ignoring pipe/redirection/verbosity differences), or a broader module run covering an earlier
+  `-k` filtered failure. A file written after the tests in the same shell command or Codex script counts as edited
+  after them. A turn with code edits but no passing test is `untested` instead of `verified`. Claims such as
+  "passes", "12 passed, 0 failed" and "所有单元测试通过" are now checked, and a sentence that reports a failure is
+  not read as a claim.
 - **Workbench and git:** Units touched by a failed or untested turn no longer show Verified. An explicit `--repo`
   now wins over the session's working directory in `audit`, `steer` and `watch`. Read-only git calls set
   `GIT_OPTIONAL_LOCKS=0`, so they no longer take `index.lock` in the user's repository.
