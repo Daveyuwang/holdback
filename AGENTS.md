@@ -92,7 +92,7 @@ Run the checks that cover what changed.
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
 | `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/check_proxy.py`, then `bench/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
-| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if UI changed, `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, and `uv run python bench/oversight_eval.py` |
+| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if UI changed, `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, and `uv run python bench/oversight_eval.py`. When the page looks different, retake `docs/oversight-demo.png` from the session `bench/oversight_demo.py` builds |
 | `hooks.rs`, the plugin's hooks | `bench/check_hooks.py` and `bench/real_eval.py`, on more than one model |
 | A rule that changes what hook mode saves | `bench/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
 | A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector. A new task family in `bench/families.py` needs the task tables rerun on every model |
