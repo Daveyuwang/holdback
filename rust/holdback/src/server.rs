@@ -4,12 +4,13 @@
 use crate::protocols::{Kind, StreamRewriter, redact_request, restore_obj};
 use crate::vault::Vault;
 use axum::{
-    Router,
+    Json, Router,
     body::{Body, Bytes},
-    extract::State,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -58,24 +59,57 @@ fn error(kind: Option<Kind>, status: StatusCode, message: &str) -> Response {
 }
 
 pub fn app(vault: Vault, store: std::path::PathBuf) -> Router {
+    app_with(vault, store, upstreams())
+}
+
+fn app_with(vault: Vault, store: std::path::PathBuf, upstreams: HashMap<String, String>) -> Router {
     let state = Arc::new(AppState {
         vault: Arc::new(Mutex::new(vault)),
-        upstreams: upstreams(),
+        upstreams,
         client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30)).build().expect("http client"),
         usage: Mutex::new(HashMap::new()),
         recent: Mutex::new(VecDeque::new()),
         dump: std::env::var("HOLDBACK_DUMP").ok(),
         store,
     });
+    // The endpoints that change state take a JSON body: a page on another site cannot send one without a
+    // preflight, and `local_only` refuses the preflight.
     Router::new()
         .route("/_holdback", get(page))
         .route("/_holdback/status", get(status))
         .route("/_holdback/review", get(review))
-        .route("/_holdback/prune", axum::routing::post(prune))
-        .route("/_holdback/reset", axum::routing::post(reset))
-        .route("/_holdback/hook", axum::routing::post(hook))
+        .route("/_holdback/prune", post(prune))
+        .route("/_holdback/reset", post(reset))
+        .route("/_holdback/hook", post(hook))
         .fallback(any(proxy))
+        .layer(middleware::from_fn(local_only))
         .with_state(state)
+}
+
+/// True for a request that a web page cannot send: addressed to this machine by its local name and, when a
+/// browser sent it, from the server's own page. A page in the user's browser can reach 127.0.0.1, and one that
+/// points its own domain there shares the proxy's origin unless the `Host` check stops it.
+fn is_local(headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let local_name = (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let own_origin = headers.get(header::ORIGIN).is_none_or(|o| o.to_str().is_ok_and(|o| o.eq_ignore_ascii_case(&format!("http://{host}"))));
+    let same_site = headers.get("sec-fetch-site").is_none_or(|s| s == "same-origin" || s == "none");
+    local_name && own_origin && same_site
+}
+
+/// The guard on every route of the proxy and of `holdback watch`, run before any other work.
+pub async fn local_only(req: Request, next: Next) -> Response {
+    if is_local(req.headers()) {
+        return next.run(req).await;
+    }
+    let field = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+    eprintln!("refused {} {}: not a local request (Host {:?}, Origin {:?}, Sec-Fetch-Site {:?})", req.method(), req.uri().path(), field("host"), field("origin"), field("sec-fetch-site"));
+    (StatusCode::FORBIDDEN, "holdback answers only requests addressed to 127.0.0.1 or localhost, and none from another site's page\n").into_response()
 }
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
@@ -88,27 +122,13 @@ async fn status(State(st): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-/// True for a request addressed to this machine by its local name, which a web page that points its own domain
-/// at 127.0.0.1 cannot send. The pages that handle real values answer only these.
-fn local(headers: &HeaderMap) -> bool {
-    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
-    host.starts_with("127.0.0.1:") || host.starts_with("localhost:")
-}
-
 /// Real values, for `holdback review`.
-async fn review(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn review(State(st): State<Arc<AppState>>) -> Response {
     axum::Json(st.vault.lock().unwrap().review()).into_response()
 }
 
 /// Prune retired or aged entries from the live vault and its saved map.
-async fn prune(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+async fn prune(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Response {
     let older_than = req["older_than_days"].as_u64();
     let include_retired = req["retired"].as_bool().unwrap_or(older_than.is_none());
     let dry_run = req["dry_run"].as_bool().unwrap_or(false);
@@ -121,10 +141,7 @@ async fn prune(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes)
 }
 
 /// Clear every saved placeholder from the live vault and its saved map.
-async fn reset(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn reset(State(st): State<Arc<AppState>>, Json(_): Json<Value>) -> Response {
     let mut v = st.vault.lock().unwrap();
     match v.reset() {
         Ok(removed) => axum::Json(json!({"removed": removed})).into_response(),
@@ -134,11 +151,7 @@ async fn reset(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
 
 /// One Claude Code hook event in, the hook's answer out (see hooks.rs). From the first event on, the
 /// placeholder map is saved, because hook-mode placeholders stay in the conversation.
-async fn hook(State(st): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(event) = serde_json::from_slice::<Value>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
+async fn hook(State(st): State<Arc<AppState>>, Json(event): Json<Value>) -> Response {
     let (state, t0) = (st.clone(), Instant::now());
     let answered = tokio::task::spawn_blocking(move || {
         let mut v = state.vault.lock().unwrap();
@@ -254,6 +267,10 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     if headers.get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
         return error(None, StatusCode::UPGRADE_REQUIRED, "holdback proxy does not support WebSocket upgrades; use HTTP");
     }
+    // a browser's preflight: answered here and never forwarded, so no upstream can grant a page access
+    if method == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let path = uri.path().trim_start_matches('/');
     let (name, rest) = path.split_once('/').unwrap_or((path, ""));
     let Some(base) = st.upstreams.get(name) else {
@@ -292,7 +309,9 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     let status = resp.status();
     let mut out_headers = HeaderMap::new();
     for (k, v) in resp.headers() {
+        // the upstream's CORS headers would let a page read the restored reply
         if !DROP_RESP.contains(&k.as_str())
+            && !k.as_str().starts_with("access-control-")
             && let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_str().as_bytes()), HeaderValue::from_bytes(v.as_bytes()))
         {
             out_headers.append(k, v);
@@ -365,6 +384,178 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
 mod tests {
     use super::*;
     use crate::models::DISTILLED;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MESSAGE: &str = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+
+    /// A stand-in for the model provider that counts the requests it receives and allows every origin, as some
+    /// providers do.
+    async fn upstream() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = Router::new().fallback(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                ([("access-control-allow-origin", "*"), ("content-type", "application/json")], r#"{"type":"message","content":[]}"#)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, hits)
+    }
+
+    /// The proxy on a free port with one upstream, `up`, and a vault that already holds two values. Returns its
+    /// base URL and the path where it would save its map.
+    async fn serve_proxy(upstream: &str) -> (String, PathBuf) {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        vault.redact_in("Contact Maria Gonzalez at maria.gonzalez@gmail.com", Some("sess-1")).unwrap();
+        // a folder of its own: tests run in parallel, and the clock alone can give two of them the same name
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let store = std::env::temp_dir().join(format!("hb-guard-test-{}-{nanos}-{n}/values.json", std::process::id()));
+        let app = app_with(vault, store.clone(), HashMap::from([("up".to_string(), upstream.to_string())]));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, store)
+    }
+
+    async fn distinct_values(base: &str) -> u64 {
+        let raw = reqwest::get(format!("{base}/_holdback/status")).await.unwrap().bytes().await.unwrap();
+        serde_json::from_slice::<Value>(&raw).unwrap()["distinct_values"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_route_refuses_what_a_web_page_can_send() {
+        let (up, hits) = upstream().await;
+        let (base, _) = serve_proxy(&up).await;
+        let client = reqwest::Client::new();
+        let routes = [
+            (Method::GET, "/_holdback"),
+            (Method::GET, "/_holdback/status"),
+            (Method::GET, "/_holdback/review"),
+            (Method::POST, "/_holdback/prune"),
+            (Method::POST, "/_holdback/reset"),
+            (Method::POST, "/_holdback/hook"),
+            (Method::POST, "/up/v1/messages"),
+            (Method::GET, "/up/v1/models"),
+            (Method::OPTIONS, "/up/v1/messages"),
+        ];
+        let foreign = [
+            ("host", "evil.example:9"),
+            ("origin", "https://evil.example"),
+            ("origin", "null"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ];
+        for (method, path) in &routes {
+            for (name, value) in foreign {
+                let resp = client
+                    .request(method.clone(), format!("{base}{path}"))
+                    .header(name, value)
+                    .header("content-type", "application/json")
+                    .header("access-control-request-method", "POST")
+                    .body(MESSAGE)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a refused request reached the upstream");
+    }
+
+    #[tokio::test]
+    async fn serves_its_own_origin_and_answers_preflights_itself() {
+        let (up, hits) = upstream().await;
+        let (base, _) = serve_proxy(&up).await;
+        let port = base.rsplit(':').next().unwrap();
+        let client = reqwest::Client::new();
+        for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+            let resp = client
+                .get(format!("{base}/_holdback/status"))
+                .header("host", &host)
+                .header("origin", format!("http://{host}"))
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "status page on {host}");
+        }
+
+        let preflight = client
+            .request(Method::OPTIONS, format!("{base}/up/v1/messages"))
+            .header("origin", &base)
+            .header("access-control-request-method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a preflight reached the upstream");
+
+        let resp = client.post(format!("{base}/up/v1/messages")).header("content-type", "application/json").body(MESSAGE).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(resp.headers().keys().all(|k| !k.as_str().starts_with("access-control-")), "{:?}", resp.headers());
+    }
+
+    /// A POST that any web page can send with a form or `fetch`: from another origin, with a simple content type.
+    /// It is refused, and the saved values stay as they were.
+    async fn cross_site_post_changes_nothing(path: &str, body: &str) {
+        let (up, _) = upstream().await;
+        let (base, store) = serve_proxy(&up).await;
+        let before = distinct_values(&base).await;
+        assert!(before > 0);
+        let resp = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .header("origin", "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .header("content-type", "text/plain")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(distinct_values(&base).await, before, "{path} changed the saved values");
+        assert!(!store.exists(), "{path} wrote the saved map");
+    }
+
+    #[tokio::test]
+    async fn cross_site_reset_keeps_the_saved_values() {
+        cross_site_post_changes_nothing("/_holdback/reset", "{}").await;
+    }
+
+    #[tokio::test]
+    async fn cross_site_prune_keeps_the_saved_values() {
+        cross_site_post_changes_nothing("/_holdback/prune", r#"{"older_than_days":0}"#).await;
+    }
+
+    #[tokio::test]
+    async fn cross_site_hook_event_adds_no_value() {
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-2", "tool_name": "Read",
+            "tool_response": "Reach Daniel Okafor at dokafor88@outlook.com"});
+        cross_site_post_changes_nothing("/_holdback/hook", &event.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn control_endpoints_take_only_json() {
+        let (up, _) = upstream().await;
+        let (base, _) = serve_proxy(&up).await;
+        let before = distinct_values(&base).await;
+        let client = reqwest::Client::new();
+        for path in ["/_holdback/reset", "/_holdback/prune", "/_holdback/hook"] {
+            let resp = client.post(format!("{base}{path}")).header("content-type", "text/plain").body("{}").send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+        }
+        assert_eq!(distinct_values(&base).await, before);
+        let resp = client.post(format!("{base}/_holdback/reset")).header("content-type", "application/json").body("{}").send().await.unwrap();
+        let removed: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(removed["removed"].as_u64(), Some(before));
+    }
 
     #[tokio::test]
     async fn rejects_websocket_upgrade_with_426() {

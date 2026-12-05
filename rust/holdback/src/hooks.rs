@@ -2,13 +2,37 @@
 //!
 //! For a session that cannot be routed through the proxy, such as one in the Claude desktop app. A PostToolUse
 //! hook replaces private values in what a tool returned before the model sees it, a PreToolUse hook puts the
-//! values back into what a tool is about to receive, and a MessageDisplay hook puts them back into the text
-//! shown to the user. Not covered: the system prompt, what the user types, and the output of a failed tool
-//! call, which a hook cannot rewrite.
+//! values back into what a tool is about to receive, unless the tool passes its input on to a model, and a
+//! MessageDisplay hook puts them back into the text shown to the user. Not covered: the system prompt, what the
+//! user types, and the output of a failed tool call, which a hook cannot rewrite.
 use crate::protocols::{NOTE, is_media_object};
 use crate::vault::Vault;
 use anyhow::Result;
 use serde_json::{Value, json};
+
+/// Claude Code tools whose input becomes model input or goes to the model provider: a subagent's prompt (`Task`
+/// in older clients), a message to another agent, a workflow's scripted prompts, a skill's arguments, task and
+/// todo text that the client shows the model later, web searches and fetch prompts, and scheduled prompts. They
+/// receive the placeholders as the model wrote them. Names as Claude Code 2.1.311 offers them.
+pub const MODEL_FACING: &[&str] = &[
+    "Agent",
+    "Task",
+    "SendMessage",
+    "Workflow",
+    "Skill",
+    "TaskCreate",
+    "TaskUpdate",
+    "TodoWrite",
+    "WebSearch",
+    "WebFetch",
+    "CronCreate",
+    "ScheduleWakeup",
+    "RemoteTrigger",
+];
+
+/// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
+/// under `data` or `file_data` is skipped by `is_media_object`.
+const OUTPUT_SKIP: &[&str] = &["base64", "media_type", "mimeType"];
 
 /// Applies `f` to every string in `v`, except under the keys in `skip` (and `data` inside binary media objects).
 /// True when a string changed.
@@ -53,15 +77,13 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
         // ToolSearch returns tool definitions that Claude Code loads by reference; a rewritten result loses them
         "PostToolUse" if event["tool_name"] != "ToolSearch" => {
             let mut out = event["tool_response"].clone();
-            if map_strings(&mut out, &["base64", "file_data", "media_type", "mimeType", "signature", "encrypted_content"], &mut |s| {
-                vault.redact_in(s, session)
-            })? {
+            if map_strings(&mut out, OUTPUT_SKIP, &mut |s| vault.redact_in(s, session))? {
                 specific(name, "updatedToolOutput", out)
             } else {
                 json!({})
             }
         }
-        "PreToolUse" => {
+        "PreToolUse" if !MODEL_FACING.contains(&event["tool_name"].as_str().unwrap_or("")) => {
             let mut input = event["tool_input"].clone();
             if map_strings(&mut input, &[], &mut |s| Ok(vault.restore(s, false)))? { specific(name, "updatedInput", input) } else { json!({}) }
         }
@@ -122,10 +144,87 @@ pub fn unavailable(event: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::{MODEL_FACING, answer};
     use crate::models::DISTILLED;
     use crate::vault::Vault;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    const PERSON: &str = "Maria Gonzalez";
+    const EMAIL: &str = "maria.gonzalez@gmail.com";
+
+    /// The answer to PreToolUse for `tool` whose input holds the placeholder that a tool result earlier in the
+    /// session got for the email, and that placeholder.
+    fn pre_tool_use(tool: &str) -> (Value, String) {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let read = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "Read",
+            "tool_response": {"data": format!("Contact {PERSON} at {EMAIL}")}});
+        let out = answer(&mut vault, &read).unwrap().to_string();
+        let at = out.find("[PRIVATE_EMAIL_").expect("the email got a placeholder");
+        let ph = out[at..=at + out[at..].find(']').unwrap()].to_string();
+        let event = json!({"hook_event_name": "PreToolUse", "session_id": "sess-A", "tool_name": tool,
+            "tool_input": {"prompt": format!("Write to {ph} about the refund"), "command": format!("echo {ph}")}});
+        (answer(&mut vault, &event).unwrap(), ph)
+    }
+
+    /// One test per name in `MODEL_FACING`: the tool receives the placeholder, not the value.
+    macro_rules! model_facing {
+        ($($test:ident: $tool:literal,)*) => {
+            const TESTED: &[&str] = &[$($tool),*];
+            $(
+                #[test]
+                fn $test() {
+                    let (answer, _) = pre_tool_use($tool);
+                    assert_eq!(answer, json!({}), "{} would get the value", $tool);
+                }
+            )*
+        };
+    }
+
+    model_facing! {
+        agent_keeps_placeholders: "Agent",
+        task_keeps_placeholders: "Task",
+        send_message_keeps_placeholders: "SendMessage",
+        workflow_keeps_placeholders: "Workflow",
+        skill_keeps_placeholders: "Skill",
+        task_create_keeps_placeholders: "TaskCreate",
+        task_update_keeps_placeholders: "TaskUpdate",
+        todo_write_keeps_placeholders: "TodoWrite",
+        web_search_keeps_placeholders: "WebSearch",
+        web_fetch_keeps_placeholders: "WebFetch",
+        cron_create_keeps_placeholders: "CronCreate",
+        schedule_wakeup_keeps_placeholders: "ScheduleWakeup",
+        remote_trigger_keeps_placeholders: "RemoteTrigger",
+    }
+
+    #[test]
+    fn every_model_facing_tool_has_a_test() {
+        assert_eq!(MODEL_FACING, TESTED);
+    }
+
+    #[test]
+    fn local_tools_mcp_tools_and_questions_get_the_value() {
+        for tool in ["Bash", "Write", "Edit", "NotebookEdit", "Read", "Glob", "Grep", "mcp__contacts__update", "AskUserQuestion"] {
+            let (answer, ph) = pre_tool_use(tool);
+            let input = answer["hookSpecificOutput"]["updatedInput"].to_string();
+            assert!(input.contains(EMAIL) && !input.contains(&ph), "{tool}: {answer}");
+        }
+    }
+
+    #[test]
+    fn redacts_tool_output_under_keys_that_hold_signed_or_binary_data_elsewhere() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        for key in ["signature", "encrypted_content", "file_data"] {
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "mcp__mail__read",
+                "tool_response": {"subject": "Refund", key: format!("Contact {PERSON} at {EMAIL}")}});
+            let out = answer(&mut vault, &event).unwrap();
+            let text = out["hookSpecificOutput"]["updatedToolOutput"][key].as_str().unwrap_or("");
+            assert!(text.contains("[PRIVATE_EMAIL_") && !text.contains(EMAIL) && !text.contains(PERSON), "{key}: {out}");
+        }
+        // Claude Code's Read returns an image's bytes under `base64`; they stay as they are
+        let image = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Read",
+            "tool_response": {"type": "image", "file": {"base64": format!("Contact {PERSON} at {EMAIL}"), "type": "image/png"}}});
+        assert_eq!(answer(&mut vault, &image).unwrap(), json!({}));
+    }
 
     #[test]
     fn skips_media_data_redacts_text_data_and_guards_prompts() {

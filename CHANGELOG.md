@@ -1,7 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
 
+Security release. After upgrading, run `holdback doctor`: it reports a proxy that still runs the old version,
+including one that hook mode started on its own, and how to restart it.
+
+- **Local requests only:** The proxy path answered requests whatever their `Host` and `Origin` and passed the
+  provider's CORS headers back, so a web page open in your browser could send a request through holdback and read
+  the reply with saved values restored. Every route of `holdback serve` and `holdback watch` now refuses a request
+  that is not addressed to `127.0.0.1` or `localhost` or that comes from another site's page, and the proxy answers
+  browser preflights itself and drops the provider's CORS headers.
+- **Cross-site requests to control endpoints:** A page on another site could reset or prune the saved map, send hook
+  events, and lock or unlock files in the workbench. The same check now covers these endpoints, which also accept
+  only JSON bodies.
+- **Tool arguments in proxy mode:** Values under key names that protocol objects also use, such as `name`, `id`,
+  `type`, `role` and `status`, inside a tool call's arguments reached the provider unredacted in all three protocols.
+  Inside tool arguments every string is now redacted, except binary media.
+- **Tools that pass their input to a model, in hook mode:** Hook mode put real values back into the input of every
+  tool, so a subagent's prompt, a web search or a scheduled prompt could carry values to the provider that the
+  session held only as placeholders. These tools, listed in the [user guide](docs/usage.md#hook-mode-for-the-desktop-app),
+  now receive the placeholders, and a subagent's own file and command tools still get the real values.
+- **Tool output under `signature`, `encrypted_content` and `file_data`, in hook mode:** These keys were skipped as if
+  they held signed or binary data, so text under them, such as an email signature, reached the model. It is now
+  redacted; binary data stays as it is.
 - **Turn holdback off (`holdback init --undo`):** Takes out the entries `holdback init` wrote and keeps values the user set: Claude Code's `HOLDBACK_HOOKS`, a holdback `ANTHROPIC_BASE_URL` and the user-scope plugin; Codex's `model_provider = "holdback"` and `[model_providers.holdback]`; OpenCode's holdback `baseURL`s; and dsh's `llm-deepseek` entry, leaving `[]` because dsh refuses a patch file that is not a list. Without `--harness` it also removes the background service once no client still routes through the proxy. `sh install.sh --uninstall` runs it before removing the binary, and `holdback service uninstall` warns when configured clients still send requests to the proxy.
 - **Codex without an API key:** `holdback init` no longer makes holdback Codex's model provider when `OPENAI_API_KEY` is not set. Codex reads a custom provider's key only from that variable, so the switch left a Codex signed in with ChatGPT unable to start a session. `holdback doctor` now flags a routed Codex whose key is missing.
 

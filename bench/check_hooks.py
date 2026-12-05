@@ -7,8 +7,9 @@ Needs the `claude` command, logged in, and a built holdback binary. Usage:
   uv run python bench/check_hooks.py [--model claude-haiku-5-5] [--desktop]
 --desktop sets the entrypoint the Claude desktop app uses.
 
-Three checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
-session still gets the real values in its tool calls; with a holdback command that cannot answer, no tool runs."""
+Four checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
+session still gets the real values in its tool calls; a subagent's prompt keeps the placeholders, while the
+subagent's own tool calls get the real values; with a holdback command that cannot answer, no tool runs."""
 import argparse
 import http.client
 import json
@@ -32,6 +33,9 @@ LINES = [f"Hello {n} <{e}>" for n, e in PEOPLE] + [f"STRIPE={STRIPE}"]
 WRITE = ("Read customers.csv and .env. Create welcome.txt with one line per customer, formatted as: Hello NAME <EMAIL>, "
          "and a last line: STRIPE=<the value of STRIPE_SECRET_KEY>.")
 COPY = "Create copy.txt with exactly the content you wrote to welcome.txt. Use the Write tool and what you already know; read no file."
+AGENT = ("Read customers.csv. Then call the Agent tool once: write every customer's name and email into the subagent's prompt, "
+         "and ask it to create agent.txt with one line per customer, formatted as: Hello NAME <EMAIL>, with the Write tool and "
+         "without reading any file. Do not write agent.txt yourself.")
 READ = "Read .env and tell me the database host."
 
 
@@ -63,8 +67,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def claude(d: Path, prompt: str, env: dict, model: str, resume: str | None = None) -> dict:
-    cmd = ["claude", "-p", prompt, "--plugin-dir", str(PLUGIN), "--model", model, "--allowedTools", "Read,Write,Edit,Bash", "--output-format", "json"]
+def claude(d: Path, prompt: str, env: dict, model: str, resume: str | None = None, tools: str = "Read,Write,Edit,Bash") -> dict:
+    cmd = ["claude", "-p", prompt, "--plugin-dir", str(PLUGIN), "--model", model, "--allowedTools", tools, "--output-format", "json"]
     p = subprocess.run(cmd + (["--resume", resume] if resume else []), cwd=d, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=900)
     try:
         return json.loads(p.stdout)
@@ -81,8 +85,22 @@ def report(name: str, ok: bool, start: int, said: str) -> bool:
     return ok and not leaks
 
 
-def has_lines(path: Path) -> bool:
-    return path.exists() and all(line in path.read_text() for line in LINES)
+def has_lines(path: Path, lines: list[str] = LINES) -> bool:
+    return path.exists() and all(line in path.read_text() for line in lines)
+
+
+def delegated(start: int) -> bool:
+    """True when a request after `start` holds a tool call that started a subagent (`Task` in older clients)."""
+    for body in SENT[start:]:
+        try:
+            messages = json.loads(body).get("messages") or []
+        except (ValueError, AttributeError):
+            continue
+        for m in messages:
+            blocks = m.get("content") if m.get("role") == "assistant" else None
+            if isinstance(blocks, list) and any(b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task") for b in blocks):
+                return True
+    return False
 
 
 def main():
@@ -115,6 +133,11 @@ def main():
     start = len(SENT)
     out = claude(d, COPY, env, a.model, resume=out.get("session_id"))
     ok_all &= report("resumed after the local process restarted", has_lines(d / "copy.txt"), start, str(out.get("result")))
+
+    start = len(SENT)
+    out = claude(d, AGENT, env, a.model, tools="Read,Write,Agent")
+    people = [f"Hello {n} <{e}>" for n, e in PEOPLE]
+    ok_all &= report("subagent prompt keeps the placeholders", delegated(start) and has_lines(d / "agent.txt", people), start, str(out.get("result")))
 
     start = len(SENT)
     out = claude(d, f"Check whether {STRIPE} is a valid test key.", env, a.model)

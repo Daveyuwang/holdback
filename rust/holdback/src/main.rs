@@ -242,7 +242,13 @@ async fn start_proxy(port: u16, detached: bool) -> Result<std::process::Child> {
 async fn hook(port: u16) -> Result<()> {
     let event = std::io::read_to_string(std::io::stdin())?;
     let ask = || async {
-        let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/_holdback/hook")).body(event.clone()).send().await.ok()?;
+        let r = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/_holdback/hook"))
+            .header("content-type", "application/json")
+            .body(event.clone())
+            .send()
+            .await
+            .ok()?;
         r.status().is_success().then_some(r.text().await.ok()?)
     };
     let mut answer = ask().await;

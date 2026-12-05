@@ -118,16 +118,19 @@ the plugin installed, hook mode protects them from inside the session. Switch it
 
 In hook mode holdback replaces private values in what tools return (files, command output, search results)
 before the model sees them. It puts the real values back into what tools receive, such as the files and commands
-the model writes, and into the replies shown to you.
+the model writes, and into the replies shown to you. Tools that pass their input on to a model keep the
+placeholders: a subagent's prompt (`Agent`), messages to other agents, workflows, skills, tasks and todos, web
+searches and fetches, and scheduled or remote prompts. A subagent then works with placeholders like its parent,
+and its own tool calls get the real values.
 
 Hook mode covers less than the proxy:
 
 - The system prompt, your instruction files and ordinary typed text are sent as is, including your user name in
-  paths and your account email. In terminal hook sessions, a `UserPromptSubmit` hook blocks prompts containing
-  high-confidence secrets (such as API keys or connection passwords) before any request leaves. Under the Claude
-  desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`, checked with Claude Code 2.1.311), the hook blocks
-  the main turn, but the host starts a concurrent background request containing the prompt before the hook finishes,
-  so typed secrets are not reliably protected there.
+  paths and your account email. A `UserPromptSubmit` hook blocks prompts that contain high-confidence secrets
+  (such as API keys or connection passwords), but Claude Code can send the prompt in a background request before
+  the hook answers. With Claude Code 2.1.311 this happened both in headless `claude -p` sessions and under the
+  desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`). Typed secrets are not reliably protected in hook
+  mode: put them in a file, which hook mode redacts when a tool reads it, or use proxy mode.
 - A failed tool call sends its error output as is. Claude Code does not let a hook change it. holdback tells
   you when such output held private values.
 - holdback saves the placeholders, their values and per-session timestamps to `~/.local/state/holdback/values.json`,
@@ -135,11 +138,15 @@ Hook mode covers less than the proxy:
   needs them; known-value spreading is scoped to each session so older entries restore without spreading into
   unrelated projects. Use `holdback prune` to drop retired or aged entries, or `holdback reset --force` to clear the
   file. Proxy mode saves nothing.
+- MCP tools get the real values, because most of them act outside the conversation. Some pass their input to a
+  model: in the Claude desktop app, the tools that start or message another session send their prompt, real values
+  included, to the provider as that session's first message.
 - If the `holdback` command is missing, out of date or cannot start, tool calls are denied until that is fixed.
 
 `bench/check_hooks.py` records every request a hook-mode session sends. With Claude Code 2.1.311 on Haiku 5.5 and
-Sonnet 5.5 (`--desktop`), no planted value was in any tool-loop or resumed request, the files the agent wrote held
-the real values, and terminal `UserPromptSubmit` blocked a pasted secret with zero upstream requests.
+Sonnet 5.5 (Sonnet also with `--desktop`), no planted value was in any tool-loop, subagent or resumed request, and
+the files the agent and its subagent wrote held the real values. `UserPromptSubmit` blocked the prompt with a
+pasted secret, but in each run one background request had already sent it to the provider.
 
 ## Codex
 
@@ -276,7 +283,9 @@ Locking records a file hash so a later audit can detect edits to the approved ve
 - **Fail closed:** if holdback cannot redact a request, it does not send it.
 - **Thinking blocks** pass through untouched, because providers sign them.
 
-`holdback status` and <http://127.0.0.1:8787/_holdback> show how many values of each type were replaced. The
+`holdback status` and the page at `http://127.0.0.1:8787/_holdback` show how many values of each type were
+replaced. Type the page's address into the browser: holdback refuses requests from another site's page, links
+included. The
 original values stay in memory and never appear there. Hook mode is the exception: it saves them to a file.
 
 `holdback review` prints each replaced value with its placeholder, how often it was replaced and the text around

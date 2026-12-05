@@ -3,10 +3,10 @@
 use crate::oversight::{config, git, ledger, steer, trace};
 use anyhow::{Context, Result, bail};
 use axum::{
-    Router,
-    body::Bytes,
+    Json, Router,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
+    middleware,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -23,11 +23,6 @@ struct WatchState {
     explicit_repo: bool,
     pinned_session: Option<PathBuf>,
     coverage_path: Option<PathBuf>,
-}
-
-fn local(headers: &HeaderMap) -> bool {
-    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
-    host.starts_with("127.0.0.1:") || host.starts_with("localhost:") || host == "127.0.0.1" || host == "localhost"
 }
 
 fn allowed_session(st: &WatchState, candidate: &Path) -> bool {
@@ -111,10 +106,7 @@ async fn index_html() -> Html<&'static str> {
     Html(EMBEDDED_UI)
 }
 
-async fn api_sessions(State(st): State<Arc<WatchState>>, headers: HeaderMap) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn api_sessions(State(st): State<Arc<WatchState>>) -> Response {
     let repo = git::RepoContext::discover(&st.default_repo);
     let mut list: Vec<Value> = trace::list_sessions(&repo.root)
         .into_iter()
@@ -156,14 +148,7 @@ async fn api_sessions(State(st): State<Arc<WatchState>>, headers: HeaderMap) -> 
     .into_response()
 }
 
-async fn api_audit(
-    State(st): State<Arc<WatchState>>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+async fn api_audit(State(st): State<Arc<WatchState>>, Query(q): Query<HashMap<String, String>>) -> Response {
     let req_session = q.get("session").map(String::as_str);
     match resolve_session_and_repo(&st, req_session)
         .and_then(|(parsed, repo, cfg)| build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref()))
@@ -173,13 +158,7 @@ async fn api_audit(
     }
 }
 
-async fn api_lock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
+async fn api_lock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
     let id = req["id"].as_str().unwrap_or("").trim();
     let note = req["note"].as_str().unwrap_or("").trim();
     let files: Vec<String> = req["files"]
@@ -201,13 +180,7 @@ async fn api_lock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: B
     }
 }
 
-async fn api_unlock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
+async fn api_unlock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
     let id = req["id"].as_str().unwrap_or("").trim();
     if id.is_empty() {
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "id is required"}))).into_response();
@@ -222,13 +195,7 @@ async fn api_unlock(State(st): State<Arc<WatchState>>, headers: HeaderMap, body:
     }
 }
 
-async fn api_steer(State(st): State<Arc<WatchState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !local(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
+async fn api_steer(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
     let req_session = req["session"].as_str();
     let rejections: Vec<String> = req["rejections"]
         .as_array()
@@ -266,6 +233,7 @@ pub fn router(
         .route("/api/lock", post(api_lock))
         .route("/api/unlock", post(api_unlock))
         .route("/api/steer", post(api_steer))
+        .layer(middleware::from_fn(crate::server::local_only))
         .with_state(state)
 }
 
@@ -320,12 +288,16 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[tokio::test]
-    async fn watch_api_serves_audit_lock_and_steer() {
+    /// A repository with one source file and a Claude Code transcript that edits it, in a folder of its own: tests
+    /// run in parallel, and the clock alone can give two of them the same name. Returns the root and the transcript.
+    fn fixture() -> (PathBuf, PathBuf) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("hb-watch-test-{}-{nanos}", std::process::id()));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("hb-watch-test-{}-{nanos}-{n}", std::process::id()));
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/app.py"), "def run():\n    return 1\n").unwrap();
@@ -345,12 +317,108 @@ mod tests {
             ]}}),
         ];
         std::fs::write(&trace_path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        (root, trace_path)
+    }
 
+    /// The workbench for `fixture()` on a free port; returns its address.
+    async fn serve(root: PathBuf, trace_path: PathBuf) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(root.clone(), true, Some(trace_path), None)).await;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(root, true, Some(trace_path), None)).await;
         });
+        addr
+    }
+
+    #[tokio::test]
+    async fn every_route_refuses_what_a_web_page_can_send() {
+        let (root, trace_path) = fixture();
+        let addr = serve(root.clone(), trace_path).await;
+        let client = reqwest::Client::new();
+        let routes = [("GET", "/"), ("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/lock"), ("POST", "/api/unlock"), ("POST", "/api/steer")];
+        let foreign = [
+            ("host", "evil.example:9"),
+            ("origin", "https://evil.example"),
+            ("origin", "null"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ];
+        for (method, path) in routes {
+            for (name, value) in foreign {
+                let resp = client
+                    .request(method.parse().unwrap(), format!("http://{addr}{path}"))
+                    .header(name, value)
+                    .header("content-type", "application/json")
+                    .body(json!({"id": "core:src", "files": ["src/app.py"], "rejections": ["x"]}).to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
+            }
+        }
+        let own = client
+            .get(format!("http://{addr}/api/sessions"))
+            .header("origin", format!("http://{addr}"))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A POST that any web page can send with a form or `fetch`: from another origin, with a simple content type.
+    async fn cross_site_post(addr: std::net::SocketAddr, path: &str, body: Value) -> StatusCode {
+        reqwest::Client::new()
+            .post(format!("http://{addr}{path}"))
+            .header("origin", "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .header("content-type", "text/plain")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn lock_ids(root: &Path) -> Vec<String> {
+        steer::load_locks(&git::RepoContext::discover(root)).into_iter().map(|l| l.id).collect()
+    }
+
+    #[tokio::test]
+    async fn cross_site_lock_adds_no_lock() {
+        let (root, trace_path) = fixture();
+        let addr = serve(root.clone(), trace_path).await;
+        let status = cross_site_post(addr, "/api/lock", json!({"id": "core:src", "files": ["src/app.py"]})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(lock_ids(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cross_site_unlock_keeps_the_lock() {
+        let (root, trace_path) = fixture();
+        steer::lock_files(&git::RepoContext::discover(&root), "core:src", &["src/app.py".to_string()], "checked").unwrap();
+        let addr = serve(root.clone(), trace_path).await;
+        let status = cross_site_post(addr, "/api/unlock", json!({"id": "core:src"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(lock_ids(&root), ["core:src"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cross_site_steer_is_refused() {
+        let (root, trace_path) = fixture();
+        let addr = serve(root.clone(), trace_path).await;
+        let status = cross_site_post(addr, "/api/steer", json!({"rejections": ["Re-run pytest"]})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn watch_api_serves_audit_lock_and_steer() {
+        let (root, trace_path) = fixture();
+        let addr = serve(root.clone(), trace_path).await;
 
         let client = reqwest::Client::new();
         let raw = client.get(format!("http://{addr}/api/audit")).send().await.unwrap().bytes().await.unwrap();
@@ -384,7 +452,6 @@ mod tests {
         let pkt = steered["packet"].as_str().unwrap();
         assert!(pkt.contains("Locked verified units"));
         assert!(pkt.contains("A3_STALE_TEST_CLAIM"));
-
-        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,8 +1,10 @@
 //! Where private text lives in each wire protocol, and how values go back into responses and streams.
 //!
-//! Requests: every string is redacted unless it sits under a structural key, so a field an agent starts
-//! using tomorrow is redacted by default instead of leaking. Thinking blocks are never touched in either
-//! direction because providers sign them.
+//! Requests: every string is redacted unless it sits under a structural key of a protocol object, so a field an
+//! agent starts using tomorrow is redacted by default instead of leaking. Inside a tool's arguments the keys are
+//! the tool's own, and every string is redacted except binary media. A tool's result is made of protocol blocks
+//! whose `type` and `cache_control` must stay as they are. Thinking blocks are never touched in either direction
+//! because providers sign them.
 use crate::vault::{StreamRestorer, Vault};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -90,13 +92,20 @@ fn proxy_session(kind: Kind, m: &Map<String, Value>) -> String {
     format!("proxy:{}:{:016x}", kind.name(), h.finish())
 }
 
-fn walk(v: Value, vault: &mut Vault, key: Option<&str>, session: &str, slot: Option<&str>, allow_cached: bool) -> Result<Value> {
+/// The key of a protocol object that holds a tool's arguments. `arguments`, in every protocol, is one too.
+fn payload_key(m: &Map<String, Value>) -> Option<&'static str> {
+    matches!(type_of(m), "tool_use" | "server_tool_use" | "mcp_tool_use").then_some("input")
+}
+
+/// Redacts one value of a request. `payload` is true inside a tool's arguments, where `SKIP_KEY` and `SIGNED` do
+/// not apply because the keys and types there are the tool's own.
+fn walk(v: Value, vault: &mut Vault, key: Option<&str>, payload: bool, session: &str, slot: Option<&str>, allow_cached: bool) -> Result<Value> {
     Ok(match v {
         Value::String(s) => {
             if key == Some("arguments")
                 && let Ok(parsed) = serde_json::from_str::<Value>(&s)
             {
-                return Ok(Value::String(serde_json::to_string(&walk(parsed, vault, None, session, slot, allow_cached)?)?));
+                return Ok(Value::String(serde_json::to_string(&walk(parsed, vault, None, true, session, slot, allow_cached)?)?));
             }
             Value::String(vault.redact_proxy(&s, session, slot, allow_cached)?)
         }
@@ -105,23 +114,25 @@ fn walk(v: Value, vault: &mut Vault, key: Option<&str>, session: &str, slot: Opt
                 .enumerate()
                 .map(|(i, x)| {
                     let child = slot.map(|p| format!("{p}[{i}]"));
-                    walk(x, vault, None, session, child.as_deref(), allow_cached)
+                    walk(x, vault, None, payload, session, child.as_deref(), allow_cached)
                 })
                 .collect::<Result<_>>()?,
         ),
         Value::Object(m) => {
-            if SIGNED.contains(&type_of(&m)) {
+            if !payload && SIGNED.contains(&type_of(&m)) {
                 return Ok(Value::Object(m));
             }
             let media = is_media_object(&m);
+            let inner = if payload { None } else { payload_key(&m) };
             let mut out = Map::new();
             for (k, x) in m {
                 let skip_media_field = media && matches!(k.as_str(), "data" | "file_data" | "source");
-                let x = if SKIP_KEY.contains(&k.as_str()) || skip_media_field {
+                let x = if (!payload && SKIP_KEY.contains(&k.as_str())) || skip_media_field {
                     x
                 } else {
                     let child = slot.map(|p| format!("{p}.{k}"));
-                    walk(x, vault, Some(&k), session, child.as_deref(), allow_cached)?
+                    let payload = payload || inner == Some(k.as_str()) || k == "arguments";
+                    walk(x, vault, Some(&k), payload, session, child.as_deref(), allow_cached)?
                 };
                 out.insert(k, x);
             }
@@ -160,7 +171,7 @@ fn add_note(kind: Kind, body: &mut Map<String, Value>) {
 }
 
 pub fn redact_request(kind: Kind, body: Value, vault: &mut Vault) -> Result<Value> {
-    let Value::Object(m) = body else { return walk(body, vault, None, "", None, false) };
+    let Value::Object(m) = body else { return walk(body, vault, None, false, "", None, false) };
     let session = proxy_session(kind, &m);
     let history_key = if kind == Kind::Responses { "input" } else { "messages" };
     let mut out = Map::new();
@@ -177,14 +188,14 @@ pub fn redact_request(kind: Kind, body: Value, vault: &mut Vault) -> Result<Valu
                         let slot = format!("{k}[{i}]");
                         // earlier turns reuse their previously sent redaction to keep prompt-cache prefixes byte-identical;
                         // the newest turn always redacts fresh with every value learned so far in this session
-                        walk(item, vault, None, &session, Some(&slot), i < last)
+                        walk(item, vault, None, false, &session, Some(&slot), i < last)
                     })
                     .collect::<Result<_>>()?,
             )
         } else if matches!(k.as_str(), "system" | "instructions") {
-            walk(v, vault, Some(&k), &session, Some(&k), true)?
+            walk(v, vault, Some(&k), false, &session, Some(&k), true)?
         } else {
-            walk(v, vault, Some(&k), &session, None, false)?
+            walk(v, vault, Some(&k), false, &session, None, false)?
         };
         out.insert(k, v);
     }
@@ -368,7 +379,87 @@ mod tests {
     use super::{Kind, redact_request};
     use crate::models::DISTILLED;
     use crate::vault::Vault;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    const PERSON: &str = "Maria Gonzalez";
+    const EMAIL: &str = "maria.gonzalez@gmail.com";
+
+    /// A tool's arguments that hold the person and the email under key names that protocol objects also use.
+    fn arguments() -> Value {
+        json!({"name": PERSON, "id": EMAIL, "status": PERSON, "type": EMAIL, "role": PERSON})
+    }
+
+    /// Redacts a request whose first message holds both values and whose later items call a tool with them.
+    fn redact(kind: Kind, body: Value) -> Value {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let out = redact_request(kind, body, &mut vault).unwrap();
+        let text = out.to_string();
+        assert!(!text.contains(PERSON) && !text.contains(EMAIL), "a value reached the redacted body: {text}");
+        out
+    }
+
+    fn first_message() -> Value {
+        json!({"role": "user", "content": format!("Contact {PERSON} at {EMAIL} about the refund.")})
+    }
+
+    #[test]
+    fn redacts_protocol_key_names_inside_anthropic_tool_calls() {
+        let out = redact(Kind::Anthropic, json!({"model": "m", "messages": [
+            first_message(),
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "update_contact", "input": arguments()}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": [{"type": "text", "text": format!("Updated {PERSON}")}]}]},
+        ]}));
+        let call = &out["messages"][1]["content"][0];
+        assert_eq!((&call["type"], &call["id"], &call["name"]), (&json!("tool_use"), &json!("toolu_01"), &json!("update_contact")));
+        assert_eq!(out["messages"][2]["content"][0]["tool_use_id"], "toolu_01");
+    }
+
+    #[test]
+    fn redacts_protocol_key_names_inside_chat_tool_calls() {
+        let out = redact(Kind::Chat, json!({"model": "m", "messages": [
+            first_message(),
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "call_01", "type": "function",
+                "function": {"name": "update_contact", "arguments": arguments().to_string()}}]},
+            {"role": "tool", "tool_call_id": "call_01", "content": format!("Updated {PERSON}")},
+        ]}));
+        // the placeholder note is the first message
+        let call = &out["messages"][2]["tool_calls"][0];
+        assert_eq!((&call["type"], &call["id"], &call["function"]["name"]), (&json!("function"), &json!("call_01"), &json!("update_contact")));
+        assert_eq!(out["messages"][3]["tool_call_id"], "call_01");
+    }
+
+    #[test]
+    fn redacts_protocol_key_names_inside_responses_tool_calls() {
+        let out = redact(Kind::Responses, json!({"model": "m", "input": [
+            first_message(),
+            {"type": "function_call", "id": "fc_01", "call_id": "call_01", "name": "update_contact", "arguments": arguments().to_string(), "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_01", "output": format!("Updated {PERSON}")},
+        ]}));
+        let call = &out["input"][1];
+        assert_eq!((&call["type"], &call["id"], &call["name"], &call["status"]), (&json!("function_call"), &json!("fc_01"), &json!("update_contact"), &json!("completed")));
+        assert_eq!(out["input"][2]["call_id"], "call_01");
+    }
+
+    /// A tool's result is made of protocol blocks. Their `type` and `cache_control` stay as they are even when the
+    /// vault holds the same words as values, as it can after a wrong replacement, while their text is redacted.
+    #[test]
+    fn keeps_the_protocol_fields_of_tool_results() {
+        let dir = std::env::temp_dir().join(format!("hb-tool-result-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lists.json"), r#"{"replace": ["text", "ephemeral"]}"#).unwrap();
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), dir.join("lists.json"), &dir.join("values.json")).unwrap();
+        let out = redact_request(Kind::Anthropic, json!({"model": "m", "messages": [
+            first_message(),
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "read_note", "input": {"path": "notes.md"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+                {"type": "text", "text": format!("Note from {PERSON}"), "cache_control": {"type": "ephemeral"}}]}]},
+        ]}), &mut vault)
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = &out["messages"][2]["content"][0]["content"][0];
+        assert_eq!((&block["type"], &block["cache_control"]["type"]), (&json!("text"), &json!("ephemeral")), "{out}");
+        assert!(!block["text"].as_str().unwrap().contains(PERSON), "{out}");
+    }
 
     /// Resent history messages stay byte-identical across turns (keeping prompt caching intact) even when a later
     /// turn learns a new value that appeared undetected earlier, while the new turn still redacts it and concurrent
