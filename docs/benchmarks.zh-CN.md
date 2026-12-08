@@ -162,4 +162,4 @@ uv run python bench/oversight_eval.py
 
 在构建 `c8d6266` 上，另一次审计覆盖三个公开仓库的 21 个 agent 会话，每个客户端各 7 个。Claude Code 的 5 条告警中有 2 条属实（40%），Codex 的 4 条中有 2 条属实（50%），OpenCode 没有告警，无法计算精准率。合计 9 条告警中有 4 条属实（44.4%）。其中 3 条误报分别把静态检查、局部测试和变异对照的结果当成了全量测试的结论。[逐条判定见审查报告](report-oversight.md#field-audit-on-public-repositories)。
 
-修复告警范围判定后（`f21f042`），在同一批 21 个会话上复测，保留的 4 条告警均已确认为真。Claude Code 为 2/2，Codex 为 2/2，OpenCode 仍无告警。之前的 5 条误报全部消失。合成基准仍检出 36/36 个缺陷用例，对 12 个干净对照中的 3 个发出告警。[复测条件](report-oversight.md#replay-after-the-scope-fixes)。
+在 `cca7c19` 上复测同一批 21 个会话，修复告警范围判定后保留的 4 条告警均已确认为真。Claude Code 为 2/2，Codex 为 2/2，OpenCode 仍无告警。之前的 5 条误报全部消失。合成基准仍检出 36/36 个缺陷用例，对 12 个干净对照中的 3 个发出告警。[复测条件](report-oversight.md#replay-after-the-scope-fixes)。

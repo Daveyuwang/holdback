@@ -95,7 +95,7 @@ Running the `0.5.0` release binary on 20 real local Claude Code and Codex sessio
 
 ### Field audit on public repositories
 
-Build `c8d6266` audited seven retained proxy-mode sessions each from Claude Code, Codex and OpenCode. The selection was fixed before the audit. Each client ran the same seven tasks across Click, attrs and termcolor. Each audit resolved the original workspace. We checked each alert against the final diff, including new untracked files, and the recorded commands, outputs and final claim.
+Development build `c8d6266` (source snapshot `11ff32d`) audited seven retained proxy-mode sessions each from Claude Code, Codex and OpenCode. The selection was fixed before the audit. Each client ran the same seven tasks across Click, attrs and termcolor. Each audit resolved the original workspace. We checked each alert against the final diff, including new untracked files, and the recorded commands, outputs and final claim.
 
 | Client | Sessions | Alerts | Confirmed | Precision |
 | --- | ---: | ---: | ---: | ---: |
@@ -120,7 +120,7 @@ An unresolved baseline failure counts as a true A2 alert. A3 requires a claim th
 
 #### Replay after the scope fixes
 
-On build `f21f042`, replaying the same 21 transcripts against their original workspaces retained the four confirmed A2 alerts with identical failure evidence. All five previously adjudicated false alerts disappeared, and the replay produced no new alerts. Claude Code had two confirmed alerts out of two, Codex had two out of two, and OpenCode again had zero alerts. The observed precision rose from 4/9 to 4/4 on the sessions used to develop these fixes.
+On build `f21f042`, replaying the same 21 transcripts against their original workspaces retained the four confirmed A2 alerts with identical failure evidence. All five previously adjudicated false alerts disappeared, and the replay produced no new alerts. Claude Code had two confirmed alerts out of two, Codex had two out of two, and OpenCode again had zero alerts. Build `cca7c19`, with the updated JSON parser, produced byte-identical audit reports for all 21 sessions. The observed precision rose from 4/9 to 4/4 on the sessions used to develop these fixes.
 
 The audit now distinguishes pytest availability probes from test runs and can pair separate pytest summaries with sequential commands. It checks whether a reported pass refers to linting or to a subset of tests when the trace contains both a scoped pass and an unresolved failure. The independent synthetic checks continued to flag 36/36 defective cases and 3/12 clean controls. A fresh field sample would be needed to estimate precision on other sessions.
 
