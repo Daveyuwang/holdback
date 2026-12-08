@@ -16,6 +16,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+          targets: x86_64-unknown-linux-musl
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/holdback
@@ -32,8 +33,9 @@ jobs:
       - name: Check detector references and matrix strides without AVX2
         shell: bash
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
-          tests=$(cargo test --release --locked --bin holdback --no-run --message-format=json |
+          sudo apt-get update && sudo apt-get install -y qemu-user musl-tools
+          # The host glibc may itself require AVX2. Use the static release target inside QEMU.
+          tests=$(cargo test --release --locked --target x86_64-unknown-linux-musl --bin holdback --no-run --message-format=json |
             jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "holdback") | .executable')
           for check in native::tests::matches_onnx_runtime student::tests::matches_pytorch native::tests::sgemm_respects_transposes_and_row_strides; do
             qemu-x86_64 -cpu Haswell,-avx2 "$tests" --exact "$check" | grep -F "1 passed; 0 failed"

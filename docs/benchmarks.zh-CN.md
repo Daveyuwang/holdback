@@ -99,7 +99,7 @@ uv run python bench/task_eval.py --runs 1
 
 沿用开发轮的来源核验、双模型判定和区间算法。两种模式都未达到每种 200 个已判定非植入值的验收样本量。在已完成的会话中，两种模式的两项误判率均高于 5% 的目标，未定比例也均高于 10%。[仓库提交、各仓库会话数和构建哈希](../bench/session-heldout-shortened.json)
 
-Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮实测时的 Rust 源码、Claude Code 插件和网页工作台。两轮实测使用的 `serde_json` 版本都是 1.0.154，当前 0.7.0 候选版本使用 1.0.157。采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
+Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮实测时的 Rust 源码、Claude Code 插件和网页工作台。两轮实测使用的 `serde_json` 版本都是 1.0.154，0.7.0 发布版使用 1.0.157。采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
 
 在 Linux x86-64 上，进入开发轮源码的 `rust/holdback` 目录，运行 `cargo build --locked --release`。将 `HB_LINUX_BINARY` 设为生成的可执行文件路径，将 `HB_FIELD_ROOT` 设为主目录和临时目录之外的新目录。回到含 `bench/` 的项目工作区运行下面的命令。采集需要 Docker、固定版本的蒸馏模型缓存，以及 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。含敏感内容的中间记录保存在指定目录。
 

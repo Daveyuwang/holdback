@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0
 
 - Updated `serde_json` to 1.0.157 to fix two JSON deserialization advisories. [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
 
@@ -13,6 +13,7 @@
 - Hook tool calls fail closed while the detector starts or if the hook cannot authenticate, the hook and server are incompatible, or the tool deadline expires. Typed prompts can be sent unchecked when the local process fails to answer within 25 seconds. Local CLI, hook and plugin startup checks connect directly to the local service even when an HTTP proxy is configured. The installer restarts a running background service when it replaces the executable that service uses.
 - The proxy accepts the three supported protocols and a short list of bodyless routes. The public status shows the running version and detector. Replacement totals, route counts and recent requests require the server secret. Connection diagnostics name the upstream without exposing its address.
 - An invalid or unreadable correction policy stops forwarding and tool calls until repaired. Concurrent corrections preserve each other's edits. One server owns a state directory, and importing a saved map preserves live placeholder bindings. Previously shared sightings logs move to private files. New masked output also masks Unicode digits and symbols.
+- The shortened held-out study of the pre-release precision rules found 97 wrong saves among 115 judged non-planted values in proxy mode and 15 among 24 in hook mode. Both modes fell short of the 200-value acceptance minimum and exceeded the 5% error target. [Measurement conditions and weighted rates](docs/benchmarks.md#replacement-errors-across-public-repositories)
 - The user guide records the 1.x stability commitments for privacy commands, saved formats and proxy routes. The session review workbench is a preview.
 
 ## 0.6.2
