@@ -2,6 +2,8 @@
 
 ## 0.7.0 (unreleased)
 
+- Updated `serde_json` to 1.0.157 to fix two JSON deserialization advisories. [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
+
 - Linux x86-64 inference uses portable matrix multiplication when the CPU advertises FMA but lacks other instructions the optimized kernel requires.
 
 - Proxy replies restore only placeholders written into the request that produced them. Hook mode grants restoration per session. On upgrade, saved entries from 0.6.x proxy requests are removed. Hook entries with a session restore there, and entries without a session grant no access until handed out again.
