@@ -278,12 +278,12 @@ Unicode 数字变为 `9`，非 ASCII 字母变为 `文`，其他非 ASCII 符号
 
 | 客户端 | 代理模式 | 钩子模式 | 测试过的版本 |
 | --- | --- | --- | --- |
-| Claude Code | 在终端里用 `holdback run claude` 或 `holdback init --proxy`。Claude 桌面应用会设置自己的 API 地址，不能走代理 | 装插件并设置 `HOLDBACK_HOOKS=1`，桌面应用和终端都能用 | 2.1.311（本地回环、已登录代理文件任务和钩子检查，2026-12-06） |
-| Codex | 用 API 密钥，ChatGPT 登录不行 | 不支持：Codex 的钩子不能改写工具输出 | 尚未记录 |
-| OpenCode | 支持 | 不支持 | 尚未记录 |
-| DeepSeek Harness（`dsh`） | 用 API 密钥，DeepSeek 账号登录不行 | 不支持 | 尚未记录 |
+| Claude Code | 在终端里用 `holdback run claude` 或 `holdback init --proxy`。Claude 桌面应用会设置自己的 API 地址，不能走代理 | 装插件并设置 `HOLDBACK_HOOKS=1`，桌面应用和终端都能用 | 2.1.337（代理模式，2026-12-07）。2.1.311（本地回环、已登录代理文件任务和钩子检查，2026-12-06） |
+| Codex | 用 API 密钥，ChatGPT 登录不行 | 不支持：Codex 的钩子不能改写工具输出 | 0.174.0（2026-12-07） |
+| OpenCode | 支持 | 不支持 | 2.4.5（2026-12-07） |
+| DeepSeek Harness（`dsh`） | 用 API 密钥，DeepSeek 账号登录不行 | 不支持 | 0.2.2-rc.5（2026-12-07） |
 
-只完成部分检查时，表中注明本次构建的实测范围。完整发布验收包括 `bench/check_harnesses.py`、连接真实服务商的 `bench/check_agents.py` 和钩子模式的 `bench/check_hooks.py`。全客户端的真实服务商检查仍待完成。`holdback init` 会把 Antigravity 标为不支持。
+在 Linux x86-64 上，构建 `cca7c19` 使用表中 12 月 7 日实测的四个客户端版本，通过了九种本地回环代理配置。四个客户端还分别通过真实服务商生成了欢迎文件，并修正了数据库端口。Claude Code 使用 Anthropic，Codex 使用百炼的 Qwen，OpenCode 和 dsh 使用 DeepSeek。完整发布验收包括 `bench/check_harnesses.py`、连接真实服务商的 `bench/check_agents.py` 和钩子模式的 `bench/check_hooks.py`。全客户端的真实服务商检查仍待完成。`holdback init` 会把 Antigravity 标为不支持。
 表外的客户端只要使用下面某种协议，就能通过接口地址走代理模式，见[其他客户端](#其他客户端)。
 
 holdback 对三种 HTTP 协议做脱敏，普通 JSON 回复和流式回复都包括在内：Anthropic Messages、OpenAI Chat

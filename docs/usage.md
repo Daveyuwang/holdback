@@ -405,12 +405,14 @@ Windows is not supported. A [source build](#build-from-source) needs Rust 1.88 o
 
 | Client | Proxy mode | Hook mode | Tested version |
 | --- | --- | --- | --- |
-| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06) |
-| Codex | With an API key, not with ChatGPT sign-in | No: Codex hooks cannot change tool output | Not yet recorded |
-| OpenCode | Yes | No | Not yet recorded |
-| DeepSeek Harness (`dsh`) | With an API key, not with DeepSeek account sign-in | No | Not yet recorded |
+| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.337 (proxy, 2026-12-07). 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06) |
+| Codex | With an API key, not with ChatGPT sign-in | No: Codex hooks cannot change tool output | 0.174.0 (2026-12-07) |
+| OpenCode | Yes | No | 2.4.5 (2026-12-07) |
+| DeepSeek Harness (`dsh`) | With an API key, not with DeepSeek account sign-in | No | 0.2.2-rc.5 (2026-12-07) |
 
-The table names the checks run on this build when coverage is partial. Full release coverage requires
+On Linux x86-64, build `cca7c19` passed nine loopback proxy configurations with the four client versions tested on December 7.
+Each client also generated a welcome file and corrected a database port through its live provider. Claude Code used Anthropic,
+Codex used Qwen on Bailian, and OpenCode and dsh used DeepSeek. Full release coverage requires
 `bench/check_harnesses.py`, the live `bench/check_agents.py` suite and, for hook mode, `bench/check_hooks.py`.
 The full live matrix is still pending. `holdback init`
 reports Antigravity as unsupported. A client that is not in the table works in proxy mode through its base URL if
