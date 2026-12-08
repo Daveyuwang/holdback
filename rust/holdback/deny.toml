@@ -1,0 +1,22 @@
+# CI runs `cargo deny check` with this file. It fails on a known advisory, on a license that is not allowed below,
+# and on a crate that does not come from crates.io.
+
+[licenses]
+# The licenses that the dependency tree uses, all permissive. A crate under any other license fails the check
+# until someone reviews it and allows it here.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+exceptions = [
+    # Mozilla's root certificates under CDLA-Permissive-2.0, a permissive license for data. Only the wasm32 build
+    # of rustls-platform-verifier uses this crate, so no holdback binary contains it, but the check covers every
+    # target.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+]
+
+[bans]
+# Two versions of one crate cost build time, not safety, so they stay out of the log.
+multiple-versions = "allow"
+
+[sources]
+# A git or other-registry dependency fails the check until someone reviews it and allows it here.
+unknown-registry = "deny"
+unknown-git = "deny"
