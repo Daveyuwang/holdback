@@ -101,7 +101,7 @@ docstring has the exact command.
 
 ### Replacement errors across public repositories
 
-On `c8d6266`, proxy mode ran 84 sessions across seven repositories, 21 each with Claude Code, Codex, OpenCode and dsh. Hook mode ran 129 Claude Code sessions across 43 repositories, including the same seven. Each mode kept one map across its sessions. Tasks covered tests, documentation and a synthetic configuration edit. These development data informed subsequent rule changes. The separate held-out measurement on the fixed build, `27914e0`, is in progress.
+On `c8d6266`, proxy mode ran 84 sessions across seven repositories, 21 each with Claude Code, Codex, OpenCode and dsh. Hook mode ran 129 Claude Code sessions across 43 repositories, including the same seven. Each mode kept one map across its sessions. Tasks covered tests, documentation and a synthetic configuration edit. These development data informed subsequent rule changes.
 
 | Mode and population | Wrong saved values | Wrong replacements | Undecided saved values |
 | --- | --- | --- | --- |
@@ -111,6 +111,19 @@ On `c8d6266`, proxy mode ran 84 sessions across seven repositories, 21 each with
 | Hook, including plants | 150/293 · 51.2% (45.5–56.9%) | 3,810/4,371 · 87.2% (86.1–88.1%) | 106/399 · 26.6% |
 
 Both error rates use values judged right or wrong. Parentheses give 95% Wilson intervals. Repeated replacements of one value are correlated, so the weighted interval is descriptive. Claude Sonnet 5.5 judged entries whose value and context could be traced to the public checkout or the synthetic fixtures. GPT-5.4 independently reviewed a seeded 20% sample of eligible entries per mode. Among non-planted entries, 1,495 in proxy mode and 78 in hook mode stayed local because their source could not be verified. Another 66 and 17 remained undecided after judging. The most frequent errors by replacement count were ordinary words in proxy mode (1,184) and file or package names in hook mode (2,372).
+
+**Held-out sample on the fixed build (2026-12-07)**
+
+Collection stopped before the first verdict to limit runtime. Build `27914e0` completed 75 proxy sessions and 18 hook sessions. Both modes covered tomli, packaging, ryu, tomli-w, indoc and priority. Proxy mode also completed three Claude Code sessions on once_cell. One Codex session was still running at the cutoff. Its values and replacements are excluded.
+
+| Mode and population | Wrong saved values | Wrong replacements | Undecided saved values |
+| --- | --- | --- | --- |
+| Proxy, excluding plants | 97/115 · 84.3% (76.6–89.9%) | 1,099/1,742 · 63.1% (60.8–65.3%) | 906/1,021 · 88.7% |
+| Proxy, including plants | 105/172 · 61.0% (53.6–68.0%) | 1,980/2,826 · 70.1% (68.3–71.7%) | 948/1,120 · 84.6% |
+| Hook, excluding plants | 15/24 · 62.5% (42.7–78.8%) | 97/123 · 78.9% (70.8–85.1%) | 20/44 · 45.5% |
+| Hook, including plants | 18/38 · 47.4% (32.5–62.7%) | 162/239 · 67.8% (61.6–73.4%) | 22/60 · 36.7% |
+
+The provenance checks, judge sampling and interval calculations follow the development round. Both modes finished below the acceptance minimum of 200 judged non-planted values per mode. Within this sample, both error rates exceeded the 5% targets and the undecided shares exceeded 10%. [Repository pins, session counts and build hash](../bench/session-heldout-shortened.json)
 
 Git commits `11ff32d` (development) and `7dbacfd` (held-out) preserve the Rust crate, Claude Code plugin and web workbench used in each measurement. Both snapshots use `serde_json` 1.0.154. The current 0.7.0 candidate uses 1.0.157. The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/session-development.json)
 

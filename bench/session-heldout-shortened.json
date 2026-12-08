@@ -1,0 +1,202 @@
+{
+  "round": "shortened held-out sample",
+  "date": "2026-12-07",
+  "revision": "27914e0f96ce25e2f963999507d996689ae9e6dc",
+  "source_commit": "7dbacfdcd3246397112ec136dbc0e7dffcfd62eb",
+  "binary_sha256": "6e63c0edef918fedd8c8cef60ed2c1c182410a05929c2a80d04b80ea26c0566f",
+  "detector_revision": "d4ff4ac2aa91d0214812a25af26303e17a69c890",
+  "client_image_id": "sha256:2ef57a8e09c6e91b058b2f22fb0caf294418dc1d66af5a6f665dc25f17110a41",
+  "clients": {
+    "claude": "2.1.337 (Claude Code)",
+    "codex": "codex-cli 0.174.0",
+    "opencode": "opencode v2.4.5",
+    "dsh": "0.2.2-rc.5"
+  },
+  "client_models": {
+    "claude": [
+      "anthropic",
+      "claude-haiku-5-5"
+    ],
+    "codex": [
+      "bailian",
+      "qwen3.8-flash"
+    ],
+    "opencode": [
+      "deepseek",
+      "deepseek/deepseek-flash"
+    ],
+    "dsh": [
+      "deepseek-anthropic",
+      "deepseek-flash"
+    ]
+  },
+  "judge_models": [
+    "claude-sonnet-5-5",
+    "gpt-5.4"
+  ],
+  "judge_seed": 17,
+  "cutoff": "Collection stopped before the first vote. All completed sessions were included. One interrupted proxy session was excluded.",
+  "required_judged_non_planted_per_mode": 200,
+  "full_round_accepted": false,
+  "observed_repositories": [
+    {
+      "repository": "hukkin/tomli",
+      "commit": "43a86ade8b795c6ef9b4ec53372a607cd1ed426f",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "pypa/packaging",
+      "commit": "1eb66ee0a5259a2f6ffb23735bf9a6757abc1e7b",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "dtolnay/ryu",
+      "commit": "75f9e707e77c89717ffb9c2a01fe2c28a016cc82",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "hukkin/tomli-w",
+      "commit": "1210bb6f5708a4dc084cc3deb4a3a3e3939f4d6d",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "dtolnay/indoc",
+      "commit": "0f9b19dd7f11135313465631026392d67bacd854",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "python-hyper/priority",
+      "commit": "532ace514de40ebf9a9c0a4418cbfb0e72c8f7a4",
+      "proxy": 12,
+      "hook": 3
+    },
+    {
+      "repository": "matklad/once_cell",
+      "commit": "80fe900b21f6d76c1a2ed74d3343e8a3a88c46d0",
+      "proxy": 3,
+      "hook": 0
+    }
+  ],
+  "modes": {
+    "proxy": {
+      "sessions": 75,
+      "sessions_by_client": {
+        "claude": 21,
+        "opencode": 18,
+        "codex": 18,
+        "dsh": 18
+      },
+      "populations": {
+        "all": {
+          "entries": {
+            "wrong": 105,
+            "total": 172,
+            "rate": 0.6104651162790697,
+            "wilson95": [
+              0.535934042960295,
+              0.6801695411745172
+            ]
+          },
+          "replacements": {
+            "wrong": 1980,
+            "total": 2826,
+            "rate": 0.7006369426751592,
+            "wilson95": [
+              0.6834882732286103,
+              0.7172408700563
+            ]
+          },
+          "unsure": 948,
+          "total_entries": 1120,
+          "unsure_replacements": 14631,
+          "pending": 0
+        },
+        "non_planted": {
+          "entries": {
+            "wrong": 97,
+            "total": 115,
+            "rate": 0.8434782608695652,
+            "wilson95": [
+              0.7661108636409549,
+              0.8986395267947175
+            ]
+          },
+          "replacements": {
+            "wrong": 1099,
+            "total": 1742,
+            "rate": 0.6308840413318025,
+            "wilson95": [
+              0.6079576793074406,
+              0.6532344013486739
+            ]
+          },
+          "unsure": 906,
+          "total_entries": 1021,
+          "unsure_replacements": 14413,
+          "pending": 0
+        }
+      }
+    },
+    "hook": {
+      "sessions": 18,
+      "sessions_by_client": {
+        "claude": 18
+      },
+      "populations": {
+        "all": {
+          "entries": {
+            "wrong": 18,
+            "total": 38,
+            "rate": 0.47368421052631576,
+            "wilson95": [
+              0.3247877880894159,
+              0.6274128925728913
+            ]
+          },
+          "replacements": {
+            "wrong": 162,
+            "total": 239,
+            "rate": 0.6778242677824268,
+            "wilson95": [
+              0.6161679929499686,
+              0.7338544084837231
+            ]
+          },
+          "unsure": 22,
+          "total_entries": 60,
+          "unsure_replacements": 45,
+          "pending": 0
+        },
+        "non_planted": {
+          "entries": {
+            "wrong": 15,
+            "total": 24,
+            "rate": 0.625,
+            "wilson95": [
+              0.42709619037907065,
+              0.7884086656636855
+            ]
+          },
+          "replacements": {
+            "wrong": 97,
+            "total": 123,
+            "rate": 0.7886178861788617,
+            "wilson95": [
+              0.7082862986066951,
+              0.8514669684602607
+            ]
+          },
+          "unsure": 20,
+          "total_entries": 44,
+          "unsure_replacements": 37,
+          "pending": 0
+        }
+      }
+    }
+  }
+}

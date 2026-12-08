@@ -59,6 +59,7 @@ For a terminal review, run `holdback audit`. You can also supply coverage, regis
 | --- | --- |
 | Privacy on developer output | On the held-out corpus, `student-v3` with rules leaked 0 of 42 planted values and made 2 false replacements per 100 KB. |
 | Credentials in source code | The same configuration missed 30.3% of labeled credentials on the public CredData sample and 20.8% on the separate held-out sample. |
+| Wrongly saved values in real sessions | In a shortened held-out run, 97/115 judged non-planted values were saved in error in proxy mode and 15/24 in hook mode. Both modes fell short of the 200-value acceptance sample. |
 | Session review | On 48 synthetic sessions, holdback flagged all 36 defective runs and raised alerts on 3 of 12 clean controls. |
 
 [Benchmark tables and commands](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Oversight report and real-session audit](docs/report-oversight.md)
