@@ -24,6 +24,14 @@ body:
         - Local detector trial (holdback spans)
     validations:
       required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Client and model
+      description: Give the client name and, if known, its version and model. For a local detector trial, enter “local CLI”.
+      placeholder: Claude Code 2.x with Sonnet 5.5
+    validations:
+      required: true
   - type: dropdown
     id: kind
     attributes:
@@ -37,8 +45,18 @@ body:
       label: Example
       description: >-
         A made-up text of the same shape that holdback leaves in place, and which part should be replaced. Say where
-        the text came from, such as a file the agent read or the output of a command. For a local trial,
-        include the `refined` array from your made-up example, even if it is empty (`[]`).
+        the text came from, such as a file the agent read or the output of a command.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: masked
+    attributes:
+      label: Masked result
+      description: >-
+        For a local trial, give the `refined` array from the made-up example. For a proxy or hook
+        session, give the matching lines from `holdback review --masked`. If it shows no matching
+        entry, enter “no matching entry”.
       render: text
     validations:
       required: true

@@ -1,0 +1,43 @@
+name: I tried holdback
+description: Record a trial using the version, client and result.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: holdback version
+      description: Run `holdback --version`, or give the release you tried to install.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Proxy (holdback run or holdback serve)
+        - Hook mode
+        - Local detector trial (holdback spans)
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Client
+      options:
+        - Claude Code
+        - Codex
+        - OpenCode
+        - DeepSeek Harness (dsh)
+        - Other client
+        - Local CLI only
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How did the trial go?
+      options:
+        - Completed the example or task
+        - Started but could not complete the example or task
+        - Could not start holdback
+    validations:
+      required: true

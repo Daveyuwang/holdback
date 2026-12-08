@@ -25,8 +25,11 @@ body:
   - type: input
     id: agent
     attributes:
-      label: Agent and model
+      label: Client and model
+      description: Give the client name and, if known, its version and model. For a local detector trial, enter “local CLI”.
       placeholder: Claude Code 2.x with Sonnet 5.5
+    validations:
+      required: true
   - type: textarea
     id: masked
     attributes:
