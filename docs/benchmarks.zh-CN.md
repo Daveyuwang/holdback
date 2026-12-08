@@ -86,9 +86,9 @@ uv run python bench/task_eval.py --runs 1
 
 两种误判率都只计入明确判对或判错的值。括号内是 95% Wilson 区间。同一值的多次替换相关，加权区间仅作描述。Claude Sonnet 5.5 判定值和上下文均可追溯到公开仓库或合成配置的条目。GPT-5.4 按固定种子独立复判每种模式约 20% 的可送判条目。排除植入值后，代理有 1,495 个条目、钩子有 78 个条目因来源无法核实而留在本地。另有 66 个和 17 个条目送判后仍无法确定。按替换次数计，代理误判最多的是普通词（1,184 次），钩子误判最多的是文件名或包名（2,372 次）。
 
-采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
+Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮实测时的 Rust 源码、Claude Code 插件和网页工作台。采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
 
-复现开发轮时，将 `HB_LINUX_BINARY` 设为从 `c8d6266` 构建的 Linux x86-64 可执行文件路径，将 `HB_FIELD_ROOT` 设为主目录和临时目录之外的新目录。采集需要 Docker、固定版本的蒸馏模型缓存，以及 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。含敏感内容的中间记录保存在指定目录。
+在 Linux x86-64 上，进入开发轮源码的 `rust/holdback` 目录，运行 `cargo build --locked --release`。将 `HB_LINUX_BINARY` 设为生成的可执行文件路径，将 `HB_FIELD_ROOT` 设为主目录和临时目录之外的新目录。回到含 `bench/` 的项目工作区运行下面的命令。采集需要 Docker、固定版本的蒸馏模型缓存，以及 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。含敏感内容的中间记录保存在指定目录。
 
 ```bash
 docker build --platform linux/amd64 -t holdback-field-development \
@@ -97,7 +97,7 @@ docker build --platform linux/amd64 -t holdback-field-development \
   - < bench/session-clients.Dockerfile
 
 uv run python bench/session_measure.py --round development \
-  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision c8d6266 \
+  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision 11ff32d \
   --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
   --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
 ```

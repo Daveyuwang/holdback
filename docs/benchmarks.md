@@ -112,9 +112,9 @@ On `c8d6266`, proxy mode ran 84 sessions across seven repositories, 21 each with
 
 Both error rates use values judged right or wrong. Parentheses give 95% Wilson intervals. Repeated replacements of one value are correlated, so the weighted interval is descriptive. Claude Sonnet 5.5 judged entries whose value and context could be traced to the public checkout or the synthetic fixtures. GPT-5.4 independently reviewed a seeded 20% sample of eligible entries per mode. Among non-planted entries, 1,495 in proxy mode and 78 in hook mode stayed local because their source could not be verified. Another 66 and 17 remained undecided after judging. The most frequent errors by replacement count were ordinary words in proxy mode (1,184) and file or package names in hook mode (2,372).
 
-The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/session-development.json)
+Git commits `11ff32d` (development) and `7dbacfd` (held-out) preserve the Rust crate, Claude Code plugin and web workbench used in each measurement. The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/session-development.json)
 
-To repeat the development procedure, set `HB_LINUX_BINARY` to the Linux x86-64 holdback binary built from `c8d6266` and `HB_FIELD_ROOT` to a new directory outside your home and temporary directories. The runner requires Docker, the pinned distilled model cache, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `BAILIAN_API_KEY` and `BAILIAN_BASE_URL`. It retains sensitive intermediate records in the chosen directory.
+On Linux x86-64, build the development snapshot with `cargo build --locked --release` in `rust/holdback`. Set `HB_LINUX_BINARY` to the resulting executable and `HB_FIELD_ROOT` to a new directory outside your home and temporary directories. Run the commands below from the checkout that contains `bench/`. The runner requires Docker, the pinned distilled model cache, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `BAILIAN_API_KEY` and `BAILIAN_BASE_URL`. It retains sensitive intermediate records in the chosen directory.
 
 ```bash
 docker build --platform linux/amd64 -t holdback-field-development \
@@ -123,7 +123,7 @@ docker build --platform linux/amd64 -t holdback-field-development \
   - < bench/session-clients.Dockerfile
 
 uv run python bench/session_measure.py --round development \
-  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision c8d6266 \
+  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision 11ff32d \
   --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
   --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
 ```
