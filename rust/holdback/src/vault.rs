@@ -10,6 +10,7 @@ use fancy_regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -27,8 +28,13 @@ const CACHE_LIMIT: usize = 4096;
 struct Seen {
     detected: usize, // times the detector or a rule found it
     total: usize,    // all replacements, including list and known-value matches
-    texts: usize,    // distinct texts in which the detector or a rule found it
+    evidence: HashMap<String, TextEvidence>, // distinct detector inputs per session
     context: String, // the text around its first sighting
+}
+
+enum TextEvidence {
+    First(u64),
+    Repeated,
 }
 
 /// The user's corrections, read from the file that `holdback keep` and `holdback replace` write.
@@ -237,17 +243,17 @@ impl Vault {
         rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context})).collect()
     }
 
-    /// The refined spans of `text`, and whether this text is new to the cache.
-    fn spans(&mut self, text: &str) -> Result<(Vec<Span>, bool)> {
+    /// The refined spans of `text`. Counting or evicting a cache entry does not change spread evidence.
+    fn spans(&mut self, text: &str) -> Result<Vec<Span>> {
         if let Some(hit) = self.cache.get(text) {
-            return Ok((hit.clone(), false));
+            return Ok(hit.clone());
         }
         let spans = refine(text, &detect_prose(&mut self.detector, text)?);
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
         self.cache.insert(text.to_string(), spans.clone());
-        Ok((spans, true))
+        Ok(spans)
     }
 
     fn activate(&mut self, session: &str, value: &str) {
@@ -522,7 +528,7 @@ impl Vault {
 
     /// How many private values `text` holds, without learning them. For text that cannot be redacted.
     pub fn count(&mut self, text: &str) -> Result<usize> {
-        Ok(self.spans(text)?.0.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count())
+        Ok(self.spans(text)?.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count())
     }
 
     /// How many high-confidence structural secrets `text` holds (not kept by the user), without learning them.
@@ -531,7 +537,7 @@ impl Vault {
     }
 
     /// Whether a known value is replaced where the detector did not find it.
-    fn spreads(&self, value: &str) -> bool {
+    fn spreads(&self, value: &str, session: &str) -> bool {
         if self.lists.replace.contains(value) {
             return true;
         }
@@ -551,7 +557,7 @@ impl Vault {
             || (ph.starts_with("[SECRET_") && chars >= 8 && !value.chars().all(|c| c.is_ascii_digit() || c == '.'))
             || (ph.starts_with("[ACCOUNT_NUMBER_") && chars >= 8)
             || (ph.starts_with("[PRIVATE_PHONE_") && value.chars().filter(|c| c.is_ascii_digit()).count() >= 7);
-        high_precision || self.seen.get(value).is_some_and(|s| s.texts >= 2)
+        high_precision || matches!(self.seen.get(value).and_then(|s| s.evidence.get(session)), Some(TextEvidence::Repeated))
     }
 
     /// Where the values the user always replaces occur in `text`, each widened over the detector's spans it
@@ -584,7 +590,9 @@ impl Vault {
     /// Placeholders already in the text are left alone. `log` notes each value that the saved map does not hold yet
     /// in `sightings.log`: hook mode is about to hand them out, which saves them.
     fn replacements_in(&mut self, text: &str, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
-        let (spans, new_text) = self.spans(text)?;
+        let spans = self.spans(text)?;
+        let session_key = session.unwrap_or("");
+        let text_id = self.cache.hasher().hash_one(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
         let mut logged = HashSet::new();
@@ -607,13 +615,15 @@ impl Vault {
             let ph = self.placeholder_in(value, &sp.label, session)?;
             let seen = self.seen.entry(value.to_string()).or_default();
             seen.detected += 1;
-            seen.texts += new_text as usize;
+            let evidence = seen.evidence.entry(session_key.to_owned()).or_insert(TextEvidence::First(text_id));
+            if matches!(evidence, TextEvidence::First(first) if *first != text_id) {
+                *evidence = TextEvidence::Repeated;
+            }
             out.push((sp.start, sp.end, ph));
         }
-        let session_key = session.unwrap_or("");
         if let Some(known) = self.active.get(session_key) {
             for value in known {
-                if !text.contains(value.as_str()) || !self.spreads(value) {
+                if !text.contains(value.as_str()) || !self.spreads(value, session_key) {
                     continue;
                 }
                 for at in whole_matches(text, value) {
@@ -1404,6 +1414,26 @@ mod tests {
             assert_eq!(row["matched"], matched);
             assert!(row["context"].as_str().unwrap().contains(&format!("«{value}»")));
         }
+    }
+
+    #[test]
+    fn ambiguous_spread_needs_distinct_texts_in_the_same_session() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let value = "Bench";
+        let seed = "Contact: Bench. The owner is Bench.";
+        let other = "Author: Bench";
+        let plain = "Select mode Bench to retry.";
+        vault.count(seed).unwrap();
+        assert!(!vault.redact_in(seed, Some("one")).unwrap().contains(value));
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        vault.cache.clear();
+        vault.redact_in(seed, Some("one")).unwrap();
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        vault.redact_in(other, Some("two")).unwrap();
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        assert_eq!(vault.redact_in(plain, Some("two")).unwrap(), plain);
+        vault.redact_in(other, Some("one")).unwrap();
+        assert!(!vault.redact_in(plain, Some("one")).unwrap().contains(value));
     }
 
     /// Values learned in one hook session spread only inside that session (and survive a restart for it). Legacy

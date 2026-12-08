@@ -64,6 +64,10 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?m)^([^,\s][^,\n]*),sha(?:1|224|256|384|512)=[A-Za-z0-9_-]+=*,(\d*)$",
         // a package with its version after @, as Homebrew names formulae (openssl@3); an email has a domain there
         r"\b[a-z0-9][a-z0-9+_.-]*@\d+(?:\.\d+)*\b(?![.@\w])",
+        // ASCII character ranges in a raw regular expression, including the leading class of an email pattern.
+        r#"\br["']\(?\^\[((?:[A-Za-z0-9]-[A-Za-z0-9]){2,}[_.+\-]*)\]"#,
+        // A compiler diagnostic line number.
+        r"(?im)^[ \t]*line[ \t]+([0-9]{1,10}):[ \t]+(?:expected|error|warning|note)\b",
         // a path under a system directory; user names live under /Users, /home and FreeBSD's /usr/home
         r#"(?:^|[\s"'=(])(/(?:opt|usr(?!/home/)|etc|Library|Applications|System|nix|bin|sbin)(?:/[^\s"',;]+)+)"#,
         // seconds or milliseconds since 1970 under a key that names a time
@@ -85,6 +89,34 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\[(\d{1,4}\.\d{2}-\d{1,4}\.\d{2})\]",
     ])
 });
+// Names in import statements and decorator paths are code. Stop at the opening parenthesis
+// so the detector and credential rules still see every decorator argument.
+static SOURCE_NAMES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let ident = r"[A-Za-z_][A-Za-z_0-9]*";
+    let dotted = format!(r"{ident}(?:\.{ident})*");
+    let bol = r"(?m)^[ \t]*(?:[0-9]+[ \t]+)?";
+    vec![
+        re(r"(?im)\bconfigured model is[ \t]+([A-Za-z][A-Za-z0-9_-]{1,31})[.!?][ \t]*\r?$"),
+        re(&format!(r"{bol}from[ \t]+\.*({dotted})[ \t]+import\b")),
+        re(&format!(r"{bol}import[ \t]+({dotted})(?=[ \t]*(?:[,;#\r]|$)|[ \t]+as[ \t])")),
+        re(&format!(r"{bol}@({ident}(?:\.{ident})+)(?=[ \t]*(?:\(|\r?\n[ \t]*(?:(?:async[ \t]+)?def\b|class\b|@)))")),
+    ]
+});
+
+fn source_names(text: &str) -> Vec<Range> {
+    let mut ranges = Vec::new();
+    for rx in SOURCE_NAMES.iter() {
+        for cap in rx.captures_iter(text).flatten() {
+            let m = cap.get(1).unwrap();
+            // A long key can also be a valid identifier. Keep it eligible for secret detection.
+            if m.as_str().split('.').all(|part| part.len() <= 40 && !(part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit()))) {
+                ranges.push((m.start(), m.end()));
+            }
+        }
+    }
+    ranges
+}
+
 static CONTEXT_ID: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(?:订单|单号|运单|快递|工单|order|tracking|ticket|invoice|ref|#).{0,4}?([A-Z]{1,5}-?\d{2,14}(?:-\d{2,14})*)\b"));
 /// An id that the text itself names as a task, job, session or request id.
@@ -129,6 +161,13 @@ const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PWD|SECRET|(?:
 static CONFIG_SECRET: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r#"(?im)^\s*(?:export\s+)?(?:"?{SECRET_KEY_NAME}"?)\s*[:=]\s*["']?([^"'\s#,]{{6,}})"#)));
 static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)"{SECRET_KEY_NAME}"\s*:\s*"([^"]{{6,}})""#)));
+// Quoted credential arguments on Python decorator lines. Other calls retain the existing detection rules.
+static DECORATOR_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[ \t]*(?:[0-9]+[ \t]+)?@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[ \t]*\([^\r\n]*"));
+static CALL_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    ['"', '\''].iter().map(|q| re(&format!(
+        r"(?i)[(,][ \t]*(?:password|passphrase|api_key|client_secret|access_token|refresh_token|token)[ \t]*=[ \t]*{q}((?:\\[^\r\n]|[^{q}\\\r\n]){{6,}}){q}"
+    ))).collect()
+});
 static PATH_USER: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:/Users/|/home/|C:\\Users\\)([^/\\\s"']+)"#));
 /// The owner column of `ls -l`, also with sizes as `ls -lh` writes them.
 static LS_OWNER: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+\s+(\S+)\s+\S+\s+\d[\d.,]*[BKMGTPE]?\s"));
@@ -216,6 +255,17 @@ const STRIP: &[char] = &[' ', '\t', '\n', ':', '@', '/', '=', ',', ';', '.', '\'
 
 type Range = (usize, usize);
 
+fn decorator_credentials(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut args = Vec::new();
+    for line in DECORATOR_LINE.find_iter(text).flatten() {
+        for cap in CALL_SECRETS.iter().flat_map(|rx| rx.captures_iter(line.as_str()).flatten()) {
+            let value = cap.get(1).unwrap();
+            args.push((line.start() + cap.get(0).unwrap().start(), line.start() + value.start(), line.start() + value.end()));
+        }
+    }
+    args
+}
+
 fn group_spans(rx: &Regex, text: &str, group: usize, label: &str, out: &mut Vec<Span>) {
     for c in rx.captures_iter(text).flatten() {
         if let Some(m) = c.get(group) {
@@ -237,6 +287,9 @@ fn rule_spans(text: &str) -> Vec<Span> {
         }
     }
     group_spans(&URL_KEY_AT, text, 1, "secret", &mut out);
+    for (_, start, end) in decorator_credentials(text) {
+        out.push(Span { start, end, label: "secret".into() });
+    }
     for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET] {
         group_spans(rx, text, 1, "secret", &mut out);
     }
@@ -347,7 +400,7 @@ fn chars_before(text: &str, at: usize, n: usize) -> &str {
 }
 
 fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
-    let mut out = vec![];
+    let mut out = source_names(text);
     for (patterns, unless_after) in [(&*DATES, Some(&*BIRTH)), (&*OPAQUE_IDS, Some(&*SECRET_NAME)), (&*STRUCTURE, None)] {
         for rx in patterns {
             let groups = if rx.captures_len() > 1 { 1..rx.captures_len() } else { 0..1 };
@@ -365,6 +418,7 @@ fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
         out.push((m.start(), m.end()));
     }
     // the name of a config key is kept even when the detector takes `NAME=value` as one secret
+    out.extend(decorator_credentials(text).into_iter().map(|(key, value, _)| (key, value)));
     for c in [&*CONFIG_SECRET, &*JSON_SECRET].into_iter().flat_map(|rx| rx.captures_iter(text).flatten()) {
         out.push((c.get(0).unwrap().start(), c.get(1).unwrap().start()));
     }
@@ -793,6 +847,16 @@ mod tests {
     #[test]
     fn keeps_what_an_agent_needs() {
         let cases: &[(&str, &[&str], &[&str])] = &[
+            ("from qmod4to7 import Handler\nfrom .helpers import parse\n", &["qmod4to7"], &[]),
+            ("@mocker.SKIP\ndef test_setting():\n    return True", &["mocker.SKIP"], &[]),
+            ("from mplehosted.net import Handler\nfrom .helpers import parse\n", &["mplehosted.net"], &[]),
+            ("from Brown import Handler\nfrom .helpers import parse\n", &["Brown"], &[]),
+            ("The configured model is Mako.\n", &["Mako"], &[]),
+            ("line 2947105386: expected a literal", &["2947105386"], &[]),
+            ("    r\"(^[x-yA-Z5-8_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+$)\")", &["x-yA-Z5-8"], &[]),
+            ("@fixture.check(token=\"fixtureSecret8Demo\")\ndef verify(): pass", &["fixture.check"], &["fixtureSecret8Demo"]),
+            ("The configured model is Lena Example.\nContact: example-contact@example.invalid", &[], &["example-contact@example.invalid"]),
+            ("Contact: fixture.person@example.invalid\nline 45: expected a literal", &["45"], &["fixture.person@example.invalid"]),
             (
                 "- acme-tools:code-review: Review a change.\n- acme-tools:oss-ideas: Find a project idea.\n- yu-skills:clear-writing: Write emails in Yu's style.",
                 &["acme-tools:code-review", "acme-tools:oss-ideas", "yu-skills:clear-writing"],
