@@ -1,0 +1,11 @@
+Read	{"type":"text","file":{"filePath":"withheld","content":"[withheld]","numLines":1,"startLine":1,"totalLines":1}}
+Bash	{"stdout":"[withheld]","stderr":"[withheld]","interrupted":false}
+Glob	{"durationMs":0,"numFiles":1,"filenames":["[withheld]"],"truncated":true}
+Grep	{"mode":"content","numFiles":0,"filenames":[],"content":"[withheld]","numLines":1}
+Write	{"type":"create","filePath":"[withheld]","content":"[withheld]","structuredPatch":[],"originalFile":null}
+Edit	{"filePath":"[withheld]","oldString":"[withheld]","newString":"[withheld]","originalFile":"","structuredPatch":[],"userModified":false,"replaceAll":false}
+AskUserQuestion	{"questions":[],"answers":{},"response":"[withheld]"}
+TodoWrite	{"oldTodos":[],"newTodos":[]}
+MCP	"[withheld]"
+ToolSearch	{"matches":[],"query":"[withheld]","total_deferred_tools":0}
+NotebookEdit	{"new_source":"[withheld]","cell_type":"markdown","language":"markdown","edit_mode":"insert","error":"[withheld]","notebook_path":"withheld.ipynb","original_file":"{}","updated_file":"{}"}

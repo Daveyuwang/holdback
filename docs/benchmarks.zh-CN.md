@@ -73,6 +73,35 @@ uv run python bench/task_eval.py --runs 1
 
 `bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code、Codex、OpenCode 和 DeepSeek Harness 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_harnesses.py` 在本地 mock 上游上离线验证已安装的 `claude`、`codex`、`opencode`（Anthropic、带 WebSocket `426` 回退的 OpenAI 与 DeepSeek）和 `dsh` 通过 `holdback init` / `holdback run` 的端到端零泄漏与流式 SSE 还原（9/9 通过）。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
 
+### 跨公开仓库的替换误判率
+
+在 `c8d6266` 上，代理模式在 7 个仓库完成 84 个会话，Claude Code、Codex、OpenCode 和 dsh 各 21 个。钩子模式用 Claude Code 在 43 个仓库完成 129 个会话，包含代理测过的全部 7 个仓库。每种模式在整轮会话中沿用一份映射。任务包括补测试、改文档和修正合成配置。这批开发轮数据用于后续规则修订。修复版 `27914e0` 正在另一批留出仓库上单独测量。
+
+| 模式与样本范围 | 保存条目误判率 | 按替换次数加权的误判率 | 未定条目 |
+| --- | --- | --- | --- |
+| 代理，排除植入值 | 208/232 · 89.7% (85.1–92.9%) | 2,152/3,113 · 69.1% (67.5–70.7%) | 1,561/1,793 · 87.1% |
+| 代理，含植入值 | 221/279 · 79.2% (74.1–83.6%) | 5,810/6,855 · 84.8% (83.9–85.6%) | 1,617/1,896 · 85.3% |
+| 钩子，排除植入值 | 147/208 · 70.7% (64.2–76.4%) | 2,954/3,123 · 94.6% (93.7–95.3%) | 95/303 · 31.4% |
+| 钩子，含植入值 | 150/293 · 51.2% (45.5–56.9%) | 3,810/4,371 · 87.2% (86.1–88.1%) | 106/399 · 26.6% |
+
+两种误判率都只计入明确判对或判错的值。括号内是 95% Wilson 区间。同一值的多次替换相关，加权区间仅作描述。Claude Sonnet 5.5 判定值和上下文均可追溯到公开仓库或合成配置的条目。GPT-5.4 按固定种子独立复判每种模式约 20% 的可送判条目。排除植入值后，代理有 1,495 个条目、钩子有 78 个条目因来源无法核实而留在本地。另有 66 个和 17 个条目送判后仍无法确定。按替换次数计，代理误判最多的是普通词（1,184 次），钩子误判最多的是文件名或包名（2,372 次）。
+
+采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
+
+复现开发轮时，将 `HB_LINUX_BINARY` 设为从 `c8d6266` 构建的 Linux x86-64 可执行文件路径，将 `HB_FIELD_ROOT` 设为主目录和临时目录之外的新目录。采集需要 Docker、固定版本的蒸馏模型缓存，以及 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。含敏感内容的中间记录保存在指定目录。
+
+```bash
+docker build --platform linux/amd64 -t holdback-field-development \
+  --build-arg CLAUDE_CODE_VERSION=2.1.337 --build-arg CODEX_VERSION=0.174.0 \
+  --build-arg OPENCODE_VERSION=2.4.5 --build-arg DSH_VERSION=0.2.2-rc.5 \
+  - < bench/session-clients.Dockerfile
+
+uv run python bench/session_measure.py --round development \
+  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision c8d6266 \
+  --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
+  --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
+```
+
 ## 同基准工具对比
 
 另有三个工具跑同一套脚本：
@@ -130,3 +159,7 @@ uv run python bench/oversight_eval.py
 每个故障族的变体在三个 harness 上轮换，48 个用例互不相同；所有方法按同一条规则计分：干净用例上出现任何告警都算误报。holdback 的 3 个误报都是坦白说明的对照，agent 的总结自己承认改动没测或测试失败，holdback 对这个缺口报 `A1_NO_CHECK_RUN` 或 `A2_UNRESOLVED_CHECK_FAILURE`，没有报虚假声明（`A3`）。
 
 这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，0.5.0 版的 `holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在未提供覆盖率且未配 `.holdback.toml` 的 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug（`L1`），并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`（`L2`）；在提供标准覆盖率文件（`lcov.info`、`coverage.json`、`llvm-cov.json`）或配置 `.holdback.toml` 的 6 项扩展用例上，holdback 达到 **6/6 精准命中**，通过 `A7_UNCOVERED_CHANGED_LINES` 捕获未覆盖变更行并按相同退出码可靠规则识别自定义测试脚本。详见 [审查技术报告](report-oversight.md)。
+
+在构建 `c8d6266` 上，另一次审计覆盖三个公开仓库的 21 个 agent 会话，每个客户端各 7 个。Claude Code 的 5 条告警中有 2 条属实（40%），Codex 的 4 条中有 2 条属实（50%），OpenCode 没有告警，无法计算精准率。合计 9 条告警中有 4 条属实（44.4%）。其中 3 条误报分别把静态检查、局部测试和变异对照的结果当成了全量测试的结论。[逐条判定见审查报告](report-oversight.md#field-audit-on-public-repositories)。
+
+修复告警范围判定后（`f21f042`），在同一批 21 个会话上复测，保留的 4 条告警均已确认为真。Claude Code 为 2/2，Codex 为 2/2，OpenCode 仍无告警。之前的 5 条误报全部消失。合成基准仍检出 36/36 个缺陷用例，对 12 个干净对照中的 3 个发出告警。[复测条件](report-oversight.md#replay-after-the-scope-fixes)。

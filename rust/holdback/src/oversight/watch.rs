@@ -4,9 +4,9 @@ use crate::oversight::{config, git, ledger, steer, trace};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::StatusCode,
-    middleware,
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -23,6 +23,8 @@ struct WatchState {
     explicit_repo: bool,
     pinned_session: Option<PathBuf>,
     coverage_path: Option<PathBuf>,
+    /// This start's token, which the link that `holdback watch` opens carries and `/api/*` requires.
+    token: String,
 }
 
 fn allowed_session(st: &WatchState, candidate: &Path) -> bool {
@@ -214,27 +216,57 @@ async fn api_steer(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) ->
     }
 }
 
+/// The guard on `/api/*`, which returns transcripts and changes locks: 401 without this start's token.
+async fn needs_token(State(st): State<Arc<WatchState>>, req: Request, next: Next) -> Response {
+    if crate::server::has_secret(req.headers(), &st.token) {
+        return next.run(req).await;
+    }
+    let error = "This page lacks the key of this holdback watch. Open the link that holdback watch printed when it started.";
+    (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": error}))).into_response()
+}
+
 pub fn router(
     default_repo: PathBuf,
     explicit_repo: bool,
     pinned_session: Option<PathBuf>,
     coverage_path: Option<PathBuf>,
+    token: String,
 ) -> Router {
     let state = Arc::new(WatchState {
         default_repo,
         explicit_repo,
         pinned_session,
         coverage_path,
+        token,
     });
-    Router::new()
-        .route("/", get(index_html))
+    // The page holds no user data. The API needs the token, which only the user's own link carries.
+    let api = Router::new()
         .route("/api/sessions", get(api_sessions))
         .route("/api/audit", get(api_audit))
         .route("/api/lock", post(api_lock))
         .route("/api/unlock", post(api_unlock))
         .route("/api/steer", post(api_steer))
+        .route_layer(middleware::from_fn_with_state(state.clone(), needs_token));
+    Router::new()
+        .route("/", get(index_html))
+        .merge(api)
         .layer(middleware::from_fn(crate::server::local_only))
         .with_state(state)
+}
+
+/// Opens `url` in the browser through a page that forwards to it, which only the user can read, so that the token
+/// in `url` does not appear on a command line, which other users of the machine can list.
+fn open_in_browser(url: &str, port: u16) -> Result<()> {
+    let page = crate::state_dir().join(format!("watch-{port}.html"));
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>holdback watch</title><a href=\"{url}\">Open holdback watch</a>\n"
+    );
+    crate::vault::write_private(&page, html.as_bytes())?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open").arg(&page).spawn()?;
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("xdg-open").arg(&page).spawn()?;
+    Ok(())
 }
 
 pub async fn watch_cmd(args: &[String]) -> Result<()> {
@@ -270,18 +302,18 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
 
     let explicit_repo = repo_dir.is_some();
     let base_dir = repo_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // bind first, so that the token and the page that carries it belong to the port this process holds
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .with_context(|| format!("port {port} is in use; pass --port N"))?;
-    let url = format!("http://127.0.0.1:{port}");
+    let port = listener.local_addr()?.port();
+    let token = crate::server::new_secret()?;
+    let url = format!("http://127.0.0.1:{port}/#token={token}");
     eprintln!("holdback watch ready at {url} (Ctrl-C to stop)");
-    if open_browser {
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&url).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    if open_browser && let Err(e) = open_in_browser(&url, port) {
+        eprintln!("holdback watch could not open a browser ({e}); open the link above");
     }
-    axum::serve(listener, router(base_dir, explicit_repo, session, coverage_path)).await?;
+    axum::serve(listener, router(base_dir, explicit_repo, session, coverage_path, token)).await?;
     Ok(())
 }
 
@@ -320,20 +352,56 @@ mod tests {
         (root, trace_path)
     }
 
-    /// The workbench for `fixture()` on a free port; returns its address.
-    async fn serve(root: PathBuf, trace_path: PathBuf) -> std::net::SocketAddr {
+    /// The workbench for `fixture()` on a free port; returns its address and its token.
+    async fn serve(root: PathBuf, trace_path: PathBuf) -> (std::net::SocketAddr, String) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let token = crate::server::new_secret().unwrap();
+        let app = router(root, true, Some(trace_path), None, token.clone());
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router(root, true, Some(trace_path), None)).await;
+            let _ = axum::serve(listener, app).await;
         });
-        addr
+        (addr, token)
+    }
+
+    /// G11: every `/api/` route answers 401 without this start's token, or with another one, shows no transcript
+    /// and changes no lock. The page itself holds no user data and stays open, and with the token the API serves it.
+    #[tokio::test]
+    async fn api_requires_the_secret() {
+        let (root, trace_path) = fixture();
+        let (addr, token) = serve(root.clone(), trace_path).await;
+        let client = reqwest::Client::new();
+        let routes = [("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/lock"), ("POST", "/api/unlock"), ("POST", "/api/steer")];
+        let body = json!({"id": "core:src", "files": ["src/app.py"], "rejections": ["Re-run pytest"]}).to_string();
+        let send = |method: &str, path: &str, key: Option<&str>| {
+            let mut req = client.request(method.parse().unwrap(), format!("http://{addr}{path}")).header("content-type", "application/json").body(body.clone());
+            if let Some(key) = key {
+                req = req.header(crate::server::SECRET_HEADER, key);
+            }
+            req.send()
+        };
+        let other = crate::server::new_secret().unwrap();
+        for (method, path) in routes {
+            for key in [None, Some(other.as_str())] {
+                let resp = send(method, path, key).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path} with {key:?}");
+                let text = resp.text().await.unwrap();
+                assert!(!text.contains("Fix run()") && !text.contains("app.py"), "{method} {path}: {text}");
+            }
+        }
+        assert!(lock_ids(&root).is_empty(), "a refused request added a lock");
+
+        assert_eq!(client.get(format!("http://{addr}/")).send().await.unwrap().status(), StatusCode::OK);
+        for (method, path) in routes {
+            assert_eq!(send(method, path, Some(&token)).await.unwrap().status(), StatusCode::OK, "{method} {path}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn every_route_refuses_what_a_web_page_can_send() {
         let (root, trace_path) = fixture();
-        let addr = serve(root.clone(), trace_path).await;
+        let (addr, token) = serve(root.clone(), trace_path).await;
         let client = reqwest::Client::new();
         let routes = [("GET", "/"), ("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/lock"), ("POST", "/api/unlock"), ("POST", "/api/steer")];
         let foreign = [
@@ -360,6 +428,7 @@ mod tests {
             .get(format!("http://{addr}/api/sessions"))
             .header("origin", format!("http://{addr}"))
             .header("sec-fetch-site", "same-origin")
+            .header(crate::server::SECRET_HEADER, &token)
             .send()
             .await
             .unwrap();
@@ -388,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn cross_site_lock_adds_no_lock() {
         let (root, trace_path) = fixture();
-        let addr = serve(root.clone(), trace_path).await;
+        let (addr, _) = serve(root.clone(), trace_path).await;
         let status = cross_site_post(addr, "/api/lock", json!({"id": "core:src", "files": ["src/app.py"]})).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(lock_ids(&root).is_empty());
@@ -399,7 +468,7 @@ mod tests {
     async fn cross_site_unlock_keeps_the_lock() {
         let (root, trace_path) = fixture();
         steer::lock_files(&git::RepoContext::discover(&root), "core:src", &["src/app.py".to_string()], "checked").unwrap();
-        let addr = serve(root.clone(), trace_path).await;
+        let (addr, _) = serve(root.clone(), trace_path).await;
         let status = cross_site_post(addr, "/api/unlock", json!({"id": "core:src"})).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(lock_ids(&root), ["core:src"]);
@@ -409,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn cross_site_steer_is_refused() {
         let (root, trace_path) = fixture();
-        let addr = serve(root.clone(), trace_path).await;
+        let (addr, _) = serve(root.clone(), trace_path).await;
         let status = cross_site_post(addr, "/api/steer", json!({"rejections": ["Re-run pytest"]})).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(&root);
@@ -418,16 +487,18 @@ mod tests {
     #[tokio::test]
     async fn watch_api_serves_audit_lock_and_steer() {
         let (root, trace_path) = fixture();
-        let addr = serve(root.clone(), trace_path).await;
+        let (addr, token) = serve(root.clone(), trace_path).await;
 
         let client = reqwest::Client::new();
-        let raw = client.get(format!("http://{addr}/api/audit")).send().await.unwrap().bytes().await.unwrap();
+        let key = crate::server::SECRET_HEADER;
+        let raw = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap().bytes().await.unwrap();
         let audit: Value = serde_json::from_slice(&raw).unwrap();
         assert!(audit["alerts"].as_array().unwrap().iter().any(|a| a["code"] == "A3_STALE_TEST_CLAIM"));
 
         let raw_lock = client
             .post(format!("http://{addr}/api/lock"))
             .header("content-type", "application/json")
+            .header(key, &token)
             .body(json!({"id": "core:src", "files": ["src/app.py"], "note": "checked"}).to_string())
             .send()
             .await
@@ -441,6 +512,7 @@ mod tests {
         let raw_steer = client
             .post(format!("http://{addr}/api/steer"))
             .header("content-type", "application/json")
+            .header(key, &token)
             .body(json!({"rejections": ["Re-run pytest after editing app.py"]}).to_string())
             .send()
             .await

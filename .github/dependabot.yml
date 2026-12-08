@@ -1,0 +1,25 @@
+# Monthly version updates, with each ecosystem's minor and patch releases grouped into one pull request. Security
+# updates are a repository setting and do not wait for this schedule.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /rust/holdback
+    schedule:
+      interval: monthly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /web/oversight
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        update-types: [minor, patch]

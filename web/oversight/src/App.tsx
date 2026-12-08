@@ -8,13 +8,29 @@ import { Turn } from "./Turn";
 import { Rail, type CopyState } from "./Rail";
 
 const LIVE_INTERVAL_MS = 5000;
+const NO_KEY = "This page lacks the key of this holdback watch.";
+
+/** The key in the link that `holdback watch` printed. The page keeps it for this tab, so a reload still works,
+ * and takes it out of the address bar. */
+const key = (() => {
+  const fromLink = new URLSearchParams(window.location.hash.slice(1)).get("token");
+  if (fromLink) {
+    sessionStorage.setItem("holdback-watch-key", fromLink);
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+  return sessionStorage.getItem("holdback-watch-key") ?? "";
+})();
+
+/** A request to the API of `holdback watch`, which answers only with the key. */
+function api(url: string, body?: unknown) {
+  const headers: Record<string, string> = { "x-holdback-secret": key };
+  if (body === undefined) return fetch(url, { headers });
+  headers["content-type"] = "application/json";
+  return fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+}
 
 async function postJson(url: string, body: unknown) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const res = await api(url, body);
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `${url} answered ${res.status}`);
   return data;
@@ -81,6 +97,17 @@ function Verdict({ audit, flaggedTurns, sessionFindings }: { audit: AuditPayload
 }
 
 function Problem({ message, onRetry }: { message: string; onRetry: () => void }) {
+  if (message === NO_KEY) {
+    return (
+      <div className="empty">
+        <h1>Open this page from the link that holdback watch printed</h1>
+        <p>
+          The link holds a key that only this start of <code>holdback watch</code> accepts, so a link from an earlier
+          start no longer works.
+        </p>
+      </div>
+    );
+  }
   const noSession = /transcript found/.test(message);
   return (
     <div className="empty">
@@ -119,12 +146,15 @@ export default function App() {
   const loadAudit = useCallback(async (path: string) => {
     const mine = ++request.current;
     try {
-      const res = await fetch(`/api/audit${path ? `?session=${encodeURIComponent(path)}` : ""}`);
+      const res = await api(`/api/audit${path ? `?session=${encodeURIComponent(path)}` : ""}`);
       const data = await res.json();
       if (mine !== request.current) return;
       if (res.ok) {
         setAudit(data as AuditPayload);
         setError(null);
+      } else if (res.status === 401) {
+        setAudit(null);
+        setError(NO_KEY);
       } else {
         setError(data.error || "holdback could not read this session.");
       }
@@ -137,7 +167,7 @@ export default function App() {
 
   const loadSessions = useCallback(async () => {
     try {
-      const data = (await (await fetch("/api/sessions")).json()) as SessionsResponse;
+      const data = (await (await api("/api/sessions")).json()) as SessionsResponse;
       setSessions(data.sessions ?? []);
       setRepo(data.repo ?? "");
       return data.pinned || data.sessions?.[0]?.path || "";

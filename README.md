@@ -1,4 +1,4 @@
-# holdback
+# holdback: reversible redaction and session review for coding agents
 
 Keep personal data out of coding-agent requests and check what changed after the tests ran.
 
@@ -10,7 +10,7 @@ Keep personal data out of coding-agent requests and check what changed after the
 
 The **privacy proxy** uses a 28.7M-parameter model on your machine to replace detected names, emails and secrets with placeholders such as `[PRIVATE_EMAIL_2]`. It restores the email address in streamed replies and tool calls, so the agent can write it to a local file.
 
-The **review workbench** compares a local session transcript with the Git diff. It flags edits made after the last test and uses coverage reports to identify changed lines the tests missed.
+The **review workbench**, a preview in 1.x, compares a local session transcript with the Git diff. It flags edits made after the last test and uses coverage reports to identify changed lines the tests missed.
 
 ## Quick start
 

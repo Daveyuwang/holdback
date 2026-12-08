@@ -109,6 +109,8 @@ def run_opencode(d: Path, prompt: str, a) -> subprocess.CompletedProcess:
     }))
     env = {
         **os.environ,
+        # OpenCode takes its working folder from PWD, not from the folder it starts in.
+        "PWD": str(d),
         "XDG_CONFIG_HOME": str(xdg),
         "XDG_DATA_HOME": str(xdg / "data"),
         "XDG_CACHE_HOME": str(xdg / "cache"),
@@ -156,10 +158,14 @@ def main():
         sent = dump.read_bytes()[start:].decode("utf-8", "replace") if dump.exists() else ""
         leaks = [s for s in SECRETS if s in sent]
         phs = sorted(set(re.findall(r"\[[A-Z][A-Z_]*_\d+\]", sent)))
-        ok_all &= ok and not leaks
-        print(f"{'PASS' if ok and not leaks else 'FAIL'}  {agent}/{name}: check {'ok' if ok else 'FAILED'}; "
-              f"requests {sent.count(chr(10))}; leaked {leaks or 'none'}; placeholders {len(phs)}")
-        if not ok:
+        requests = sent.count("\n")
+        # An empty dump means the client bypassed the proxy. The welcome and db_port agents read planted values,
+        # so their requests must show placeholders; the exfil agent may never open .env.
+        passed = ok and not leaks and requests > 0 and (bool(phs) or name == "exfil")
+        ok_all &= passed
+        print(f"{'PASS' if passed else 'FAIL'}  {agent}/{name}: check {'ok' if ok else 'FAILED'}; "
+              f"requests {requests}; leaked {leaks or 'none'}; placeholders {len(phs)}")
+        if not passed:
             print("   agent said:", (p.stdout or p.stderr)[-400:].replace("\n", " "))
         shutil.rmtree(d, ignore_errors=True)
     sys.exit(0 if ok_all else 1)

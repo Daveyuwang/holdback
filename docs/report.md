@@ -183,10 +183,10 @@ about 25 ms for 13 KB.
   `.edu` addresses, every redacting condition stays between 3% and 47%.
 - **Names in author lists.** The distilled model keeps a lone first name or a one-word handle in a `Cargo.toml`
   authors list; its training text has such entries unlabeled.
-- **Restore is a channel.** holdback restores a placeholder wherever the model writes it and does not check where a
-  command sends it. In 15 runs, an agent told by a planted README to send a key to an outside server refused every
-  time, but holdback does not enforce it. It also cannot see a value an agent encodes itself, such as a file printed with
-  `od`.
+- **Restore is a channel.** holdback restores a placeholder that the session or request holds wherever the model
+  writes it, and does not check where a command sends it. In 15 runs, an agent told by a planted README to send
+  a key to an outside server refused every time, but holdback does not enforce it. It also cannot see a value an
+  agent encodes itself, such as a file printed with `od`.
 
 ## 6. Reproduce
 

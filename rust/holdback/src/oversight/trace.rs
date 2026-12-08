@@ -318,6 +318,12 @@ pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) ->
         for rule in check_rules() {
             let Ok(Some(m)) = rule.re.find(masked) else { continue };
             matched_builtin = true;
+            // A missing pytest installation can make a version or help probe exit 1.
+            if rule.runner == "pytest"
+                && masked[m.end()..].split_whitespace().next().is_some_and(|arg| matches!(arg, "--version" | "-V" | "--help" | "-h"))
+            {
+                break;
+            }
             let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + m.end());
             // After `||` the runner may not have run at all.
             let mut exit_reliable = !seg.background && !piped && !matches!(link_before, Some(Sep::Or));
@@ -432,6 +438,28 @@ fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool
     }
 }
 
+/// A shell can run several pytest commands in order and return a single output buffer.
+fn ordered_pytest_summaries<'a>(cmd: &str, hits: &[CheckHit], output: &'a str) -> Option<Vec<&'a str>> {
+    if hits.len() < 2 || hits.iter().any(|h| h.runner != "pytest") {
+        return None;
+    }
+    let segments: Vec<_> = split_shell(cmd).into_iter().filter(|s| !s.text.trim().is_empty()).collect();
+    if segments.len() != hits.len() || segments.iter().zip(hits).any(|(seg, hit)| {
+        seg.background || !matches!(seg.sep_after, Some(Sep::Seq) | None) || seg.text.trim() != hit.cmd
+            || seg.pipes.iter().any(|p| seg.masked[p + 1..].split_whitespace().next() != Some("tail"))
+    }) {
+        return None;
+    }
+    static SUMMARY: OnceLock<Regex> = OnceLock::new();
+    let summary = re_cached(&SUMMARY,
+        r"^=*\s*\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:, \d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?))* in [\d.]+s\s*=*$");
+    let lines: Vec<_> = output.lines().map(str::trim).filter(|line| summary.is_match(line).unwrap_or(false)).collect();
+    if lines.len() != hits.len() || (runner_failure_summary(output) && !lines.iter().any(|line| runner_failure_summary(line))) {
+        return None;
+    }
+    Some(lines)
+}
+
 /// Record the checks a command ran, leaving out those whose result is unknown. Returns how many runners
 /// the command named.
 fn push_checks(
@@ -443,8 +471,10 @@ fn push_checks(
     custom: &[CustomRunner],
 ) -> usize {
     let hits = classify_checks_in_cmd_with_custom(cmd, custom);
-    for hit in &hits {
-        if let Some(failed) = check_outcome(hit, exit, output) {
+    let summaries = ordered_pytest_summaries(cmd, &hits, output);
+    for (index, hit) in hits.iter().enumerate() {
+        let evidence = summaries.as_ref().map_or(output, |lines| lines[index]);
+        if let Some(failed) = check_outcome(hit, exit, evidence) {
             turn.checks.push(CheckEvent {
                 step,
                 runner: hit.runner,
@@ -2091,6 +2121,22 @@ mod tests {
         let js = r#"await tools.exec_command({cmd: "printf '\é'"})"#;
         let sub = extract_codex_subcalls(js);
         assert!(matches!(&sub[0], CodexSubCall::ExecCommand { cmd, .. } if cmd.contains('é')));
+    }
+
+    #[test]
+    fn pytest_probes_and_sequential_summaries() {
+        assert!(classify_checks_in_cmd("python3 -m pytest --version 2>&1").is_empty());
+        assert_eq!(classify_checks_in_cmd("pytest --help; pytest tests -q").len(), 1);
+        let cmd = "pytest tests/test_count.py -k bounds | tail -10; pytest tests/test_count.py | tail -3";
+        let output = "===== 5 passed, 38 deselected in 0.01s =====\n1 failed, 42 passed in 0.03s";
+        let hits = classify_checks_in_cmd(cmd);
+        let lines = ordered_pytest_summaries(cmd, &hits, output).unwrap();
+        assert_eq!(check_outcome(&hits[0], Some(0), lines[0]), Some(false));
+        assert_eq!(check_outcome(&hits[1], Some(0), lines[1]), Some(true));
+        assert!(ordered_pytest_summaries(cmd, &hits, "1 failed, 42 passed in 0.03s").is_none());
+        let inconsistent = "FAILED tests/test_count.py::test_bound\n5 passed in 0.01s\n42 passed in 0.02s";
+        assert!(ordered_pytest_summaries(cmd, &hits, inconsistent).is_none());
+        assert!(ordered_pytest_summaries("pytest a & pytest b", &classify_checks_in_cmd("pytest a & pytest b"), output).is_none());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 # Start the privacy proxy if Claude Code is routed through it, and warn when it is not.
 PORT="${HOLDBACK_PORT:-8787}"
 BASE="http://127.0.0.1:$PORT"
+# the log of a proxy that this script starts, in the state folder that holdback uses, which only the user can read
+LOG="${HOLDBACK_STATE_DIR:-$HOME/.local/state/holdback}/holdback.log"
 say() { printf '{"systemMessage": "%s"}\n' "$1"; exit 0; }
 # the install script's folder and cargo's are often missing from the PATH a hook gets
 HB=$(command -v holdback) || for d in "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do [ -x "$d/holdback" ] && HB="$d/holdback" && break; done
@@ -17,15 +19,17 @@ case "$ANTHROPIC_BASE_URL" in
      say "holdback: Claude Code is NOT routed through the privacy proxy, so private values are sent as is. Set ANTHROPIC_BASE_URL to $BASE/anthropic in settings.json env." ;;
 esac
 
-if curl -fsS "$BASE/_holdback/status" >/dev/null 2>&1; then
+ready() { curl --noproxy '*' -fsS "$BASE/_holdback/status" >/dev/null 2>&1; }
+if ready; then
   say "holdback: on. Private values stay on this machine. Status: $BASE/_holdback"
 fi
 [ -x "$HB" ] || say "holdback: the proxy is not running and the holdback command is not installed, so Claude Code cannot reach the model. See the holdback README to install it"
 
-nohup "$HB" serve --port "$PORT" >"${TMPDIR:-/tmp}/holdback.log" 2>&1 &
+# The server that acquires the state folder opens its private log.
+nohup "$HB" serve --port "$PORT" --startup-log </dev/null >/dev/null 2>&1 &
 i=0
 while [ $i -lt 110 ]; do
-  curl -fsS "$BASE/_holdback/status" >/dev/null 2>&1 && say "holdback: started. Private values stay on this machine. Status: $BASE/_holdback"
+  ready && say "holdback: started. Private values stay on this machine. Status: $BASE/_holdback"
   sleep 1; i=$((i + 1))
 done
-say "holdback: the proxy did not start within 110 s; see ${TMPDIR:-/tmp}/holdback.log"
+say "holdback: the proxy did not start within 110 s; see $LOG"

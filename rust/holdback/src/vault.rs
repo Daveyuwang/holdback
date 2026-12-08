@@ -5,10 +5,13 @@
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::detect::{Detector, Span};
 use crate::precision::{detect_prose, high_confidence_secrets, refine};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,30 +28,115 @@ const CACHE_LIMIT: usize = 4096;
 struct Seen {
     detected: usize, // times the detector or a rule found it
     total: usize,    // all replacements, including list and known-value matches
-    texts: usize,    // distinct texts in which the detector or a rule found it
+    evidence: HashMap<String, TextEvidence>, // distinct detector inputs per session
     context: String, // the text around its first sighting
+}
+
+enum TextEvidence {
+    First(u64),
+    Repeated,
 }
 
 /// The user's corrections, read from the file that `holdback keep` and `holdback replace` write.
 #[derive(Default)]
 struct Lists {
     path: PathBuf,
-    read_at: Option<SystemTime>, // the file's modification time when it was last read
+    loaded: Option<String>, // last successfully parsed file, including same-timestamp edits
+    failed: bool,
     keep: HashSet<String>,       // never replaced
     replace: HashSet<String>,    // always replaced, whatever the detector says
 }
 
-/// Metadata stored alongside each saved placeholder so hook mode can scope known-value spreading to a session
-/// and prune old or retired entries without breaking restoration for active sessions.
+/// What the saved map keeps beside each placeholder: the session that first met the value, where spreading looks
+/// after a restart; the hook sessions that holdback handed the placeholder to, the only sessions where it
+/// restores; and timestamps for pruning. `saved` marks an entry that belongs in `values.json`: one that a hook
+/// answer handed out, or that was in the file already. Values that only proxy requests met stay in memory.
 #[derive(Clone, Default)]
 struct EntryMeta {
     session: Option<String>,
+    sessions: Vec<String>,
     created: u64,
     used: u64,
+    saved: bool,
+}
+
+impl EntryMeta {
+    fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(s) = &self.session {
+            obj.insert("session".into(), json!(s));
+        }
+        obj.insert("sessions".into(), json!(self.sessions));
+        if self.created > 0 {
+            obj.insert("created".into(), json!(self.created));
+        }
+        if self.used > 0 {
+            obj.insert("used".into(), json!(self.used));
+        }
+        Value::Object(obj)
+    }
+
+    /// An entry as `values.json` holds it. One from holdback 0.6 or earlier has no `sessions` list. If 0.6 tagged
+    /// it with a proxy request's session, it is left out, because proxy mode saves nothing; if with a hook
+    /// session, it restores in that session; with no tag it restores in none until a hook answer hands it out.
+    fn read(saved: Option<&Value>, upgrade: &mut Upgrade) -> Option<Self> {
+        let time = |key: &str| saved.and_then(|e| e[key].as_u64()).unwrap_or(0);
+        let session = saved.and_then(|e| e["session"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let sessions = match saved.and_then(|e| e["sessions"].as_array()) {
+            Some(list) => list.iter().filter_map(|s| s.as_str().map(str::to_string)).collect(),
+            None => match &session {
+                Some(tag) if tag.starts_with("proxy:") => {
+                    upgrade.removed += 1;
+                    return None;
+                }
+                Some(tag) => {
+                    upgrade.scoped += 1;
+                    vec![tag.clone()]
+                }
+                None => {
+                    upgrade.unscoped += 1;
+                    vec![]
+                }
+            },
+        };
+        Some(EntryMeta { session, sessions, created: time("created"), used: time("used"), saved: true })
+    }
+}
+
+/// How the entries of a saved map from holdback 0.6 or earlier read now. All zero for a current map.
+#[derive(Default)]
+pub struct Upgrade {
+    /// restore in the hook session that first received them
+    pub scoped: usize,
+    /// came from proxy requests and are left out
+    pub removed: usize,
+    /// name no session and restore in none
+    pub unscoped: usize,
+}
+
+impl Upgrade {
+    pub fn any(&self) -> bool {
+        self.scoped + self.removed + self.unscoped > 0
+    }
+}
+
+/// Where a restore may put values back: for the placeholders that holdback wrote into one proxy request, or for
+/// those it handed to one hook session. A hook event without a session id restores none.
+pub enum Scope<'a> {
+    Request(&'a HashSet<String>),
+    Session(Option<&'a str>),
 }
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A history string as holdback sent it, the placeholders written into it, and the `history_clock` of the last
+/// request that sent it.
+struct Sent {
+    text: String,
+    wrote: Vec<String>,
+    used: u64,
 }
 
 /// Where a known value is replaced when the detector misses it.
@@ -61,6 +149,12 @@ pub enum Spread {
     Twice,
 }
 
+#[derive(Default)]
+pub struct HookDelivery {
+    written: HashSet<String>,
+    literal: HashSet<String>,
+}
+
 pub struct Vault {
     detector: Detector,
     to_ph: HashMap<String, String>,
@@ -71,14 +165,20 @@ pub struct Vault {
     active: HashMap<String, Vec<String>>,
     counter: usize,
     cache: HashMap<String, Vec<Span>>,
-    /// Redacted strings previously sent in proxy history, keyed by `(session, slot, raw)`.
-    /// Reusing the exact string previously sent for an earlier turn keeps resent prefixes byte-identical
-    /// for provider prompt caching even when a later turn learns a new value. Cleared when keep/replace lists change.
-    history_cache: HashMap<(String, String, String), String>,
+    /// Redacted strings previously sent in proxy history, keyed by `(upstream, session, slot, raw)`, each with the
+    /// placeholders written into it. Reusing the exact string previously sent for an earlier turn keeps resent
+    /// prefixes byte-identical for provider prompt caching even when a later turn learns a new value. When it is
+    /// full, the quarter that requests used longest ago goes: a conversation in progress resends its history with
+    /// each request, so it keeps its strings. Cleared when keep/replace lists change and when entries are removed.
+    history_cache: HashMap<(String, String, String, String), Sent>,
+    history_clock: u64, // counts the history strings that requests sent, to tell how recently each one was used
     seen: HashMap<String, Seen>,
     store: Option<PathBuf>, // where the map is saved, once hook mode has been used
     dirty: bool,            // whether the saved map needs writing
     lists: Lists,
+    /// Known placeholders that a hook session's tool output held as text, such as from a file or another
+    /// session's transcript, by session. In memory only.
+    text_seen: HashMap<String, HashSet<String>>,
     /// Saved values that today's rules would not replace. Their placeholders still restore; they no longer spread.
     retired: HashSet<String>,
     pub spread: Spread,
@@ -104,10 +204,12 @@ impl Vault {
             counter,
             cache: HashMap::new(),
             history_cache: HashMap::new(),
+            history_clock: 0,
             seen: HashMap::new(),
             store: None,
             dirty: false,
             lists: Lists::default(),
+            text_seen: HashMap::new(),
             retired: HashSet::new(),
             spread: Spread::Twice,
             stats: HashMap::new(),
@@ -141,17 +243,17 @@ impl Vault {
         rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context})).collect()
     }
 
-    /// The refined spans of `text`, and whether this text is new to the cache.
-    fn spans(&mut self, text: &str) -> Result<(Vec<Span>, bool)> {
+    /// The refined spans of `text`. Counting or evicting a cache entry does not change spread evidence.
+    fn spans(&mut self, text: &str) -> Result<Vec<Span>> {
         if let Some(hit) = self.cache.get(text) {
-            return Ok((hit.clone(), false));
+            return Ok(hit.clone());
         }
         let spans = refine(text, &detect_prose(&mut self.detector, text)?);
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
         self.cache.insert(text.to_string(), spans.clone());
-        Ok((spans, true))
+        Ok(spans)
     }
 
     fn activate(&mut self, session: &str, value: &str) {
@@ -163,30 +265,53 @@ impl Vault {
         list.insert(pos, value.to_string());
     }
 
-    fn placeholder_in(&mut self, value: &str, label: &str, session: Option<&str>) -> String {
+    fn next_placeholder(&mut self, label: &str) -> Result<String> {
+        let label = label.to_uppercase();
+        loop {
+            self.counter = self.counter.checked_add(1).context("placeholder counter exhausted")?;
+            let ph = format!("[{label}_{}]", self.counter);
+            if !self.to_val.contains_key(&ph) {
+                return Ok(ph);
+            }
+        }
+    }
+
+    fn placeholder_in(&mut self, value: &str, label: &str, session: Option<&str>) -> Result<String> {
         let now = now_secs();
+        let fresh = EntryMeta { session: session.map(str::to_string), created: now, used: now, ..Default::default() };
         if let Some(ph) = self.to_ph.get(value).cloned() {
             if let Some(m) = self.meta.get_mut(&ph) {
                 if now.saturating_sub(m.used) >= 3600 {
                     m.used = now;
-                    self.dirty = true;
+                    self.dirty |= m.saved;
                 }
                 if m.session.is_none() && let Some(sid) = session {
                     m.session = Some(sid.to_string());
-                    self.dirty = true;
+                    self.dirty |= m.saved;
                 }
             } else {
-                self.meta.insert(ph.clone(), EntryMeta { session: session.map(str::to_string), created: now, used: now });
-                self.dirty = true;
+                self.meta.insert(ph.clone(), fresh);
             }
             self.activate(session.unwrap_or(""), value);
-            return ph;
+            return Ok(ph);
         }
-        self.counter += 1;
-        let ph = format!("[{}_{}]", label.to_uppercase(), self.counter);
-        self.learn(value, &ph, Some(EntryMeta { session: session.map(str::to_string), created: now, used: now }), true, session.unwrap_or(""));
-        self.dirty = true;
-        ph
+        let ph = self.next_placeholder(label)?;
+        self.learn(value, &ph, Some(fresh), true, session.unwrap_or(""));
+        Ok(ph)
+    }
+
+    /// Hands `ph` to a hook session: from now on it restores there, and the saved map keeps it.
+    fn hand_out(&mut self, ph: &str, session: &str) {
+        if let Some(m) = self.meta.get_mut(ph) {
+            if !m.sessions.iter().any(|s| s == session) {
+                m.sessions.push(session.to_string());
+                self.dirty = true;
+            }
+            if !m.saved {
+                m.saved = true;
+                self.dirty = true;
+            }
+        }
     }
 
     fn learn(&mut self, value: &str, ph: &str, meta: Option<EntryMeta>, add_active: bool, session_key: &str) {
@@ -202,37 +327,54 @@ impl Vault {
 
     /// Keep the placeholder map in `path` from now on, loading what an earlier process saved there. Hook mode
     /// needs this: its placeholders stay in the conversation after this process ends. Without hook mode nothing
-    /// is saved and the values stay in memory.
+    /// is saved and the values stay in memory. A map from holdback 0.6 or earlier is read as `EntryMeta::read`
+    /// says, and the next `save` writes it in today's form. A saved map or `sightings.log` that other users can read,
+    /// as earlier releases could leave them, is made readable only by the user.
     pub fn keep_in(&mut self, path: PathBuf) -> Result<()> {
         if self.store.is_some() {
             return Ok(());
         }
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut upgrade = Upgrade::default();
+        secure_sightings(&path.with_file_name("sightings.log"))?;
+        if let Some(text) = optional_private(&link_target(&path)?)? {
             let saved: Value = serde_json::from_str(&text)?;
             let meta_map = saved["meta"].as_object();
+            let mut conflicts = 0;
             for (ph, value) in saved["values"].as_object().into_iter().flatten() {
-                if let Some(value) = value.as_str().filter(|v| !self.to_ph.contains_key(*v)) {
-                    let meta = meta_map.and_then(|m| m.get(ph)).map(|e| EntryMeta {
-                        session: e["session"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
-                        created: e["created"].as_u64().unwrap_or(0),
-                        used: e["used"].as_u64().unwrap_or(0),
-                    });
+                if let Some(value) = value.as_str() {
+                    if self.to_val.get(ph).is_some_and(|bound| bound != value) {
+                        conflicts += 1;
+                        continue;
+                    }
+                    if self.to_ph.contains_key(value) {
+                        continue;
+                    }
+                    let Some(meta) = EntryMeta::read(meta_map.and_then(|m| m.get(ph)), &mut upgrade) else { continue };
                     // a rule added since the value was saved may say it was never private
                     let label = placeholder_label(ph);
                     let retired = refine(value, &[Span { start: 0, end: value.len(), label }]).is_empty();
                     if retired {
                         self.retired.insert(value.to_string());
                     }
-                    // only v2 entries tagged with a session spread again (when that same session resumes);
-                    // legacy v1 entries remain in `to_val`/`to_ph` for restoration only.
-                    let sid = meta.as_ref().and_then(|m| m.session.clone());
+                    // only entries tagged with a session spread again (when that same session resumes);
+                    // untagged entries from before sessions were recorded do not spread.
+                    let sid = meta.session.clone();
                     let add_active = !retired && sid.is_some();
-                    self.learn(value, ph, meta, add_active, sid.as_deref().unwrap_or(""));
+                    self.learn(value, ph, Some(meta), add_active, sid.as_deref().unwrap_or(""));
                 }
+            }
+            if conflicts > 0 {
+                eprintln!("holdback skipped {conflicts} conflicting saved placeholder bindings");
             }
             self.counter = self.counter.max(saved["counter"].as_u64().unwrap_or(0) as usize);
         }
-        self.dirty = false;
+        if upgrade.any() {
+            eprintln!(
+                "values.json from holdback 0.6: {} values restore in the session that first received them, {} values that proxy requests added are removed, {} values name no session and restore in none",
+                upgrade.scoped, upgrade.removed, upgrade.unscoped
+            );
+        }
+        self.dirty |= upgrade.any();
         self.store = Some(path);
         Ok(())
     }
@@ -240,65 +382,61 @@ impl Vault {
     /// In hook mode, append the shape of a new value and of the text around it to `sightings.log` beside the
     /// saved map. The contexts in memory are gone after a restart; this file is what remains for finding out
     /// why a value was replaced. It holds shapes, not values.
-    fn log_sighting(&self, label: &str, value: &str, context: &str) {
-        let Some(path) = self.store.as_ref().map(|p| p.with_file_name("sightings.log")) else { return };
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true);
+    fn log_sighting(&self, label: &str, value: &str, context: &str) -> Result<()> {
+        let Some(path) = self.store.as_ref().map(|p| p.with_file_name("sightings.log")) else { return Ok(()) };
+        private_dir(path.parent().unwrap())?;
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).create(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        if let Ok(mut file) = options.open(path) {
-            let _ = std::io::Write::write_all(&mut file, format!("{}\n", json!({"label": label, "value": shape(value), "context": shape(context)})).as_bytes());
+        let mut file = options.open(&path)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "sightings.log must be a regular file");
+        if needs_tightening(&file)? {
+            replace_with_private(&path, &mut file)?;
+            file = options.open(&path)?;
         }
+        anyhow::ensure!(!needs_tightening(&file)?, "sightings.log is not private");
+        writeln!(file, "{}", json!({"label": label, "value": shape(value), "context": shape(context)}))?;
+        Ok(())
     }
 
-    /// Write the map to its file if it has changed. The file holds real values and only the user can read it.
+    /// Write the saved entries to their file if they have changed: those that hook mode handed out or that the
+    /// file held already. The file holds real values and only the user can read it.
     pub fn save(&mut self) -> Result<()> {
         let Some(path) = self.store.as_ref().filter(|_| self.dirty) else { return Ok(()) };
-        let meta: serde_json::Map<String, Value> = self
-            .meta
-            .iter()
-            .filter(|(ph, _)| self.to_val.contains_key(*ph))
-            .map(|(ph, m)| {
-                let mut obj = serde_json::Map::new();
-                if let Some(s) = &m.session {
-                    obj.insert("session".into(), json!(s));
-                }
-                if m.created > 0 {
-                    obj.insert("created".into(), json!(m.created));
-                }
-                if m.used > 0 {
-                    obj.insert("used".into(), json!(m.used));
-                }
-                (ph.clone(), Value::Object(obj))
-            })
-            .collect();
-        write_store(path, self.counter, &self.to_val, &meta)?;
+        let mut values = HashMap::new();
+        let mut meta = serde_json::Map::new();
+        for (ph, m) in self.meta.iter().filter(|(_, m)| m.saved) {
+            if let Some(value) = self.to_val.get(ph) {
+                values.insert(ph.clone(), value.clone());
+                meta.insert(ph.clone(), m.to_json());
+            }
+        }
+        write_store(path, self.counter, &values, &meta)?;
         self.dirty = false;
         Ok(())
     }
 
-    /// Remove retired, kept, or aged entries from the placeholder map. Never returns original values.
+    /// Remove saved entries that are retired, kept or aged, or, with `include_retired`, that restore in no
+    /// session. Never returns original values.
     pub fn prune(&mut self, older_than_days: Option<u64>, include_retired: bool, dry_run: bool) -> Result<(usize, usize)> {
         let cutoff = older_than_days.map(|days| now_secs().saturating_sub(days.saturating_mul(86_400)));
         let fallback_age = self.store.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())).unwrap_or(0);
-        let drop_phs: Vec<String> = self
-            .to_val
+        let saved: Vec<(&String, &EntryMeta, &String)> =
+            self.meta.iter().filter(|(_, m)| m.saved).filter_map(|(ph, m)| Some((ph, m, self.to_val.get(ph)?))).collect();
+        let drop_phs: Vec<String> = saved
             .iter()
-            .filter(|(ph, val)| {
+            .filter(|(_, m, val)| {
                 if self.lists.replace.contains(*val) {
                     return false;
                 }
-                let by_retired = include_retired && (self.retired.contains(*val) || self.lists.keep.contains(*val));
-                let by_age = cutoff.is_some_and(|cut| {
-                    let ts = self.meta.get(*ph).map(|m| m.used.max(m.created)).filter(|&t| t > 0).unwrap_or(fallback_age);
-                    ts <= cut
-                });
+                let by_retired = include_retired && (self.retired.contains(*val) || self.lists.keep.contains(*val) || m.sessions.is_empty());
+                let by_age = cutoff.is_some_and(|cut| Some(m.used.max(m.created)).filter(|&t| t > 0).unwrap_or(fallback_age) <= cut);
                 by_retired || by_age
             })
-            .map(|(ph, _)| ph.clone())
+            .map(|(ph, _, _)| (*ph).clone())
             .collect();
-        let removed = drop_phs.len();
+        let (removed, remaining) = (drop_phs.len(), saved.len() - drop_phs.len());
         if !dry_run && removed > 0 {
             let mut drop_vals = HashSet::new();
             for ph in &drop_phs {
@@ -314,10 +452,11 @@ impl Vault {
                 list.retain(|v| !drop_vals.contains(v));
             }
             self.active.retain(|_, list| !list.is_empty());
+            // resent history would carry placeholders whose values are gone
+            self.history_cache.clear();
             self.dirty = true;
             self.save()?;
         }
-        let remaining = if dry_run { self.to_val.len() - removed } else { self.to_val.len() };
         Ok((removed, remaining))
     }
 
@@ -331,48 +470,65 @@ impl Vault {
         self.active.clear();
         self.retired.clear();
         self.seen.clear();
+        self.history_cache.clear();
         self.dirty = true;
         self.save()?;
         Ok(removed)
     }
 
-    /// Restore hook placeholders before assigning numbers to values on the replace list.
+    /// Restore hook placeholders before assigning numbers to values on the replace list. A map from holdback 0.6
+    /// is written in today's form at once.
     pub fn open(detector: Detector, lists: PathBuf, store: &Path) -> Result<Self> {
         let mut vault = Self::new(detector);
         if store.try_exists()? {
             vault.keep_in(store.to_owned()).with_context(|| format!("could not read {}", store.display()))?;
+        } else {
+            secure_sightings(&store.with_file_name("sightings.log"))?;
         }
         vault.lists.path = lists;
-        vault.refresh();
+        vault.refresh()?;
+        vault.save()?;
         Ok(vault)
     }
 
     /// Reread the corrections if their file changed. Called once per request, so a correction made while the
     /// process runs applies to the next request.
-    pub fn refresh(&mut self) {
-        let modified = std::fs::metadata(&self.lists.path).and_then(|m| m.modified()).ok();
-        if modified == self.lists.read_at {
-            return;
+    pub fn refresh(&mut self) -> Result<()> {
+        if self.lists.path.as_os_str().is_empty() {
+            return Ok(());
         }
-        self.lists.read_at = modified;
-        self.history_cache.clear();
-        let file: Value = std::fs::read_to_string(&self.lists.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        let list = |key: &str| -> HashSet<String> { file[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() };
-        (self.lists.keep, self.lists.replace) = (list("keep"), list("replace"));
-        for value in self.lists.replace.clone() {
-            if !self.to_ph.contains_key(&value) {
-                self.counter += 1;
-                let ph = format!("[PRIVATE_VALUE_{}]", self.counter);
+        let result = self.reload_lists();
+        if result.is_err() && !self.lists.failed {
+            eprintln!("holdback could not read lists.json; fix its contents or permissions");
+        }
+        self.lists.failed = result.is_err();
+        result.map_err(|_| anyhow::anyhow!("holdback could not read lists.json; fix its contents or permissions"))
+    }
+
+    fn reload_lists(&mut self) -> Result<()> {
+        let text = optional_private(&self.lists.path)?;
+        if self.lists.loaded == text {
+            return Ok(());
+        }
+        let file = parse_lists(text.as_deref())?;
+        let replace: HashSet<String> = list_items(&file, "replace").map(str::to_owned).collect();
+        for value in &replace {
+            if !self.to_ph.contains_key(value) {
+                let ph = self.next_placeholder("PRIVATE_VALUE")?;
                 let now = now_secs();
-                self.learn(&value, &ph, Some(EntryMeta { session: None, created: now, used: now }), false, "");
-                self.dirty = true;
+                self.learn(value, &ph, Some(EntryMeta { created: now, used: now, ..Default::default() }), false, "");
             }
         }
+        self.lists.keep = list_items(&file, "keep").map(str::to_owned).collect();
+        self.lists.replace = replace;
+        self.lists.loaded = text;
+        self.history_cache.clear();
+        Ok(())
     }
 
     /// How many private values `text` holds, without learning them. For text that cannot be redacted.
     pub fn count(&mut self, text: &str) -> Result<usize> {
-        Ok(self.spans(text)?.0.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count())
+        Ok(self.spans(text)?.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count())
     }
 
     /// How many high-confidence structural secrets `text` holds (not kept by the user), without learning them.
@@ -381,7 +537,7 @@ impl Vault {
     }
 
     /// Whether a known value is replaced where the detector did not find it.
-    fn spreads(&self, value: &str) -> bool {
+    fn spreads(&self, value: &str, session: &str) -> bool {
         if self.lists.replace.contains(value) {
             return true;
         }
@@ -401,7 +557,7 @@ impl Vault {
             || (ph.starts_with("[SECRET_") && chars >= 8 && !value.chars().all(|c| c.is_ascii_digit() || c == '.'))
             || (ph.starts_with("[ACCOUNT_NUMBER_") && chars >= 8)
             || (ph.starts_with("[PRIVATE_PHONE_") && value.chars().filter(|c| c.is_ascii_digit()).count() >= 7);
-        high_precision || self.seen.get(value).is_some_and(|s| s.texts >= 2)
+        high_precision || matches!(self.seen.get(value).and_then(|s| s.evidence.get(session)), Some(TextEvidence::Repeated))
     }
 
     /// Where the values the user always replaces occur in `text`, each widened over the detector's spans it
@@ -431,14 +587,18 @@ impl Vault {
 
     /// The parts of `text` to replace, in order, each with its placeholder: the values the user always replaces,
     /// what the detector and the rules found, then values known from the same session that the detector missed here.
-    /// Placeholders already in the text are left alone.
-    pub fn replacements_in(&mut self, text: &str, session: Option<&str>) -> Result<Vec<(usize, usize, String)>> {
-        let (spans, new_text) = self.spans(text)?;
+    /// Placeholders already in the text are left alone. `log` notes each value that the saved map does not hold yet
+    /// in `sightings.log`: hook mode is about to hand them out, which saves them.
+    fn replacements_in(&mut self, text: &str, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
+        let spans = self.spans(text)?;
+        let session_key = session.unwrap_or("");
+        let text_id = self.cache.hasher().hash_one(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
+        let mut logged = HashSet::new();
         for &(start, end) in &listed {
             let value = &text[start..end];
-            out.push((start, end, self.placeholder_in(value, "private_value", session)));
+            out.push((start, end, self.placeholder_in(value, "private_value", session)?));
         }
         for sp in spans {
             let value = &text[sp.start..sp.end];
@@ -448,19 +608,22 @@ impl Vault {
             {
                 continue;
             }
-            if !self.to_ph.contains_key(value) {
-                self.log_sighting(&sp.label, value, &context(text, sp.start, sp.end));
+            let saved = self.to_ph.get(value).and_then(|ph| self.meta.get(ph)).is_some_and(|m| m.saved);
+            if log && !saved && logged.insert(value) {
+                self.log_sighting(&sp.label, value, &context(text, sp.start, sp.end))?;
             }
-            let ph = self.placeholder_in(value, &sp.label, session);
+            let ph = self.placeholder_in(value, &sp.label, session)?;
             let seen = self.seen.entry(value.to_string()).or_default();
             seen.detected += 1;
-            seen.texts += new_text as usize;
+            let evidence = seen.evidence.entry(session_key.to_owned()).or_insert(TextEvidence::First(text_id));
+            if matches!(evidence, TextEvidence::First(first) if *first != text_id) {
+                *evidence = TextEvidence::Repeated;
+            }
             out.push((sp.start, sp.end, ph));
         }
-        let session_key = session.unwrap_or("");
         if let Some(known) = self.active.get(session_key) {
             for value in known {
-                if !text.contains(value.as_str()) || !self.spreads(value) {
+                if !text.contains(value.as_str()) || !self.spreads(value, session_key) {
                     continue;
                 }
                 for at in whole_matches(text, value) {
@@ -484,80 +647,175 @@ impl Vault {
     }
 
     pub fn replacements(&mut self, text: &str) -> Result<Vec<(usize, usize, String)>> {
-        self.replacements_in(text, None)
+        self.replacements_in(text, None, false)
     }
 
-    /// Replace private values with placeholders, scoping known-value spread to `session`.
-    /// When `history_slot` is given for a resent proxy message (or system prompt), returns the exact redacted text
-    /// previously sent for `(session, history_slot, text)` when available, preserving byte-identical prompt-cache prefixes.
-    pub fn redact_proxy(&mut self, text: &str, session: &str, history_slot: Option<&str>, allow_cached: bool) -> Result<String> {
-        if text.trim().is_empty() {
-            return Ok(text.to_string());
-        }
-        if let Some(slot) = history_slot {
-            let key = (session.to_string(), slot.to_string(), text.to_string());
-            if allow_cached && let Some(prev) = self.history_cache.get(&key) {
-                return Ok(prev.clone());
-            }
-            let out = self.redact_in(text, Some(session))?;
-            if self.history_cache.len() >= CACHE_LIMIT {
-                self.history_cache.clear();
-            }
-            self.history_cache.entry(key).or_insert_with(|| out.clone());
-            return Ok(out);
-        }
-        self.redact_in(text, Some(session))
-    }
-
-    /// Replace private values with placeholders, scoping known-value spread to `session`.
-    pub fn redact_in(&mut self, text: &str, session: Option<&str>) -> Result<String> {
+    /// Replace private values with placeholders, scoping known-value spread to `session`, and add each placeholder
+    /// written to `wrote`.
+    fn rewrite(&mut self, text: &str, session: Option<&str>, log: bool, wrote: &mut HashSet<String>) -> Result<String> {
         if text.trim().is_empty() {
             return Ok(text.to_string());
         }
         let (mut out, mut last) = (String::with_capacity(text.len()), 0);
-        for (start, end, ph) in self.replacements_in(text, session)? {
+        for (start, end, ph) in self.replacements_in(text, session, log)? {
             out.push_str(&text[last..start]);
             out.push_str(&ph);
+            wrote.insert(ph);
             last = end;
         }
         out.push_str(&text[last..]);
         Ok(out)
     }
 
-    /// Put original values back. `json_escaped` when the text sits inside a JSON string literal.
-    pub fn restore(&self, text: &str, json_escaped: bool) -> String {
-        if !text.contains('_') {
-            return text.to_string();
+    /// Proxy mode: replace private values in one string of a request, scoping known-value spread to the
+    /// conversation `session`, and add the placeholders written to `wrote`, the request's scope.
+    /// When `history_slot` is given for a resent proxy message (or system prompt), returns the exact redacted text
+    /// previously sent to this upstream for `(session, history_slot, text)` when available, preserving byte-identical prompt-cache prefixes.
+    pub fn redact_proxy(&mut self, text: &str, session: &str, upstream: &str, history_slot: Option<&str>, allow_cached: bool, wrote: &mut HashSet<String>) -> Result<String> {
+        if text.trim().is_empty() {
+            return Ok(text.to_string());
         }
-        let (mut out, mut last) = (String::with_capacity(text.len()), 0);
+        if let Some(slot) = history_slot {
+            self.history_clock += 1;
+            let used = self.history_clock;
+            let key = (upstream.to_string(), session.to_string(), slot.to_string(), text.to_string());
+            if let Some(sent) = self.history_cache.get_mut(&key) {
+                sent.used = used;
+                if allow_cached {
+                    wrote.extend(sent.wrote.iter().cloned());
+                    return Ok(sent.text.clone());
+                }
+            }
+            let mut written = HashSet::new();
+            let out = self.rewrite(text, Some(session), false, &mut written)?;
+            if self.history_cache.len() >= CACHE_LIMIT && !self.history_cache.contains_key(&key) {
+                // the quarter that requests used longest ago goes
+                let mut last_used: Vec<u64> = self.history_cache.values().map(|s| s.used).collect();
+                let cutoff = *last_used.select_nth_unstable(CACHE_LIMIT / 4).1;
+                self.history_cache.retain(|_, s| s.used > cutoff);
+            }
+            self.history_cache.entry(key).or_insert_with(|| Sent { text: out.clone(), wrote: written.iter().cloned().collect(), used });
+            wrote.extend(written);
+            return Ok(out);
+        }
+        self.rewrite(text, Some(session), false, wrote)
+    }
+
+    /// Prepare the replacements for one hook result. The caller grants them only after the entire result passes.
+    pub fn redact_hook(&mut self, text: &str, session: Option<&str>, delivery: &mut HookDelivery) -> Result<String> {
+        let out = self.rewrite(text, session, session.is_some(), &mut delivery.written)?;
+        if session.is_some() {
+            delivery
+                .literal
+                .extend(PLACEHOLDER.find_iter(text).flatten().map(|m| bracketed(m.as_str())).filter(|key| self.to_val.contains_key(key)));
+        }
+        Ok(out)
+    }
+
+    pub fn deliver(&mut self, session: Option<&str>, delivery: HookDelivery) -> Result<()> {
+        let Some(sid) = session else {
+            return Ok(());
+        };
+        let mut before = Vec::new();
+        for ph in delivery.written {
+            if let Some(meta) = self.meta.get(&ph)
+                && !meta.sessions.iter().any(|s| s == sid)
+            {
+                before.push((ph.clone(), meta.clone()));
+                self.hand_out(&ph, sid);
+            }
+        }
+        if let Err(err) = self.save() {
+            self.meta.extend(before);
+            return Err(err);
+        }
+        if !delivery.literal.is_empty() {
+            self.text_seen.entry(sid.to_owned()).or_default().extend(delivery.literal);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn redact_in(&mut self, text: &str, session: Option<&str>) -> Result<String> {
+        let mut delivery = HookDelivery::default();
+        let out = self.redact_hook(text, session, &mut delivery)?;
+        self.deliver(session, delivery)?;
+        Ok(out)
+    }
+
+    fn in_scope(&self, ph: &str, scope: &Scope) -> bool {
+        match scope {
+            Scope::Request(wrote) => wrote.contains(ph),
+            Scope::Session(Some(sid)) => self.meta.get(ph).is_some_and(|m| m.sessions.iter().any(|s| s == sid)),
+            Scope::Session(None) => false,
+        }
+    }
+
+    /// Put back the values of the placeholders in `scope`; known placeholders outside it stay as text, and so does
+    /// placeholder-shaped text that holdback never issued. `json_escaped` when the text sits inside a JSON string
+    /// literal. Also returns how many known placeholders it left as text.
+    pub fn restore(&self, text: &str, json_escaped: bool, scope: &Scope) -> (String, usize) {
+        if !text.contains('_') {
+            return (text.to_string(), 0);
+        }
+        let (mut out, mut last, mut kept) = (String::with_capacity(text.len()), 0, 0);
         for m in PLACEHOLDER.find_iter(text).flatten() {
             out.push_str(&text[last..m.start()]);
             let found = m.as_str();
-            let key = if found.starts_with('[') { found.to_string() } else { format!("[{found}]") };
+            let key = bracketed(found);
             match self.to_val.get(&key) {
-                Some(v) if json_escaped => {
-                    let quoted = serde_json::to_string(v).unwrap();
-                    out.push_str(&quoted[1..quoted.len() - 1]);
+                Some(v) if self.in_scope(&key, scope) => {
+                    if json_escaped {
+                        let quoted = serde_json::to_string(v).unwrap();
+                        out.push_str(&quoted[1..quoted.len() - 1]);
+                    } else {
+                        out.push_str(v);
+                    }
                 }
-                Some(v) => out.push_str(v),
+                Some(_) => {
+                    kept += 1;
+                    out.push_str(found);
+                }
                 None => out.push_str(found),
             }
             last = m.end();
         }
         out.push_str(&text[last..]);
-        out
+        (out, kept)
+    }
+
+    /// The known placeholders in `text` that `session` may not restore: holdback did not hand them to it, and no
+    /// tool output in the session held them as text. A tool call that holds one is denied.
+    pub fn foreign(&self, text: &str, session: Option<&str>) -> Vec<String> {
+        if !text.contains('_') {
+            return vec![];
+        }
+        let seen = session.and_then(|s| self.text_seen.get(s));
+        PLACEHOLDER
+            .find_iter(text)
+            .flatten()
+            .map(|m| bracketed(m.as_str()))
+            .filter(|key| self.to_val.contains_key(key) && !self.in_scope(key, &Scope::Session(session)) && !seen.is_some_and(|s| s.contains(key)))
+            .collect()
     }
 }
 
+/// A placeholder as the map keys it, with its brackets, also when a model wrote it without them.
+fn bracketed(found: &str) -> String {
+    if found.starts_with('[') { found.to_string() } else { format!("[{found}]") }
+}
+
 /// The shape of a text: a for a lowercase letter, A for an uppercase one, 9 for a digit, 文 for any other
-/// letter, everything else as it is. Safe to show and to save.
+/// letter, and x for remaining symbols. Only ASCII punctuation and whitespace keep their shape.
 pub fn shape(text: &str) -> String {
     let one = |c: char| match c {
         'a'..='z' => 'a',
         'A'..='Z' => 'A',
-        '0'..='9' => '9',
+        _ if c.is_numeric() => '9',
         _ if c.is_alphabetic() => '文',
-        _ => c,
+        _ if c.is_ascii_punctuation() || c.is_ascii_whitespace() => c,
+        _ if c.is_whitespace() => ' ',
+        _ => 'x',
     };
     text.chars().map(one).collect()
 }
@@ -596,42 +854,233 @@ impl StreamRestorer {
         StreamRestorer { buf: String::new(), json_escaped }
     }
 
-    pub fn feed(&mut self, piece: &str, vault: &Vault) -> String {
+    /// Restores what is ready of `piece` within `scope`, adding the known placeholders it left as text to `kept`.
+    pub fn feed(&mut self, piece: &str, vault: &Vault, scope: &Scope, kept: &mut usize) -> String {
         self.buf.push_str(piece);
         let cut = TAIL.find(&self.buf).ok().flatten().map(|m| m.start()).unwrap_or(self.buf.len());
         let ready: String = self.buf.drain(..cut).collect();
-        vault.restore(&ready, self.json_escaped)
+        let (out, n) = vault.restore(&ready, self.json_escaped, scope);
+        *kept += n;
+        out
     }
 
-    pub fn flush(&mut self, vault: &Vault) -> String {
+    pub fn flush(&mut self, vault: &Vault, scope: &Scope, kept: &mut usize) -> String {
         let ready = std::mem::take(&mut self.buf);
-        vault.restore(&ready, self.json_escaped)
+        let (out, n) = vault.restore(&ready, self.json_escaped, scope);
+        *kept += n;
+        out
     }
 }
 
 fn write_store(path: &Path, counter: usize, values: &HashMap<String, String>, meta: &serde_json::Map<String, Value>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let payload = if meta.is_empty() { json!({"counter": counter, "values": values}) } else { json!({"counter": counter, "values": values, "meta": meta}) };
+    write_private(path, payload.to_string().as_bytes())
+}
+
+/// Creates `dir` and its missing parents with mode 0700. A folder that exists keeps its mode.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
     }
-    let part = path.with_extension("part");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Writes `bytes` to `path` whole and readable only by the user: a file created with mode 0600 in the same folder,
+/// then renamed over the old one. Creates the folder with mode 0700 when it is missing. When `path` is a symbolic
+/// link, such as a `lists.json` kept in a dotfiles repository, the file goes beside the link's target and replaces
+/// the target, so the link stays a link.
+pub fn write_private(path: &Path, mut bytes: &[u8]) -> Result<()> {
+    replace_with_private(path, &mut bytes)
+}
+
+fn replace_with_private(path: &Path, input: &mut impl io::Read) -> Result<()> {
+    let path = &link_target(path)?;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    private_dir(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let name = path.file_name().context("a file name")?.to_string_lossy();
+    let part = dir.join(format!(".{name}.{}.part", std::process::id()));
+    let _ = std::fs::remove_file(&part);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let payload = if meta.is_empty() { json!({"counter": counter, "values": values}) } else { json!({"counter": counter, "values": values, "meta": meta}) };
-    std::io::Write::write_all(&mut options.open(&part)?, payload.to_string().as_bytes())?;
-    std::fs::rename(&part, path)?;
+    let written = options.open(&part).and_then(|mut file| io::copy(input, &mut file)).and_then(|_| std::fs::rename(&part, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written.with_context(|| format!("could not write {}", path.display()))
+}
+
+/// The file that `path` names once its symbolic links are followed, which need not exist yet; `path` itself when it
+/// is not a link.
+fn link_target(path: &Path) -> Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    // as many links as the kernel follows before it gives up
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&path) else { return Ok(path) };
+        path = path.parent().unwrap_or(Path::new("")).join(to);
+    }
+    bail!("{} is a loop of symbolic links", path.display())
+}
+
+fn needs_tightening(file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(file.metadata()?.permissions().mode() & 0o077 != 0)
+    }
+    #[cfg(not(unix))]
+    { let _ = file; Ok(false) }
+}
+
+fn tighten(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    if needs_tightening(file)? {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
-/// Prune `store` offline (without loading the neural model) when no local proxy is running.
+// Appending to a formerly shared inode would let existing readers see new sightings.
+fn secure_sightings(path: &Path) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => bail!("sightings.log must be a regular file"),
+        Ok(_) => {
+            let mut file = File::open(path)?;
+            if needs_tightening(&file)? {
+                replace_with_private(path, &mut file)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn read_private(path: &Path) -> io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "expected a regular file"));
+    }
+    let mut file = File::open(path)?;
+    tighten(&file)?;
+    io::read_to_string(&mut file)
+}
+
+fn optional_private(path: &Path) -> io::Result<Option<String>> {
+    match read_private(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    private_dir(path.parent().context("lock file needs a parent directory")?)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "expected a regular lock file");
+    #[cfg(unix)]
+    anyhow::ensure!(std::os::unix::fs::MetadataExt::nlink(&meta) == 1, "expected a dedicated lock file");
+    tighten(&file)?;
+    Ok(file)
+}
+
+/// Keep the lock file in place. Closing the handle releases the kernel lock, even on an unclean exit.
+pub fn lock_state(dir: &Path) -> Result<File> {
+    let file = lock_file(&dir.join("state.lock")).context("could not open state directory lock")?;
+    file.try_lock().context("could not lock state directory; another holdback process may be using it")?;
+    Ok(file)
+}
+
+/// Only a held kernel lock makes its recorded port current. An old lock file survives a restart.
+pub fn state_serves(dir: &Path, port: u16) -> bool {
+    let Ok(mut file) = lock_file(&dir.join("state.lock")) else { return false };
+    matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+        && io::read_to_string(&mut file).is_ok_and(|owner| owner == port.to_string())
+}
+
+/// Creates `path` as a new, empty file that only the user can read, for a log. Creates the folder with mode 0700
+/// when it is missing. A file of the same name is replaced, so that a handle on it reads nothing that follows.
+pub fn create_private(path: &Path) -> Result<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    private_dir(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    if let Err(e) = std::fs::remove_file(path) && e.kind() != ErrorKind::NotFound {
+        return Err(e.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).with_context(|| format!("could not create {}", path.display()))?;
+    tighten(&file)?;
+    Ok(file)
+}
+
+pub fn read_lists(path: &Path) -> Result<Value> {
+    parse_lists(optional_private(path).context("could not read lists.json")?.as_deref())
+}
+
+fn parse_lists(text: Option<&str>) -> Result<Value> {
+    let Some(text) = text else { return Ok(json!({})) };
+    let invalid = || anyhow::anyhow!("invalid lists.json: expected an object with string lists");
+    let file = crate::checked_json::parse(text.as_bytes()).map_err(|_| invalid())?;
+    if !file.is_object() || ["keep", "replace"].iter().any(|key| {
+        file.get(key).is_some_and(|items| !items.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+    }) {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+fn list_items<'a>(file: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
+    file[key].as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// `holdback keep` and `holdback replace`: adds `values` to `list` ("keep" or "replace") in the lists file and takes
+/// them off the other list. Writes the file only when there are values, and returns both lists.
+pub fn correct(path: &Path, list: &str, values: &[String]) -> Result<Value> {
+    // Renaming the policy replaces its inode. Serialize edits on a separate, stable file beside the target.
+    let _lock = if values.is_empty() { None } else {
+        let lock = lock_file(&link_target(path)?.with_file_name("lists.lock"))?;
+        lock.lock().context("could not lock lists.json for editing")?;
+        Some(lock)
+    };
+    let mut file = read_lists(path)?;
+    for key in ["keep", "replace"] {
+        let mut items: Vec<String> = list_items(&file, key).map(str::to_owned).filter(|v| !values.contains(v)).collect();
+        if key == list {
+            items.extend(values.iter().cloned());
+        }
+        file[key] = json!(items);
+    }
+    if !values.is_empty() {
+        write_private(path, serde_json::to_string_pretty(&file)?.as_bytes())?;
+    }
+    Ok(file)
+}
+
+/// Prune `store` offline (without loading the neural model) when no local proxy is running. A map from holdback 0.6
+/// is read as `EntryMeta::read` says: the entries that proxy requests added count as removed, and the file is
+/// written in today's form.
 pub fn prune_file(store: &Path, lists: &Path, older_than_days: Option<u64>, include_retired: bool, dry_run: bool) -> Result<(usize, usize)> {
     if !store.exists() {
         return Ok((0, 0));
     }
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(store)?)?;
-    let lists_val: Value = std::fs::read_to_string(lists).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let list_set = |k: &str| -> HashSet<String> { lists_val[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() };
+    let saved: Value = serde_json::from_str(&read_private(store)?)?;
+    let lists_val = read_lists(lists)?;
+    let list_set = |k: &str| -> HashSet<String> { list_items(&lists_val, k).map(str::to_owned).collect() };
     let (keep, replace) = (list_set("keep"), list_set("replace"));
     let counter = saved["counter"].as_u64().unwrap_or(0) as usize;
     let cutoff = older_than_days.map(|days| now_secs().saturating_sub(days.saturating_mul(86_400)));
@@ -640,30 +1089,55 @@ pub fn prune_file(store: &Path, lists: &Path, older_than_days: Option<u64>, incl
     let mut kept_vals: HashMap<String, String> = HashMap::new();
     let mut kept_meta = serde_json::Map::new();
     let mut removed = 0usize;
+    let mut upgrade = Upgrade::default();
     for (ph, val) in saved["values"].as_object().into_iter().flatten() {
         let Some(v) = val.as_str() else { continue };
+        let Some(meta) = EntryMeta::read(meta_in.and_then(|m| m.get(ph)), &mut upgrade) else { continue };
         let label = placeholder_label(ph);
         let retired = refine(v, &[Span { start: 0, end: v.len(), label }]).is_empty();
-        let entry_meta = meta_in.and_then(|m| m.get(ph));
-        let ts = entry_meta
-            .map(|e| e["used"].as_u64().unwrap_or(0).max(e["created"].as_u64().unwrap_or(0)))
-            .filter(|&t| t > 0)
-            .unwrap_or(fallback_age);
+        let ts = Some(meta.used.max(meta.created)).filter(|&t| t > 0).unwrap_or(fallback_age);
         let drop_it = !replace.contains(v)
-            && ((include_retired && (retired || keep.contains(v))) || cutoff.is_some_and(|cut| ts <= cut));
+            && ((include_retired && (retired || keep.contains(v) || meta.sessions.is_empty())) || cutoff.is_some_and(|cut| ts <= cut));
         if drop_it {
             removed += 1;
         } else {
             kept_vals.insert(ph.clone(), v.to_string());
-            if let Some(m) = entry_meta {
-                kept_meta.insert(ph.clone(), m.clone());
-            }
+            kept_meta.insert(ph.clone(), meta.to_json());
         }
     }
-    if !dry_run && removed > 0 {
+    removed += upgrade.removed;
+    if !dry_run && (removed > 0 || upgrade.any()) {
         write_store(store, counter, &kept_vals, &kept_meta)?;
     }
     Ok((removed, kept_vals.len()))
+}
+
+/// What `holdback doctor` reports about a saved map, counts only.
+pub struct SavedCounts {
+    /// entries that stay after the upgrade rules
+    pub values: usize,
+    /// distinct hook sessions they restore in
+    pub sessions: usize,
+    /// entries that restore in no session
+    pub nowhere: usize,
+    /// how a map from holdback 0.6 reads now; all zero for a current map
+    pub upgrade: Upgrade,
+}
+
+pub fn saved_counts(saved: &Value) -> SavedCounts {
+    let mut upgrade = Upgrade::default();
+    let meta = saved["meta"].as_object();
+    let (mut values, mut nowhere, mut sessions) = (0, 0, HashSet::new());
+    for (ph, value) in saved["values"].as_object().into_iter().flatten() {
+        if !value.is_string() {
+            continue;
+        }
+        let Some(m) = EntryMeta::read(meta.and_then(|m| m.get(ph)), &mut upgrade) else { continue };
+        values += 1;
+        nowhere += m.sessions.is_empty() as usize;
+        sessions.extend(m.sessions);
+    }
+    SavedCounts { values, sessions: sessions.len(), nowhere, upgrade }
 }
 
 /// Clear every saved placeholder from `store` offline while keeping `counter` monotonic.
@@ -671,7 +1145,7 @@ pub fn reset_file(store: &Path) -> Result<usize> {
     if !store.exists() {
         return Ok(0);
     }
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(store)?)?;
+    let saved: Value = serde_json::from_str(&read_private(store)?)?;
     let counter = saved["counter"].as_u64().unwrap_or(0) as usize;
     let removed = saved["values"].as_object().map_or(0, |m| m.len());
     write_store(store, counter, &HashMap::new(), &serde_json::Map::new())?;
@@ -680,8 +1154,212 @@ pub fn reset_file(store: &Path) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PLACEHOLDER, StreamRestorer, Vault};
+    use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
     use crate::models::DISTILLED;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+
+    /// Restores every placeholder the map holds, as a reply to a request that held them all would.
+    fn restore_all(vault: &Vault, text: &str) -> String {
+        let all: HashSet<String> = vault.to_val.keys().cloned().collect();
+        vault.restore(text, false, &Scope::Request(&all)).0
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("holdback-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn invalid_lists_fail_closed_and_recover() {
+        let dir = scratch("policy");
+        let lists = dir.join("lists.json");
+        let store = dir.join("values.json");
+        let open = || Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store);
+        let mut vault = open().unwrap();
+        let item = "cerulean-bench-item".to_string();
+        super::correct(&lists, "replace", std::slice::from_ref(&item)).unwrap();
+        vault.refresh().unwrap();
+        for invalid in ["{", "null", "[]", r#"{"keep":"broken"}"#, r#"{"replace":[1]}"#, r#"{"replace":[],"replace":[]}"#] {
+            std::fs::write(&lists, invalid).unwrap();
+            assert!(open().is_err());
+            assert!(vault.refresh().is_err());
+            assert!(vault.lists.replace.contains(&item));
+            for action in ["keep", "replace"] {
+                assert!(super::correct(&lists, action, &["other".into()]).is_err());
+                assert_eq!(std::fs::read_to_string(&lists).unwrap(), invalid);
+            }
+        }
+        std::fs::write(&lists, json!({"keep":[item]}).to_string()).unwrap();
+        vault.refresh().unwrap();
+        assert!(vault.lists.keep.contains(&item) && vault.lists.replace.is_empty());
+        std::fs::remove_file(&lists).unwrap();
+        vault.refresh().unwrap();
+        assert!(vault.lists.keep.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn importing_preserves_live_bindings_and_their_session_grants() {
+        let dir = scratch("live-bindings");
+        let store = dir.join("values.json");
+        let mut v = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let ph = v.placeholder_in("current@example.invalid", "private_email", Some("current")).unwrap();
+        v.hand_out(&ph, "current");
+        let other = "[PRIVATE_EMAIL_1800]";
+        std::fs::write(&store, json!({"counter":1799,"values":{&ph:"earlier@example.invalid",other:"saved@example.invalid"},
+            "meta":{&ph:{"sessions":["earlier"]},other:{"sessions":["earlier"]}}}).to_string()).unwrap();
+        v.keep_in(store).unwrap();
+        assert_eq!(v.restore(&ph, false, &Scope::Session(Some("current"))).0, "current@example.invalid");
+        assert_eq!(v.restore(&ph, false, &Scope::Session(Some("earlier"))).0, ph);
+        assert!(!v.to_ph.contains_key("earlier@example.invalid"));
+        assert_eq!(v.restore(other, false, &Scope::Session(Some("earlier"))).0, "saved@example.invalid");
+        assert_ne!(v.placeholder_in("next@example.invalid", "private_email", None).unwrap(), other);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn masked_shapes_classify_unicode_numbers_and_symbols() {
+        assert_eq!(super::shape("Abç９٣Ⅷ🔷+! ☃"), "Aa文999x+! x");
+    }
+
+    #[test]
+    fn state_lock_follows_directory_lifetime_of_the_owner() {
+        let dir = scratch("state-owner");
+        let owner = super::lock_state(&dir).unwrap();
+        assert!(super::lock_state(&dir).is_err());
+        assert!(super::lock_state(&dir.join("other")).is_ok());
+        drop(owner);
+        assert!(super::lock_state(&dir).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// G13: the saved map, the lists file and `sightings.log` are readable only by the user, and so are the folders
+    /// that holdback creates for them. A file that an earlier release left readable by other users is made private
+    /// when holdback opens it; a folder that exists keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_only_the_user_can_read() {
+        use crate::hooks::tests::{EMAIL, PERSON};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let detector = || DISTILLED.open(&DISTILLED.dir()).unwrap();
+        let text = format!("Contact {PERSON} at {EMAIL}");
+        let root = scratch("private-files");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Files that an earlier release wrote with the default mode, in a folder that exists.
+        let (store, lists, sightings) = (root.join("values.json"), root.join("lists.json"), root.join("sightings.log"));
+        for (path, content) in [(&store, r#"{"counter": 1200, "values": {}}"#), (&lists, r#"{"keep": [], "replace": []}"#), (&sightings, "old record\n")] {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let old_inode = std::fs::metadata(&sightings).unwrap().ino();
+        let mut vault = Vault::open(detector(), lists.clone(), &store).unwrap();
+        assert_ne!(old_inode, std::fs::metadata(&sightings).unwrap().ino());
+        assert_eq!(std::fs::read_to_string(&sightings).unwrap(), "old record\n");
+        assert_eq!([mode(&store), mode(&lists), mode(&sightings)], [0o600; 3], "opening left a file readable by others");
+        vault.redact_in(&text, Some("sess-1")).unwrap();
+        vault.save().unwrap();
+        assert_eq!([mode(&store), mode(&sightings)], [0o600; 2]);
+        assert!(std::fs::read_to_string(&store).unwrap().contains(EMAIL), "the saved map lost a value");
+        assert!(std::fs::read_to_string(&sightings).unwrap().lines().count() > 1, "no sighting was logged");
+        assert_eq!(mode(&root), 0o755, "holdback changed the mode of a folder it did not create");
+
+        // A first start, before either folder exists.
+        let (state, config) = (root.join("state/holdback"), root.join("config/holdback"));
+        let mut vault = Vault::new(detector());
+        vault.keep_in(state.join("values.json")).unwrap();
+        vault.redact_in(&text, Some("sess-1")).unwrap();
+        vault.save().unwrap();
+        super::correct(&config.join("lists.json"), "keep", &["build-cache".to_string()]).unwrap();
+        for dir in [root.join("state"), state.clone(), root.join("config"), config.clone()] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        for file in [state.join("values.json"), state.join("sightings.log"), config.join("lists.json")] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The log of a `holdback serve` that holdback starts is a new file that only the user can read, in folders that
+    /// holdback creates with mode 0700. A log left from an earlier start that others can read is replaced, and a
+    /// handle still open on it reads nothing of the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_log_only_the_user_can_read() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = scratch("server-log");
+        let log = root.join("state/holdback/holdback.log");
+        drop(super::create_private(&log).unwrap());
+        assert_eq!([mode(&root.join("state")), mode(&root.join("state/holdback")), mode(&log)], [0o700, 0o700, 0o600]);
+
+        std::fs::write(&log, "earlier start\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let earlier = std::fs::File::open(&log).unwrap();
+        let mut file = super::create_private(&log).unwrap();
+        std::io::Write::write_all(&mut file, b"this start\n").unwrap();
+        assert_eq!(mode(&log), 0o600);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "this start\n");
+        assert_ne!(earlier.metadata().unwrap().ino(), std::fs::metadata(&log).unwrap().ino(), "the earlier handle reads on");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A saved file that is a symbolic link, such as a `lists.json` kept in a dotfiles repository, stays a link when
+    /// holdback writes it, and its target gets the content with mode 0600: through an absolute link to a file that
+    /// exists and through a relative link to one that does not yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_saved_file_stays_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = scratch("linked-files");
+        let (dotfiles, config) = (root.join("dotfiles"), root.join("config"));
+        for dir in [&dotfiles, &config] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(dotfiles.join("lists.json"), r#"{"keep": [], "replace": []}"#).unwrap();
+        symlink(dotfiles.join("lists.json"), config.join("lists.json")).unwrap();
+        symlink("../dotfiles/values.json", config.join("values.json")).unwrap();
+
+        super::correct(&config.join("lists.json"), "keep", &["build-cache".to_string()]).unwrap();
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), config.join("lists.json"), &config.join("values.json")).unwrap();
+        vault.keep_in(config.join("values.json")).unwrap();
+        super::write_private(&config.join("values.json"), br#"{"counter": 1200, "values": {}}"#).unwrap();
+        for name in ["lists.json", "values.json"] {
+            assert!(config.join(name).symlink_metadata().unwrap().file_type().is_symlink(), "{name} is no longer a link");
+            assert_eq!(std::fs::metadata(dotfiles.join(name)).unwrap().permissions().mode() & 0o777, 0o600, "{name}");
+        }
+        assert!(std::fs::read_to_string(dotfiles.join("lists.json")).unwrap().contains("build-cache"));
+        assert!(std::fs::read_to_string(dotfiles.join("values.json")).unwrap().contains("1200"));
+        assert!(dotfiles.join("lists.lock").is_file());
+        assert_eq!([std::fs::read_dir(&dotfiles).unwrap().count(), std::fs::read_dir(&config).unwrap().count()], [3, 2], "a part file was left");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A conversation in progress keeps the strings that holdback sent for its history while other conversations
+    /// fill the cache, so a resent turn stays byte-identical for the provider's prompt cache, also after the
+    /// conversation learned a value that a fresh redaction of that turn would replace.
+    #[test]
+    fn an_open_conversation_keeps_its_history_while_others_fill_the_cache() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        vault.spread = super::Spread::All;
+        let turn = "Notes for the cobalt release";
+        let mut wrote = HashSet::new();
+        let sent = vault.redact_proxy(turn, "open", "test", Some("m0"), true, &mut wrote).unwrap();
+        vault.placeholder_in("cobalt", "private_value", Some("open")).unwrap(); // a later turn of the conversation learns it
+        assert_ne!(vault.redact_proxy(turn, "open", "test", None, true, &mut wrote).unwrap(), sent, "a fresh redaction sends the same bytes");
+        for i in 0..super::CACHE_LIMIT + super::CACHE_LIMIT / 4 {
+            let (session, slot) = (format!("other-{}", i / 100), format!("m{}", i % 100));
+            vault.redact_proxy(&format!("Other conversation, turn {}", i % 100), &session, "test", Some(&slot), true, &mut HashSet::new()).unwrap();
+            if i % 100 == 99 {
+                assert_eq!(vault.redact_proxy(turn, "open", "test", Some("m0"), true, &mut wrote).unwrap(), sent, "resent after {} other strings", i + 1);
+            }
+        }
+        assert!(vault.history_cache.len() <= super::CACHE_LIMIT);
+    }
 
     /// The detector finds a piece of a value on the replace list, or a span that reaches past it. Nothing of
     /// the listed value stays, and the text comes back whole.
@@ -696,7 +1374,7 @@ mod tests {
         let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
         std::fs::remove_file(store).unwrap();
         std::fs::remove_file(lists).unwrap();
-        assert_eq!(vault.restore(&old, false), "Project Nightjar");
+        assert_eq!(restore_all(&vault, &old),"Project Nightjar");
         assert_eq!(vault.redact_in("Deploy Project Nightjar tonight.", None).unwrap(), format!("Deploy {old} tonight."));
         let cases = [
             ("Deploy Project Nightjar tonight.", "Deploy  tonight."), // the detector finds "Nightjar"
@@ -706,7 +1384,7 @@ mod tests {
         for (text, rest) in cases {
             let redacted = vault.redact_in(text, None).unwrap();
             assert_eq!(PLACEHOLDER.replace_all(&redacted, ""), rest, "{redacted}");
-            assert_eq!(vault.restore(&redacted, false), text);
+            assert_eq!(restore_all(&vault, &redacted), text);
         }
         // a listed value inside what the detector found keeps the detector's placeholder
         assert!(vault.redact_in("Reviewed by Dana Whitfield.", None).unwrap().starts_with("Reviewed by [PRIVATE_PERSON_"));
@@ -717,14 +1395,14 @@ mod tests {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         vault.spread = super::Spread::All;
         vault.lists.replace.insert("Project Nightjar".into());
-        vault.placeholder_in("cargo", "private_value", None); // already in the map when this session starts
-        vault.placeholder_in("unused-canary-item", "private_value", None);
+        vault.placeholder_in("cargo", "private_value", None).unwrap(); // already in the map when this session starts
+        vault.placeholder_in("unused-canary-item", "private_value", None).unwrap();
         assert!(vault.review().is_empty());
 
         let text = "Deploy Project Nightjar with cargo. Email dev@example.com.";
         for _ in 0..2 {
             let redacted = vault.redact_in(text, None).unwrap();
-            assert_eq!(vault.restore(&redacted, false), text);
+            assert_eq!(restore_all(&vault, &redacted), text);
         }
         assert_eq!(vault.stats["private_value"], 4);
         assert_eq!(vault.stats["private_email"], 2);
@@ -738,8 +1416,28 @@ mod tests {
         }
     }
 
-    /// Values learned in one hook session spread only inside that session (and survive a restart for it), while
-    /// legacy v1 entries and other sessions' entries restore without spreading across unrelated sessions.
+    #[test]
+    fn ambiguous_spread_needs_distinct_texts_in_the_same_session() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let value = "Bench";
+        let seed = "Contact: Bench. The owner is Bench.";
+        let other = "Author: Bench";
+        let plain = "Select mode Bench to retry.";
+        vault.count(seed).unwrap();
+        assert!(!vault.redact_in(seed, Some("one")).unwrap().contains(value));
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        vault.cache.clear();
+        vault.redact_in(seed, Some("one")).unwrap();
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        vault.redact_in(other, Some("two")).unwrap();
+        assert_eq!(vault.redact_in(plain, Some("one")).unwrap(), plain);
+        assert_eq!(vault.redact_in(plain, Some("two")).unwrap(), plain);
+        vault.redact_in(other, Some("one")).unwrap();
+        assert!(!vault.redact_in(plain, Some("one")).unwrap().contains(value));
+    }
+
+    /// Values learned in one hook session spread only inside that session (and survive a restart for it). Legacy
+    /// v1 entries do not spread and restore in no session, and plain `prune` removes them.
     #[test]
     fn scopes_spread_by_session_and_prunes_safely() {
         let dir = std::env::temp_dir().join(format!("holdback-v03-vault-{}", std::process::id()));
@@ -755,8 +1453,9 @@ mod tests {
         std::fs::write(&store, v1.to_string()).unwrap();
 
         let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
-        // legacy v1 entry restores, does not spread into session A
-        assert_eq!(vault.restore("[SECRET_499]", false), "LegacyOrchidMarker");
+        // a legacy v1 entry restores in no session and does not spread into session A
+        let legacy = format!("[SECRET_{}]", 499);
+        assert_eq!(vault.restore(&legacy, false, &Scope::Session(Some("sess-a"))), (legacy.clone(), 1));
         assert_eq!(vault.active_values(), 0);
         assert_eq!(vault.retired(), 1);
         assert_eq!(vault.redact_in("using LegacyOrchidMarker here", Some("sess-a")).unwrap(), "using LegacyOrchidMarker here");
@@ -772,37 +1471,120 @@ mod tests {
 
         // reload after restart: sess-a still spreads and restores, sess-b still does not spread
         let mut reloaded = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
-        assert_eq!(reloaded.restore(&in_a, false), "reusing QuietLanternSignal later");
+        assert_eq!(reloaded.restore(&in_a, false, &Scope::Session(Some("sess-a"))).0, "reusing QuietLanternSignal later");
         assert!(!reloaded.redact_in("reusing QuietLanternSignal later", Some("sess-a")).unwrap().contains("QuietLanternSignal"));
         assert!(reloaded.redact_in("reusing QuietLanternSignal later", Some("sess-b")).unwrap().contains("QuietLanternSignal"));
 
-        // prune retired (dry-run then apply) removes "151" and keeps live entries
-        assert_eq!(reloaded.prune(None, true, true).unwrap(), (1, 2));
-        assert_eq!(reloaded.prune(None, true, false).unwrap(), (1, 2));
-        assert_eq!(reloaded.distinct_values(), 2);
+        // plain prune (dry-run then apply) removes "151", which is retired, and the legacy entry, which restores
+        // in no session, and keeps the live one
+        assert_eq!(reloaded.prune(None, true, true).unwrap(), (2, 1));
+        assert_eq!(reloaded.prune(None, true, false).unwrap(), (2, 1));
+        assert_eq!(reloaded.distinct_values(), 1);
         // offline prune/reset helpers match
-        assert_eq!(super::prune_file(&store, &lists, None, true, true).unwrap(), (0, 2));
+        assert_eq!(super::prune_file(&store, &lists, None, true, true).unwrap(), (0, 1));
         let cleared = super::reset_file(&store).unwrap();
-        assert_eq!(cleared, 2);
+        assert_eq!(cleared, 1);
         let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
         assert!(after["values"].as_object().unwrap().is_empty());
         assert!(after["counter"].as_u64().unwrap() >= 501);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn failed_hook_save_grants_no_permission() {
+        let dir = scratch("undelivered");
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        // A directory at the save destination makes the atomic rename fail.
+        let destination = dir.join("values.json");
+        std::fs::create_dir(&destination).unwrap();
+        vault.store = Some(destination);
+        let mut delivery = super::HookDelivery::default();
+        let ph = vault.redact_hook("A contact at orchid@example.invalid", Some("a"), &mut delivery).unwrap();
+        assert!(!delivery.written.is_empty());
+        assert!(vault.deliver(Some("a"), delivery).is_err());
+        assert_eq!(vault.restore(&ph, false, &Scope::Session(Some("a"))).0, ph);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Some models write a placeholder without its brackets, and a stream may cut one anywhere.
     #[test]
     fn restores_placeholders_without_brackets() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
-        let ph = vault.placeholder_in("the value", "private_person", None);
+        let ph = vault.placeholder_in("the value", "private_person", None).unwrap();
         let bare = ph.trim_matches(['[', ']']);
         let other = format!("not X{bare}, {bare}5 or {bare}_A");
-        assert_eq!(vault.restore(&format!("{ph} and {bare}, {other}"), false), format!("the value and the value, {other}"));
+        let mine = HashSet::from([ph.clone()]);
+        let scope = Scope::Request(&mine);
+        assert_eq!(vault.restore(&format!("{ph} and {bare}, {other}"), false, &scope).0, format!("the value and the value, {other}"));
         let text = format!("Ask {bare}. Then {ph}.");
         for cut in 0..=text.len() {
-            let mut stream = StreamRestorer::new(false);
-            let out = stream.feed(&text[..cut], &vault) + &stream.feed(&text[cut..], &vault) + &stream.flush(&vault);
-            assert_eq!(out, "Ask the value. Then the value.", "cut at {cut}");
+            let (mut stream, mut kept) = (StreamRestorer::new(false), 0);
+            let out = stream.feed(&text[..cut], &vault, &scope, &mut kept) + &stream.feed(&text[cut..], &vault, &scope, &mut kept) + &stream.flush(&vault, &scope, &mut kept);
+            assert_eq!((out.as_str(), kept), ("Ask the value. Then the value.", 0), "cut at {cut}");
         }
+        // outside the scope both forms stay as they are, and each counts as kept
+        let (out, kept) = vault.restore(&text, false, &Scope::Request(&HashSet::new()));
+        assert_eq!((out, kept), (text.clone(), 2));
+    }
+
+    /// The saved map keeps the sessions that hook mode handed each placeholder to, so after a restart the
+    /// placeholder still restores in its session and in no other.
+    #[test]
+    fn scope_survives_a_restart() {
+        let dir = scratch("scope-restart");
+        let (store, lists) = (dir.join("values.json"), dir.join("lists.json"));
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
+        vault.keep_in(store.clone()).unwrap(); // as the first hook event does
+        let text = "API_SECRET=QuietLanternSignal";
+        let redacted = vault.redact_in(text, Some("sess-a")).unwrap();
+        assert_ne!(redacted, text);
+        vault.save().unwrap();
+        drop(vault);
+
+        let reloaded = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists, &store).unwrap();
+        assert_eq!(reloaded.restore(&redacted, false, &Scope::Session(Some("sess-a"))), (text.to_string(), 0));
+        assert!(reloaded.foreign(&redacted, Some("sess-a")).is_empty());
+        for other in [Some("sess-b"), None] {
+            assert_eq!(reloaded.restore(&redacted, false, &Scope::Session(other)), (redacted.clone(), 1));
+            assert_eq!(reloaded.foreign(&redacted, other).len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A saved map from holdback 0.6 has no `sessions` lists. At the first start an entry tagged with a hook
+    /// session restores in that session, one tagged with a proxy request is removed, and an untagged one restores
+    /// in no session until plain `prune` removes it. The file is written in today's form at once.
+    #[test]
+    fn reads_a_saved_map_from_0_6() {
+        let dir = scratch("map-0.6");
+        let (store, lists) = (dir.join("values.json"), dir.join("lists.json"));
+        let (hook, proxy, untagged) = (format!("[SECRET_{}]", 601), format!("[SECRET_{}]", 602), format!("[SECRET_{}]", 603));
+        let old = json!({"counter": 603,
+            "values": {(hook.clone()): "HookOrchidMarker", (proxy.clone()): "ProxyOrchidMarker", (untagged.clone()): "PlainOrchidMarker"},
+            "meta": {(hook.clone()): {"session": "sess-a", "created": 1, "used": 1}, (proxy.clone()): {"session": "proxy:anthropic:0a1b", "created": 1, "used": 1}}});
+        std::fs::write(&store, old.to_string()).unwrap();
+        let counts = super::saved_counts(&old);
+        assert_eq!((counts.values, counts.sessions, counts.nowhere), (2, 1, 1));
+        assert_eq!((counts.upgrade.scoped, counts.upgrade.removed, counts.upgrade.unscoped), (1, 1, 1));
+        // the offline prune reads it the same way and writes nothing on a dry run
+        assert_eq!(super::prune_file(&store, &lists, None, false, true).unwrap(), (1, 2));
+
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
+        let in_a = Scope::Session(Some("sess-a"));
+        assert_eq!(vault.restore(&hook, false, &in_a), ("HookOrchidMarker".to_string(), 0));
+        assert_eq!(vault.restore(&hook, false, &Scope::Session(Some("sess-b"))), (hook.clone(), 1));
+        assert_eq!(vault.restore(&proxy, false, &in_a), (proxy.clone(), 0), "removed, so unknown");
+        assert_eq!(vault.restore(&untagged, false, &in_a), (untagged.clone(), 1));
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(file["values"].as_object().unwrap().len(), 2);
+        assert_eq!(file["meta"][&hook]["sessions"], json!(["sess-a"]));
+        assert_eq!(file["meta"][&untagged]["sessions"], json!([]));
+        let counts = super::saved_counts(&file);
+        assert!(!counts.upgrade.any());
+        assert_eq!((counts.values, counts.sessions, counts.nowhere), (2, 1, 1));
+
+        assert_eq!(vault.prune(None, true, false).unwrap(), (1, 1));
+        assert_eq!(vault.restore(&hook, false, &in_a).0, "HookOrchidMarker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

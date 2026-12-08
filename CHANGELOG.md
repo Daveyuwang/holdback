@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+- Linux x86-64 inference uses portable matrix multiplication when the CPU advertises FMA but lacks other instructions the optimized kernel requires.
+
+- Proxy replies restore only placeholders written into the request that produced them. Hook mode grants restoration per session. On upgrade, saved entries from 0.6.x proxy requests are removed. Hook entries with a session restore there, and entries without a session grant no access until handed out again.
+- The proxy checks Anthropic text documents and tool data keys as well as values. A request that would lose an argument is refused. Reply keys keep their model-supplied spellings on collision if all members can be preserved. Otherwise the whole nonstreaming reply returns 502 or the stream ends with an error. Streamed calls are validated before delivery, with a 32 MiB pending-argument limit per response. Anthropic calls with no arguments retain the empty input object supplied at the start of the stream. Completed OpenAI tool calls with an empty argument string are refused.
+- Cached history, system prompts and tool descriptions are scoped to their upstream. Reusing an earlier prefix can repeat a value first missed there. Forwarded headers, query strings, binary media, Anthropic media source URLs and OpenAI `image_url` fields outside tool arguments remain outside text redaction.
+- Claude Code plugin 0.4.4 denies built-ins without a verified way to withhold their results. Ten built-ins and MCP tools have verified formats on Claude Code 2.1.311. Eight built-ins can receive restored arguments. Checked outputs preserve the client's format fields. Successful ToolSearch results pass through whole and unchecked. Withheld outputs grant no session permissions.
+- Hook tool calls fail closed while the detector starts or if the hook cannot authenticate, the hook and server are incompatible, or the tool deadline expires. Typed prompts can be sent unchecked when the local process fails to answer within 25 seconds. Local CLI, hook and plugin startup checks connect directly to the local service even when an HTTP proxy is configured. The installer restarts a running background service when it replaces the executable that service uses.
+- The proxy accepts the three supported protocols and a short list of bodyless routes. The public status shows the running version and detector. Replacement totals, route counts and recent requests require the server secret. Connection diagnostics name the upstream without exposing its address.
+- An invalid or unreadable correction policy stops forwarding and tool calls until repaired. Concurrent corrections preserve each other's edits. One server owns a state directory, and importing a saved map preserves live placeholder bindings. Previously shared sightings logs move to private files. New masked output also masks Unicode digits and symbols.
+- The user guide records the 1.x stability commitments for privacy commands, saved formats and proxy routes. The session review workbench is a preview.
+
 ## 0.6.2
 
 Security release. After upgrading, run `holdback doctor`: it reports a proxy that still runs the old version,

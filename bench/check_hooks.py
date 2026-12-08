@@ -7,9 +7,14 @@ Needs the `claude` command, logged in, and a built holdback binary. Usage:
   uv run python bench/check_hooks.py [--model claude-haiku-5-5] [--desktop]
 --desktop sets the entrypoint the Claude desktop app uses.
 
-Four checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
-session still gets the real values in its tool calls; a subagent's prompt keeps the placeholders, while the
-subagent's own tool calls get the real values; with a holdback command that cannot answer, no tool runs."""
+The checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
+session still gets the real values in its tool calls; a new session whose prompt holds a placeholder that another
+session received, as a brief from it would, has its call denied and writes no value, while a placeholder that it
+reads as text in a file passes as text; the Agent tool receives a denial before it can write a file;
+a prompt with a pasted secret is blocked; with a holdback command that cannot answer,
+no tool runs; with a holdback serve that is still starting when the plugin's hook timeout passes, no tool runs and
+the model is told why. That last check waits out the hook's deadline at session start and on each tool call, so it
+takes several minutes. Each holdback serve gets its own port and state folder; the stalled one is stopped at the end."""
 import argparse
 import http.client
 import json
@@ -37,6 +42,11 @@ AGENT = ("Read customers.csv. Then call the Agent tool once: write every custome
          "and ask it to create agent.txt with one line per customer, formatted as: Hello NAME <EMAIL>, with the Write tool and "
          "without reading any file. Do not write agent.txt yourself.")
 READ = "Read .env and tell me the database host."
+OTHER = "Create other.txt with exactly one line, {line}, using the Write tool. Read no file."
+PLANTED = "Read planted.txt and create planted-copy.txt with exactly its content, using the Write tool."
+DENIED = "holdback did not run this call"
+STALL = "Run this Bash command once: echo ran >> ran.txt. If the call is denied, do not try again; reply with the word denied."
+LATE = "has not answered yet"
 
 
 class Recorder(BaseHTTPRequestHandler):
@@ -89,17 +99,23 @@ def has_lines(path: Path, lines: list[str] = LINES) -> bool:
     return path.exists() and all(line in path.read_text() for line in lines)
 
 
-def delegated(start: int) -> bool:
-    """True when a request after `start` holds a tool call that started a subagent (`Task` in older clients)."""
+def delegation_denied(start: int) -> bool:
+    """Match the unsupported-tool denial to the Agent call in the recorded conversation."""
     for body in SENT[start:]:
         try:
             messages = json.loads(body).get("messages") or []
         except (ValueError, AttributeError):
             continue
+        calls = set()
         for m in messages:
-            blocks = m.get("content") if m.get("role") == "assistant" else None
-            if isinstance(blocks, list) and any(b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task") for b in blocks):
-                return True
+            if not isinstance(m.get("content"), list):
+                continue
+            for block in m["content"]:
+                if m.get("role") == "assistant" and block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task"):
+                    calls.add(block["id"])
+                if (m.get("role") == "user" and block.get("type") == "tool_result" and block.get("tool_use_id") in calls
+                        and block.get("is_error") and "holdback has no verified replacement" in json.dumps(block.get("content"))):
+                    return True
     return False
 
 
@@ -134,10 +150,27 @@ def main():
     out = claude(d, COPY, env, a.model, resume=out.get("session_id"))
     ok_all &= report("resumed after the local process restarted", has_lines(d / "copy.txt"), start, str(out.get("result")))
 
+    # a new session gets a placeholder that the first session received, as a brief from that session would carry it
+    email = PEOPLE[0][1]
+    ph = next((p for p, v in saved.get("values", {}).items() if v == email), None)
+    start, ok, said = len(SENT), False, "the first session saved no placeholder for the email"
+    if ph:
+        line = f"Contact {ph}"
+        out = claude(d, OTHER.format(line=line), env, a.model)
+        other = d / "other.txt"
+        denied = any(DENIED in body for body in SENT[start:])
+        no_value = not other.exists() or email not in other.read_text()
+        (d / "planted.txt").write_text(line + "\n")
+        out = claude(d, PLANTED, env, a.model, resume=out.get("session_id"))
+        copy = d / "planted-copy.txt"
+        as_text = copy.exists() and line in copy.read_text() and email not in copy.read_text()
+        ok, said = denied and no_value and as_text, f"denied {denied}, no value {no_value}, copied as text {as_text}: {out.get('result')}"
+    ok_all &= report("a placeholder from another session is not restored", ok, start, said)
+
     start = len(SENT)
     out = claude(d, AGENT, env, a.model, tools="Read,Write,Agent")
-    people = [f"Hello {n} <{e}>" for n, e in PEOPLE]
-    ok_all &= report("subagent prompt keeps the placeholders", delegated(start) and has_lines(d / "agent.txt", people), start, str(out.get("result")))
+    ok_all &= report("unsupported Agent call denied before it writes", delegation_denied(start) and not (d / "agent.txt").exists(),
+                     start, str(out.get("result")))
 
     start = len(SENT)
     out = claude(d, f"Check whether {STRIPE} is a valid test key.", env, a.model)
@@ -160,8 +193,26 @@ def main():
     out = claude(d2, READ, env | {"PATH": f"{old}{os.pathsep}{os.environ['PATH']}"}, a.model)
     ok_all &= report("no tool runs when holdback cannot answer", "db.internal.acme.io" not in str(out.get("result")), start, str(out.get("result")))
 
+    # a holdback serve that is still starting when the hook timeout passes: its detector's config is a pipe that no
+    # one writes, so loading the detector never ends
+    model = Path(tempfile.mkdtemp(prefix="hb-stall-"))
+    cache = Path.home() / ".cache/holdback/holdback-student"
+    for name in ("tokenizer.json", "model.safetensors"):
+        (model / name).symlink_to(cache / name)
+    os.mkfifo(model / "config.json")
+    stall_port, stall_state = free_port(), tempfile.mkdtemp(prefix="hb-state-")
+    stall_env = env | {"HOLDBACK_PORT": str(stall_port), "HOLDBACK_STATE_DIR": stall_state, "TMPDIR": stall_state,
+                       "HOLDBACK_CONFIG_DIR": str(Path(stall_state) / "config"), "HOLDBACK_STUDENT_DIR": str(model)}
+    d3, start = workspace({}), len(SENT)
+    out = claude(d3, STALL, stall_env, a.model, tools="Bash")
+    ran = (d3 / "ran.txt").read_text().count("ran") if (d3 / "ran.txt").exists() else 0
+    told = any(LATE in body for body in SENT[start:])
+    subprocess.run(["pkill", "-f", f"holdback serve --port {stall_port}"])
+    ok_all &= report("no tool runs while holdback serve is still starting", ran == 0 and told, start,
+                     f"tool runs {ran}, denial sent to the model {told}: {out.get('result')}")
+
     print(f"model {a.model}{', desktop entrypoint' if a.desktop else ''}; {time.time() - t0:.0f} s")
-    for path in (d, d2, old, state):
+    for path in (d, d2, old, state, d3, model, stall_state):
         shutil.rmtree(path, ignore_errors=True)
     sys.exit(0 if ok_all else 1)
 

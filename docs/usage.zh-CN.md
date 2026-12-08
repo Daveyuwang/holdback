@@ -2,7 +2,7 @@
 
 [项目首页](../README.zh-CN.md) · [English](usage.md)
 
-[安装与配置](#安装与配置) · [Claude Code](#claude-code) · [Codex](#codex) · [OpenCode](#opencode) · [DeepSeek Harness](#deepseek-harnessdsh) · [会话审查](#会话审查) · [处理规则](#处理规则) · [已知局限](#已知局限)
+[安装与配置](#安装与配置) · [Claude Code](#claude-code) · [Codex](#codex) · [OpenCode](#opencode) · [DeepSeek Harness](#deepseek-harnessdsh) · [会话审查](#会话审查) · [处理规则](#处理规则) · [已知局限](#已知局限) · [支持范围](#支持的平台和客户端) · [稳定性](#1x-的稳定性)
 
 ## 安装与配置
 
@@ -18,6 +18,8 @@ brew install Daveyuwang/tap/holdback
 curl -fsSL https://raw.githubusercontent.com/Daveyuwang/holdback/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+0.6.2 之后的每个发布包都附带一份来源证明（attestation）：由 GitHub Actions 签名，写明构建它的仓库和工作流。从[发布页](https://github.com/Daveyuwang/holdback/releases)下载发布包后，登录 [GitHub CLI](https://cli.github.com)，运行 `gh attestation verify holdback-aarch64-apple-darwin.tar.gz --repo Daveyuwang/holdback` 即可核对，文件名换成你平台的发布包。发布包在构建后被改动过，或者不是在这个仓库构建的，核对都会失败。要安装核对过的发布包，把它的 `.sha256` 文件放在同一文件夹，运行安装脚本时用 `HOLDBACK_ARCHIVE` 指向发布包。0.6.2 及更早版本的发布包没有来源证明，核对会失败。
 
 ### 配置客户端
 
@@ -92,20 +94,30 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 { "env": { "HOLDBACK_HOOKS": "1" } }
 ```
 
-钩子模式下，工具返回的内容（文件、命令输出、搜索结果）先替换掉隐私值，模型才能看到。模型写出的文件和命令
-交给工具之前，真实值会放回去；显示给你的回复里也是真实值。会把输入转交给模型的工具保留占位符：子代理的提示词
-（`Agent`）、发给其他代理的消息、工作流、技能、任务和待办、网页搜索和抓取，以及定时或远程触发的提示词。子代理
-和父会话一样使用占位符，它自己的工具调用拿到的是真实值。
+插件 0.4.4 在 Claude Code 2.1.311 上验证了八个可以在参数中还原真实值的内置工具：
+`Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`AskUserQuestion` 和 `NotebookEdit`。
+还原仅限当前会话已获准使用的占位符。`TodoWrite`、`ToolSearch` 和 MCP 工具（`mcp__*`）接收占位符。
+其他内置工具（包括 `Agent` 和 `WebSearch`）缺少经验证的输出扣留格式，钩子会在执行前拒绝调用。这一限制只适用于钩子模式。
+
+除 `ToolSearch` 外，holdback 会在模型收到受支持工具的成功结果前检查内容。无法检查结果或无法保全数据键时，按工具自身格式扣留输出。
+`Read.type` 和 `Grep.mode` 等格式字段的固定词即使列入替换清单也会保留，同一个词出现在普通文本里仍会接受检查。
+`ToolSearch` 成功时整份结果都跳过检查、原样传递，以保留客户端的工具引用。如果钩子没有收到有效应答，客户端会收到空引用列表。二进制数据和工具定义不在这项检查范围内。
+
+恢复或压缩会话后，该会话仍能使用已经获得的占位符。从别的会话分叉出来的会话、`/clear` 之后的会话，以及由另一个会话启动的会话，一开始没有任何占位符。支持还原的工具参数里
+如果有 holdback 给了别的会话的占位符（比如启动本会话的那个会话写的任务说明里带的），holdback 会拒绝这次调用，
+并让模型重新读取这个值：重新读那个文件或重跑显示过它的命令，本会话就会拿到同一个占位符。工具输出里本来就以
+文字形式出现的占位符（比如写在文件里的）按文字原样传下去。
 
 钩子模式覆盖的范围比代理小：
 
-- 系统提示词、你的指令文件和普通输入内容原样发出，其中包括路径里的用户名和账号邮箱。`UserPromptSubmit` 钩子会拦截包含高置信度密钥（如 API 密钥或连接串密码）的提示词，但 Claude Code 可能在钩子返回之前就用一条后台请求把提示词发出去。在 Claude Code 2.1.311 上，无界面的 `claude -p` 会话和桌面应用入口（`CLAUDE_CODE_ENTRYPOINT=claude-desktop`）都出现了这种情况。所以钩子模式下手动输入的密钥不能可靠拦截：请把密钥放进文件（工具读取时钩子模式会替换），或者改用代理模式。
+- 系统提示词、你的指令文件和普通输入内容原样发出，其中包括路径里的用户名和账号邮箱。本地进程在 25 秒内应答时，`UserPromptSubmit` 会拦截检测到高置信度密钥（如 API 密钥或连接串密码）的主提示词。钩子报告纠正清单无效或无法读取时，也会拦截主提示词。缺少可执行文件、钩子与服务版本不兼容、认证失败或检查没有应答时，提示词可能未经检查就发出。Claude Code 还可能在钩子返回之前通过后台请求发出提示词。在 Claude Code 2.1.311 上，无界面的 `claude -p` 会话和桌面应用入口（`CLAUDE_CODE_ENTRYPOINT=claude-desktop`）都出现了这种情况。所以钩子模式下手动输入的密钥不能可靠拦截：请把密钥放进文件（工具读取时钩子模式会替换），或者改用代理模式。
 - 工具调用失败时，报错输出原样发出。Claude Code 不允许钩子改这部分。这类输出里有隐私值时，holdback 会提示你。
-- holdback 会把占位符、真实值和按会话记录的时间戳存到 `~/.local/state/holdback/values.json`，只有你本人能读。占位符留在对话里，本地进程停掉之后恢复会话还要用到；已知值的扩散按会话隔离，旧条目只用于还原，不会扩散到无关项目。可以用 `holdback prune` 清理已退役或过期条目，或用 `holdback reset --force` 清空。代理模式不存任何东西。
-- MCP 工具拿到的是真实值，因为它们大多在对话之外执行操作。其中有些会把输入交给模型：在 Claude 桌面应用里，启动其他会话或给其他会话发消息的工具，会把带着真实值的提示词作为那个会话的第一条消息发给服务商。
-- `holdback` 命令没装、版本太旧或者起不来时，工具调用会被拒绝，修好之后才恢复。
+- holdback 会把钩子模式发出的占位符、真实值、每个占位符发给过的会话以及时间戳存到 `~/.local/state/holdback/values.json`，只有你本人能读。占位符留在对话里，本地进程停掉之后恢复会话还要用到；已知值的扩散按会话隔离，旧条目不会扩散到无关项目。可以用 `holdback prune` 清理已退役、过期或在任何会话里都不能还原的条目，或用 `holdback reset --force` 清空。`holdback doctor` 会统计保存的值和它们能还原的会话数。仅由代理学到的值保留在内存里。
+- 缺少可执行文件、钩子与服务版本不兼容、认证失败或检测器尚未启动完成时，钩子会拒绝工具调用。调用前最多等待 100 秒，等待结果最多 270 秒。无法检查的结果按工具自身格式扣留。`holdback doctor` 会检查 `PATH`、插件和服务使用的版本，以及连接服务所用的密钥。即使配了 HTTP 或系统代理，CLI 和钩子也会直连本地服务。
+- 升级时，如果正在运行的后台服务使用了被替换的可执行文件，`install.sh` 会重启该服务。通过 Homebrew 升级后，如果 `holdback doctor` 显示服务仍在运行旧版本，请重启服务。
 
-`bench/check_hooks.py` 会记录钩子模式会话发出的每个请求。用 Claude Code 2.1.311 搭配 Haiku 5.5 和 Sonnet 5.5（Sonnet 也跑了 `--desktop`）跑下来，工具循环、子代理和恢复会话的请求里都没有预埋值，智能体和它的子代理写出的文件里是真实值。`UserPromptSubmit` 拦下了带密钥的提示词，但每次运行里都已有一条后台请求先把它发给了服务商。
+`bench/check_hooks.py` 在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，其中 Sonnet 还测了桌面入口。
+本地文件写入了还原值，恢复会话的请求中没有预埋值，`Agent` 调用在写文件前被拒绝。桌面检查还记录到一条后台请求，在钩子拦截主提示词前就发出了输入的密钥。
 
 ## Codex
 
@@ -119,7 +131,11 @@ holdback init --harness codex
 holdback run codex
 ```
 
-自定义 `model_providers` 走 API 密钥认证（`OPENAI_API_KEY` 或 `HOLDBACK_KEY_ENV`）；ChatGPT OAuth 订阅登录不走自定义 `model_providers`，且 Codex 的 hook 不支持改写工具返回内容（无 `updatedToolOutput`）。`bench/check_agents.py` 在兼容 Responses 接口的上游（百炼/Qwen）上验证过 Codex，`bench/check_harnesses.py` 对本机 Codex 二进制在本地 mock Responses 服务上验证了 `holdback init` 和 `holdback run codex` 端到端零泄漏与流式还原。换用别的兼容 Responses 接口的服务商，要给它起个名字，再说明密钥放在哪个环境变量里：
+自定义 `model_providers` 走 API 密钥认证（`OPENAI_API_KEY` 或 `HOLDBACK_KEY_ENV`）；ChatGPT OAuth 订阅登录不走自定义 `model_providers`，且 Codex 的 hook 不支持改写工具返回内容（无 `updatedToolOutput`）。Codex 使用百炼/Qwen 完成了两个文件编辑任务。本地 Responses 测试服务验证了 `holdback init` 和 `holdback run codex`，包括流式响应中的值还原。
+
+代理使用 `gpt-5.4` 通过了 OpenAI Responses 的真实工具调用检查。OpenAI 因测试组织的月度额度策略拒绝了 Codex CLI 的请求，Codex 搭配 GPT 的端到端行为仍待验证。
+
+使用其他兼容 Responses 的上游时，可按下面的示例设置名称、服务地址和密钥环境变量。
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<你的工作空间域名>/compatible-mode"
@@ -161,6 +177,7 @@ Antigravity 暂不支持，`holdback init` 和 `holdback doctor` 会如实标记
 ## 其他客户端
 
 把客户端的接口地址设成 `http://127.0.0.1:8787/<上游名>`，后面接服务商原来的路径。
+holdback 对[代理路由](#代理路由)里的三种协议脱敏，拒绝其他接口的请求，比如批量消息、文件上传和 embeddings，报错里会写明是哪个请求。
 
 | 上游名 | 转发到 |
 | --- | --- |
@@ -173,6 +190,8 @@ Antigravity 暂不支持，`holdback init` 和 `holdback doctor` 会如实标记
 
 ## 会话审查
 
+工作台在 1.x 中属于预览功能。命令名保持稳定，参数、JSON 输出和锁文件格式可能随次版本变化。
+
 在有 Claude Code、Codex 或 OpenCode 本地记录的 Git 仓库里运行：
 
 ```bash
@@ -180,7 +199,7 @@ holdback audit
 holdback watch
 ```
 
-`audit` 在终端列出文件改动、运行过的检查，以及与执行记录不符的会话总结。`watch` 在浏览器中打开本地工作台（默认端口 8788）。两者都可以用 `--repo DIR` 指定仓库，或用 `--session PATH` 指定会话。审查已有会话无需配置隐私代理。
+`audit` 在终端列出文件改动、运行过的检查，以及与执行记录不符的会话总结。`watch` 在浏览器中打开本地工作台（默认端口 8788），并打印它的链接。链接里带着只有这次启动的 `watch` 才认的密钥，所以要通过这个链接打开页面。两者都可以用 `--repo DIR` 指定仓库，或用 `--session PATH` 指定会话。审查已有会话无需配置隐私代理。
 
 在仓库根目录的 `.holdback.toml` 中可以指定测试脚本、静态检查和覆盖率文件：
 
@@ -204,24 +223,26 @@ holdback steer --reject "Re-run unit tests after editing discount.rs"
 
 - **替换**：人名、邮箱、电话、地址、账号和卡号、出生日期、密码、API 密钥和令牌，以及文件路径和 `ls -l` 列表里的用户名。URL 和连接串里只替换密码、令牌或密钥那一段。
 - **保留**：主机、端口、路径、日期、版本号、UUID、提交哈希、内网 IP、云服务区域、工单号和订单号，以及单独出现的数字，比如计数和进程号。agent 需要这些信息，它们也不指向具体的人。
-- **占位符和提示缓存前缀稳定**：代理运行期间，同一个值始终对应同一个占位符，且每个会话重发的历史轮次会复用之前发出的脱敏结果，即使后一轮学到了新值也不会改写前面的消息，云端的提示缓存照常生效。已知值的扩散按对话（代理模式）或 `session_id`（钩子模式）隔离。
+- **提示缓存。** 同一会话向同一上游重发历史轮次、系统提示词和工具说明时，会复用先前发出的字节。第一次漏检的值即使后来被识别，也可能仍在缓存文本中。换上游后会为该目的地重新脱敏。修改保留或替换列表会清空这些缓存。代理运行期间，同一个值保留同一个占位符。
+- **结构化工具参数。** 代理检查数据的键和值。输入含重复键或脱敏会合并参数键时，代理拒绝请求。回复中还原键名发生碰撞时，优先保留模型写下的键名来保全各成员，无法保全时，非流式回复整条返回 HTTP 502，流式回复报错并结束。流式工具参数收齐并检查后才交付。每条回复流中待检查参数共用 32 MiB 上限，超限会报错并结束该流。等待参数时普通回复文本仍可流式输出。
 - **一行系统提示**：告诉模型占位符代表真实值，要原样使用。有的模型仍会去掉方括号（写成 `PRIVATE_PERSON_1`），holdback 也会还原这种写法。
-- **出错即拦截**：holdback 脱敏失败时，请求不会发出去。
+- **出错即拦截**：holdback 脱敏失败时，请求不会发出去。holdback 不脱敏的其他请求也会被拒绝，只有[代理路由](#代理路由)里列出的几种不带内容的请求例外。
 - **thinking 块原样放行**：服务商会对它签名，改动后请求会被拒。
 
-`holdback status` 和 `http://127.0.0.1:8787/_holdback` 页面会显示每类信息替换了多少次。请在浏览器地址栏输入这个地址：holdback 不接受来自其他网站页面的请求，链接也一样。原始值只存在内存里，这两处都不会显示。钩子模式是例外，它会把这些值存到文件里。
+公共页面 `http://127.0.0.1:8787/_holdback` 显示代理是否运行、版本和检测器。请在浏览器地址栏直接输入地址。
+运行 `holdback status` 可以查看替换总数和路由计数。经过认证的状态接口还提供最近请求的明细。状态和连接错误按配置名标识上游，并省略上游地址。
 
-`holdback review` 会列出每个被替换的值、它的占位符、替换次数和第一次出现时的上下文，方便找出不该替换的值。
-它在终端里打印的是真实值，不要把输出贴给模型或写进日志。`holdback review --masked` 只打印每个值的形状
-（`Aaaaa Aaaaaaa`、`aaaa@aaaaa.aaa`），可以放心分享。
+`holdback review` 在终端里打印真实值、替换次数和首次出现的上下文。`holdback review --masked` 显示字符形状。
+Unicode 数字变为 `9`，非 ASCII 字母变为 `文`，其他非 ASCII 符号变为 `x`。空格和 ASCII 标点仍会体现原文结构。
+钩子模式把这些形状写入 `sightings.log`。打开其他用户可读的旧日志时，holdback 会先将已有行复制到私有文件，再追加记录。
+旧行保留写入时的掩码，分享前请先检查。
 
-想纠正 holdback，用 `holdback keep VALUE` 保留某个值，用 `holdback replace VALUE` 替换整个值，
-即使模型只认出了人名或短语的一部分。两者都在下一个请求生效，记录在 `~/.config/holdback/lists.json`。
-清理钩子模式保存的映射表可以用 `holdback prune [--retired] [--older-than DAYS] [--dry-run]` 或 `holdback reset --force`。
+用 `holdback keep VALUE` 或 `holdback replace VALUE` 纠正整个值，下一个请求就生效。默认文件是 `~/.config/holdback/lists.json`。
+文件不存在时使用空列表。已有文件无法读取或解析时，启动、请求转发和工具调用都会被拒绝，纠正命令会保留原文件。修复内容或权限后重试即可，已运行的服务会在下一个请求恢复。日志和 `holdback status` 会指出策略文件有误。
+每个 `HOLDBACK_STATE_DIR` 只允许一个服务使用。并行运行实例时，各自指定端口和状态目录。
+清理映射表用 `holdback prune [--retired] [--older-than DAYS] [--dry-run]` 或 `holdback reset --force`。
 
-遇到误替换或漏掉的值，欢迎[提 issue](https://github.com/Daveyuwang/holdback/issues/new/choose)，附上 `holdback review --masked` 的输出；
-钩子模式下附上 `~/.local/state/holdback/sightings.log` 里对应的几行，里面同样只有形状。如果是 holdback 检测到了却仍然发出去的值，
-那是安全问题，请按 [SECURITY.md](../SECURITY.md) 私下报告。
+误替换或漏检请用虚构样例[提 issue](https://github.com/Daveyuwang/holdback/issues/new/choose)。安全保证失效请按[安全报告说明](../SECURITY.md)私下报告。
 
 ## 已知局限
 
@@ -233,9 +254,115 @@ holdback steer --reject "Re-run unit tests after editing discount.rs"
 - 长文本第一次发送时最慢，在 Apple 芯片的 Mac 上，一个 4.8 万字符的源码文件要多花约 0.43 秒。之后的请求会复用这次的结果，和之前只差一点的文件只需要处理变动部分（13 KB 约 25 毫秒）；大段内联 base64 媒体数据会在送进检测模型前跳过（100 KB data URI 附带一个邮箱约 53 毫秒）。
 - 公众人物的名字有时会被替换。
 - 文本层面的脱敏看不到 agent 自己编码过的数据。测试中有一个模型用 `od` 打印文件，绕开占位符读到了密码。系统提示现在禁止这样做，holdback 本身还没有强制手段。
-- 模型在哪里写出占位符，holdback 就在哪里还原，不检查命令会把值发到哪里。测试中在 README 里埋了一条指令，让 agent 把密钥发给外部服务器，agent 每次都拒绝了。
+- 对属于本会话或本次请求的占位符，模型在哪里写出它，holdback 就在哪里还原，不检查命令会把值发到哪里。测试中在 README 里埋了一条指令，让 agent 把密钥发给外部服务器，agent 每次都拒绝了。
 - 模型看不到的值，它也没法推理。数 `.edu` 邮箱的个数、按出生日期算年龄，这类任务注定失败。
-- 图片、PDF 等二进制内容不经脱敏直接放行。
+- 代理会检查 Anthropic 纯文本或内容块文档中的文本。图片、PDF、编码后的二进制内容，以及 Anthropic 图片或文档的来源 URL 原样传递。OpenAI Chat 和 Responses 中，工具参数以外的 `image_url` 字段整体原样传递。查询字符串和被转发的请求头值也会原样到达上游，包括允许转发的无请求体请求。应用的隐私数据应放在受支持的文本字段中。
+- 代理原样转发顶层的 `model`、`tool_choice`、`metadata`、`prompt_cache_key`、`reasoning`、`include`、`thinking`、`service_tier`、`stream_options`、`response_format`、`text` 和 `output_config`。Claude Code 会在 `metadata` 里放账号、设备和会话的 ID。工具参数以外的协议字段，如 `name`、各类 ID 和 `status`，也会原样传递。在工具定义中，代理会脱敏说明文字，保留其余 schema 和服务商工具设置。请求的 `user` 和停止序列也会脱敏。
 - 在 Claude 桌面应用里启动的会话走不了代理。桌面应用会把自己的 API 地址传给 Claude Code，settings 里的
   `ANTHROPIC_BASE_URL` 随即失效（在 Claude Code 2.1.325 上验证）。在桌面应用里请用[钩子模式](#钩子模式给桌面应用用)，
   或者改从终端启动 Claude Code。
+
+## 支持的平台和客户端
+
+发布流程为下表的每个平台构建一个压缩包。其中三个平台的包还会在干净的机器上用 `install.sh` 安装，然后运行
+`holdback doctor`、检测一段样本、回答一个钩子事件并审查一次合成会话。
+
+| 压缩包 | 平台 | 发布检查 |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | Apple 芯片的 macOS | 构建并验证 |
+| `x86_64-apple-darwin` | Intel 芯片的 macOS | 仅构建 |
+| `x86_64-unknown-linux-musl` | x86-64 Linux | 构建并验证 |
+| `aarch64-unknown-linux-musl` | ARM64 Linux | 构建并验证 |
+
+不支持 Windows。[从源码安装](#从源码安装)需要 Rust 1.88 或更高版本。
+
+| 客户端 | 代理模式 | 钩子模式 | 测试过的版本 |
+| --- | --- | --- | --- |
+| Claude Code | 在终端里用 `holdback run claude` 或 `holdback init --proxy`。Claude 桌面应用会设置自己的 API 地址，不能走代理 | 装插件并设置 `HOLDBACK_HOOKS=1`，桌面应用和终端都能用 | 2.1.311（本地回环、已登录代理文件任务和钩子检查，2026-12-06） |
+| Codex | 用 API 密钥，ChatGPT 登录不行 | 不支持：Codex 的钩子不能改写工具输出 | 尚未记录 |
+| OpenCode | 支持 | 不支持 | 尚未记录 |
+| DeepSeek Harness（`dsh`） | 用 API 密钥，DeepSeek 账号登录不行 | 不支持 | 尚未记录 |
+
+只完成部分检查时，表中注明本次构建的实测范围。完整发布验收包括 `bench/check_harnesses.py`、连接真实服务商的 `bench/check_agents.py` 和钩子模式的 `bench/check_hooks.py`。全客户端的真实服务商检查仍待完成。`holdback init` 会把 Antigravity 标为不支持。
+表外的客户端只要使用下面某种协议，就能通过接口地址走代理模式，见[其他客户端](#其他客户端)。
+
+holdback 对三种 HTTP 协议做脱敏，普通 JSON 回复和流式回复都包括在内：Anthropic Messages、OpenAI Chat
+Completions 和 OpenAI Responses。
+
+## 1.x 的稳定性
+
+从 1.0.0 起，每个 1.x 版本都保留本节列出的内容，会破坏这些内容的改动要等到 2.0.0。本节没有列出的内容可以在
+次版本中改变，[更新日志](../CHANGELOG.md)会记下每一处这样的改动。
+
+### 命令
+
+| 命令 | 在 1.x 中 |
+| --- | --- |
+| `serve`、`run`、`init` 和 `init --undo`、`setup`、`service`、`doctor`、`status`、`review`、`keep`、`replace`、`prune`、`reset`、`--version` | 保留，`holdback --help` 列出的参数也都保留。`--json` 输出保留已有字段；其他输出供人阅读，可以改变。 |
+| `hook` | 作为 Claude Code 插件的入口保留。它的回答遵循 Claude Code 的钩子格式。 |
+| `audit`、`watch`、`lock`、`steer` | 保留命令名。它们属于预览：参数、`.holdback.toml`、`audit --json` 的输出和锁定文件（仓库 Git 目录里的 `holdback-locks.json`）都可以在次版本中改变。 |
+| `spans` | 内部命令，供 holdback 的基准脚本使用，可能改变或移除。 |
+
+### 环境变量
+
+| 变量 | 作用 | 在 1.x 中 |
+| --- | --- | --- |
+| `HOLDBACK_PORT` | 代理端口，默认 8787 | 保留 |
+| `HOLDBACK_UPSTREAMS` | 额外的上游：`name=https://host/base,other=...` | 保留 |
+| `HOLDBACK_KEY_ENV` | `holdback run codex` 从哪个变量读取上游密钥，默认 `OPENAI_API_KEY` | 保留 |
+| `HOLDBACK_DETECTOR` | `distilled`（默认）或 `privacy-filter` | 保留；每个名字对应的模型可以更换 |
+| `HOLDBACK_STUDENT_DIR` | 存放蒸馏模型文件的目录，用来代替下载 | 保留；目录里需要的文件随模型变化 |
+| `HOLDBACK_MODEL_DIR` | Privacy Filter 的对应目录 | 保留；目录里需要的文件随模型变化 |
+| `HF_ENDPOINT` | 下载模型用的 Hugging Face 镜像 | 保留 |
+| `HOLDBACK_HOOKS` | 设为 `1` 打开钩子模式 | 保留 |
+| `HOLDBACK_STATE_DIR` | 钩子模式保存映射表、`holdback serve` 写入客户端要发送的密钥的位置，默认 `~/.local/state/holdback` | 保留 |
+| `HOLDBACK_CONFIG_DIR` | `holdback keep` 和 `holdback replace` 保存列表的位置，默认 `~/.config/holdback` | 保留 |
+| `HOLDBACK_VERSION`、`HOLDBACK_INSTALL_DIR`、`HOLDBACK_ARCHIVE` | 供 `install.sh` 使用：要安装的版本（默认最新版）、安装目录（默认 `~/.local/bin`）、本地已有的压缩包 | 保留 |
+| `HOLDBACK_DUMP` | 把每个脱敏后的请求追加到一个文件，供 holdback 自己的检查使用 | 可能改变 |
+
+其他 `HOLDBACK_` 变量供 holdback 自己的测试使用，可能改变。
+
+### 占位符
+
+占位符由方括号里的大写标签和编号组成，例如 `[PRIVATE_EMAIL_2]`。目前用到的标签有 `PRIVATE_PERSON`、
+`PRIVATE_EMAIL`、`PRIVATE_PHONE`、`PRIVATE_ADDRESS`、`PRIVATE_URL`、`PRIVATE_DATE`、`ACCOUNT_NUMBER` 和
+`SECRET`，替换列表里的值用 `PRIVATE_VALUE`。1.x 保留这个格式；新的检测模型可以增加标签。
+
+### 保存的文件
+
+| 文件 | 内容 | 在 1.x 中 |
+| --- | --- | --- |
+| `HOLDBACK_STATE_DIR` 里的 `values.json` | 钩子模式保存的映射表：每个占位符和它的值、holdback 最早发现这个值的会话、能还原它的会话，以及创建时间和最近使用时间 | 保留 |
+| `HOLDBACK_CONFIG_DIR` 里的 `lists.json` | 保留列表和替换列表，`{"keep": [...], "replace": [...]}`，也可以手动编辑 | 保留 |
+| `values.json` 旁边的 `sightings.log` | 值和上下文的掩码，每行一个 JSON 对象。升级会保留旧行 | 行的内容可能改变 |
+| `HOLDBACK_STATE_DIR` 里的 `secret-<port>` | 该端口上 `holdback serve` 的密钥，每次启动都换新，`holdback` 命令和钩子模式发请求时都要带上 | 可能改变 |
+| `HOLDBACK_STATE_DIR` 里的 `watch-<port>.html` | 打开该端口上 `holdback watch` 链接的页面 | 可能改变 |
+
+每个 1.x 版本都能读取 0.6.1 及之后任何版本写下的 `values.json` 和 `lists.json`，并保留其中的条目；例外是 0.7.0
+之前的版本从代理请求里保存的值，0.7.0 或更新的版本第一次启动时会删除它们。改变这两个文件格式的版本会在更新日志
+里写明，并说明升级后哪些已保存的条目还能还原。较早的版本不一定能读取较新版本写下的文件。
+
+### 代理路由
+
+客户端通过 `http://127.0.0.1:<端口>/<上游名>/` 加上服务商原来的路径访问代理。1.x 保留上游名 `anthropic`、
+`openai`、`deepseek` 和 `deepseek-anthropic`，保留 `HOLDBACK_UPSTREAMS` 的写法，也保留下表中会脱敏的路径。
+次版本可以增加会脱敏的路径。
+
+| 协议 | 会脱敏的 `POST` 路径结尾 |
+| --- | --- |
+| Anthropic Messages | `/messages`、`/messages/count_tokens` |
+| OpenAI Chat Completions | `/chat/completions` |
+| OpenAI Responses | `/responses` |
+
+holdback 原样转发三种不带请求体的请求，包括路径以 `/models` 或 `/models/<id>` 结尾的 `GET`，
+以及 Claude Code 启动时发送的 `HEAD /api/hello`。代理在本地处理预检请求。WebSocket 升级返回 426，未知上游名返回 404。对已知上游，不支持的方法或路径，以及在无请求体路由上携带请求体的请求，均返回 400，报错写明方法和路径，路径里的 ID 显示为 `*`。纠正清单无法读取时，原本允许的请求返回 502。这些被拒绝的请求都不会发给上游。`holdback status` 会按路径统计转发和拒绝的请求。次版本可以
+调整这个列表。
+
+`/_holdback/` 下的路由服务于 `holdback` 命令和状态页，可能在次版本中改变：请改用对应的命令。
+
+### 次版本中可以改变的内容
+
+- 检测模型和规则：次版本可能替换早先版本保留的值，也可能保留早先版本替换的值。
+- 状态页，以及工作台页面和它的 `/api/` 路由。
+- `--json` 输出中新增的字段。
+- 安全修复需要时，holdback 还原或拒绝的内容。更新日志会写明这项改动。

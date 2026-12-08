@@ -8,3 +8,12 @@ rust/**/target/
 node_modules/
 distill/data/
 distill/runs/
+
+# Local planning, review notes, and outreach drafts
+/docs/plan.md
+/docs/plan.*.md
+/docs/community-trial.md
+/docs/internal/
+/docs/plans/
+/docs/notes/
+/docs/discussions/

@@ -99,6 +99,35 @@ OpenAI with WebSocket `426` fallback, and DeepSeek) and `dsh` binaries against a
 with zero leaks and streaming SSE restoration). `bench/check_hooks.py` does the same for hook mode. Each script's
 docstring has the exact command.
 
+### Replacement errors across public repositories
+
+On `c8d6266`, proxy mode ran 84 sessions across seven repositories, 21 each with Claude Code, Codex, OpenCode and dsh. Hook mode ran 129 Claude Code sessions across 43 repositories, including the same seven. Each mode kept one map across its sessions. Tasks covered tests, documentation and a synthetic configuration edit. These development data informed subsequent rule changes. The separate held-out measurement on the fixed build, `27914e0`, is in progress.
+
+| Mode and population | Wrong saved values | Wrong replacements | Undecided saved values |
+| --- | --- | --- | --- |
+| Proxy, excluding plants | 208/232 · 89.7% (85.1–92.9%) | 2,152/3,113 · 69.1% (67.5–70.7%) | 1,561/1,793 · 87.1% |
+| Proxy, including plants | 221/279 · 79.2% (74.1–83.6%) | 5,810/6,855 · 84.8% (83.9–85.6%) | 1,617/1,896 · 85.3% |
+| Hook, excluding plants | 147/208 · 70.7% (64.2–76.4%) | 2,954/3,123 · 94.6% (93.7–95.3%) | 95/303 · 31.4% |
+| Hook, including plants | 150/293 · 51.2% (45.5–56.9%) | 3,810/4,371 · 87.2% (86.1–88.1%) | 106/399 · 26.6% |
+
+Both error rates use values judged right or wrong. Parentheses give 95% Wilson intervals. Repeated replacements of one value are correlated, so the weighted interval is descriptive. Claude Sonnet 5.5 judged entries whose value and context could be traced to the public checkout or the synthetic fixtures. GPT-5.4 independently reviewed a seeded 20% sample of eligible entries per mode. Among non-planted entries, 1,495 in proxy mode and 78 in hook mode stayed local because their source could not be verified. Another 66 and 17 remained undecided after judging. The most frequent errors by replacement count were ordinary words in proxy mode (1,184) and file or package names in hook mode (2,372).
+
+The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/session-development.json)
+
+To repeat the development procedure, set `HB_LINUX_BINARY` to the Linux x86-64 holdback binary built from `c8d6266` and `HB_FIELD_ROOT` to a new directory outside your home and temporary directories. The runner requires Docker, the pinned distilled model cache, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `BAILIAN_API_KEY` and `BAILIAN_BASE_URL`. It retains sensitive intermediate records in the chosen directory.
+
+```bash
+docker build --platform linux/amd64 -t holdback-field-development \
+  --build-arg CLAUDE_CODE_VERSION=2.1.337 --build-arg CODEX_VERSION=0.174.0 \
+  --build-arg OPENCODE_VERSION=2.4.5 --build-arg DSH_VERSION=0.2.2-rc.5 \
+  - < bench/session-clients.Dockerfile
+
+uv run python bench/session_measure.py --round development \
+  --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision c8d6266 \
+  --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
+  --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
+```
+
 ## Other tools on the same benchmark
 
 Three tools run through the same scripts:
@@ -193,3 +222,7 @@ On 6 opt-in cases that provide standard coverage (`lcov.info`, `coverage.json`, 
 runners in `.holdback.toml`, holdback scores **6/6 exact match**, catching uncovered changed lines via
 `A7_UNCOVERED_CHANGED_LINES` and recognizing custom scripts with exit-reliability checks. Full breakdown in
 [oversight report](report-oversight.md).
+
+On build `c8d6266`, a separate audit covered 21 agent sessions on three public repositories, seven per client. Claude Code had 2 confirmed alerts out of 5 (40%), Codex had 2 out of 4 (50%), and OpenCode had zero alerts, so its precision is undefined. Overall, 4 of 9 alerts were correct (44.4%). Three false alerts attributed a lint result, a focused test result and a mutation-control result to the full suite. [Field audit and individual verdicts](report-oversight.md#field-audit-on-public-repositories).
+
+After the scope fixes (`f21f042`), the same 21 sessions produced four alerts. Claude Code and Codex each retained two previously confirmed alerts out of two. OpenCode again produced zero alerts. All five previously identified false alerts disappeared. The synthetic benchmark still flagged 36/36 defective cases and 3/12 clean controls. [Replay conditions](report-oversight.md#replay-after-the-scope-fixes).

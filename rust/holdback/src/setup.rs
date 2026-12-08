@@ -1867,6 +1867,23 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
         )),
     }
 
+    // Whether the server takes this holdback's secret, from the status with the secret, which also holds the counts
+    // that the vault line shows. A server of another version is left alone: the line above says to restart it.
+    let mut counts = None;
+    if status.as_ref().is_some_and(|st| st["version"] == VERSION) {
+        match crate::send(port, "status", None).await {
+            Some((r, Some(file))) if r.status().is_success() => {
+                counts = r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                checks.push(Check::new("secret", Some(true), format!("holdback serve on port {port} takes the secret in {}", file.display()), ""))
+            }
+            Some((r, file)) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                checks.push(Check::new("secret", Some(false), crate::refused(port, file.as_deref()), crate::REFUSED_FIX))
+            }
+            Some((r, _)) => checks.push(Check::new("secret", None, format!("holdback serve on port {port} answered the status with the secret with {}", r.status()), "")),
+            None => {}
+        }
+    }
+
     let svc = crate::service::status(port).await;
     if svc.installed || proxy_required {
         let svc_ok = if svc.active && svc.notes.is_empty() {
@@ -1889,25 +1906,21 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
         checks.push(Check::new("service", svc_ok, detail, fix));
     }
 
+    // Every holdback that can answer for this machine, against the version of the running server: a hook older
+    // than the server has its tool calls denied.
+    let server = status.as_ref().and_then(|st| st["version"].as_str());
+    let found = installed_binaries(
+        std::env::var_os("PATH").as_deref(),
+        &hook_fallbacks(&home_dir()),
+        env.detected().contains(&"claude"),
+        crate::service::installed(port).and_then(|s| s.exe),
+    );
+    checks.extend(binary_checks(found, server.unwrap_or(VERSION), server.map(|_| port)).await);
+
     checks.extend(harness_checks);
 
-    let saved = read_json(&crate::store_file())["values"].as_object().map_or(0, |m| m.len());
-    let lists = read_json(&crate::lists_file());
-    let count = |key: &str| lists[key].as_array().map_or(0, |a| a.len());
-    let detail = match &status {
-        Some(st) => {
-            let active = st["active_values"].as_u64().unwrap_or(0);
-            let retired = st["retired_values"].as_u64().unwrap_or(0);
-            format!(" ({active} active for spreading, {retired} retired under today's rules)")
-        }
-        None => String::new(),
-    };
-    checks.push(Check::new(
-        "vault",
-        Some(true),
-        format!("hook mode saved {saved} values{detail}; keep {}, always replace {}", count("keep"), count("replace")),
-        "",
-    ));
+    let saved = |path: PathBuf| crate::vault::read_private(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    checks.extend(vault_checks(&saved(crate::store_file()), &saved(crate::lists_file()), counts.as_ref()));
 
     let ok = checks.iter().all(|c| c.ok != Some(false));
     let next_actions: Vec<String> = checks
@@ -1926,9 +1939,199 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
     }))
 }
 
+/// The `vault` line, and a note for a saved map that holdback 0.6 wrote or that holds values that restore in no
+/// session. Counts only: those of the running server come from its status with the secret.
+fn vault_checks(saved: &Value, lists: &Value, status: Option<&Value>) -> Vec<Check> {
+    let counts = crate::vault::saved_counts(saved);
+    let count = |key: &str| lists[key].as_array().map_or(0, |a| a.len());
+    let detail = match status.and_then(|st| Some((st["active_values"].as_u64()?, st["retired_values"].as_u64()?))) {
+        Some((active, retired)) => format!(" ({active} active for spreading, {retired} retired under today's rules)"),
+        None => String::new(),
+    };
+    let mut checks = vec![Check::new(
+        "vault",
+        Some(true),
+        format!("hook mode saved {} values for {} sessions{detail}; keep {}, always replace {}", counts.values, counts.sessions, count("keep"), count("replace")),
+        "",
+    )];
+    let up = &counts.upgrade;
+    if up.any() {
+        checks.push(Check::new(
+            "vault",
+            None,
+            format!(
+                "values.json is from holdback 0.6. The next start of holdback serve removes the values that proxy requests added ({}), keeps each value that names a hook session for that session ({}), and keeps the values that name no session ({}), which restore in no session",
+                up.removed, up.scoped, up.unscoped
+            ),
+            "",
+        ));
+    } else if counts.nowhere > 0 {
+        checks.push(Check::new("vault", None, format!("saved values that restore in no session: {}", counts.nowhere), "holdback prune"));
+    }
+    checks
+}
+
+/// Where the Claude Code plugin's hook scripts look for `holdback` when it is not on the hook's PATH, in their order.
+fn hook_fallbacks(home: &Path) -> [PathBuf; 2] {
+    let cargo = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".cargo"));
+    [home.join(".local/bin/holdback"), cargo.join("bin/holdback")]
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Each `holdback` binary that can run on this machine, once, with what runs it: those on `path` in order, the one
+/// that the Claude Code plugin's hooks run with this PATH and the one they run where holdback is not on PATH (when
+/// `hooks`), and the one that the background service runs.
+fn installed_binaries(path: Option<&std::ffi::OsStr>, fallbacks: &[PathBuf], hooks: bool, service: Option<PathBuf>) -> Vec<(PathBuf, Vec<&'static str>)> {
+    let mut on_path: Vec<PathBuf> = vec![];
+    for file in path.into_iter().flat_map(std::env::split_paths).map(|dir| dir.join("holdback")) {
+        if is_executable(&file) && !on_path.iter().any(|f| same_file(f, &file)) {
+            on_path.push(file);
+        }
+    }
+    let mut found: Vec<(PathBuf, Vec<&'static str>)> = vec![];
+    let mut add = |file: &Path, role: &'static str| match found.iter_mut().find(|(f, _)| same_file(f, file)) {
+        Some((_, roles)) => roles.push(role),
+        None => found.push((file.to_path_buf(), vec![role])),
+    };
+    for (i, file) in on_path.iter().enumerate() {
+        add(file, if i == 0 { "first on PATH" } else { "also on PATH" });
+    }
+    if hooks {
+        let fallback = fallbacks.iter().find(|f| is_executable(f));
+        match (on_path.first(), fallback) {
+            (Some(first), Some(other)) if !same_file(first, other) => {
+                add(first, "run by the Claude Code plugin's hooks");
+                add(other, "run by the Claude Code plugin's hooks where holdback is not on PATH");
+            }
+            (Some(file), _) | (None, Some(file)) => add(file, "run by the Claude Code plugin's hooks"),
+            (None, None) => {}
+        }
+    }
+    if let Some(file) = service {
+        add(&file, "run by the background service");
+    }
+    found
+}
+
+/// The version that `holdback --version` prints for `file`; this binary's own without running it.
+async fn version_of(file: &Path) -> Option<String> {
+    if std::env::current_exe().is_ok_and(|exe| same_file(&exe, file)) {
+        return Some(VERSION.to_string());
+    }
+    let run = tokio::process::Command::new(file).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), run).await.ok()?.ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().strip_prefix("holdback ").map(str::to_string)
+}
+
+/// One line per binary from `installed_binaries`: its version and what runs it. A binary whose version differs from
+/// `reference`, that of the `holdback serve` on `server` or, with none running, of this binary, needs a fix.
+async fn binary_checks(found: Vec<(PathBuf, Vec<&'static str>)>, reference: &str, server: Option<u16>) -> Vec<Check> {
+    let against = server.map_or("this holdback".to_string(), |port| format!("holdback serve on port {port}"));
+    let mut checks = vec![];
+    for (path, roles) in found {
+        let (file, roles) = (path.display(), roles.join(", "));
+        checks.push(match version_of(&path).await {
+            None => Check::new("installed", None, format!("{file}: {roles}; it printed no holdback version"), ""),
+            Some(v) if v == reference => Check::new("installed", Some(true), format!("holdback {v} at {file}: {roles}"), ""),
+            Some(v) => {
+                let fix = match server {
+                    _ if older(&v, reference) => format!("update it to {reference}, or remove it"),
+                    Some(_) => format!("restart holdback serve so that it runs {v}"),
+                    None => format!("update this holdback to {v}"),
+                };
+                Check::new("installed", Some(false), format!("holdback {v} at {file}: {roles}; {against} is {reference}"), fix)
+            }
+        });
+    }
+    checks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Doctor finds each holdback once: those on PATH in order, the one the plugin's hooks run with this PATH and
+    /// where holdback is not on PATH, and the service's, with their versions. It flags each one whose version
+    /// differs from the running server's and names no fix for the others.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_flags_every_holdback_of_another_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _) = temp_env("binaries");
+        let fake = |dir: &str, version: &str| {
+            let file = root.join(dir).join("holdback");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("#!/bin/sh\necho holdback {version}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        let (cargo, brew, local) = (fake("cargo/bin", "0.6.2"), fake("brew/bin", "0.7.0"), fake("local/bin", "0.7.0"));
+        std::fs::create_dir_all(root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&local, root.join("link/holdback")).unwrap();
+        let path = std::env::join_paths(["cargo/bin", "empty", "brew/bin", "cargo/bin", "link"].map(|d| root.join(d))).unwrap();
+
+        let found = installed_binaries(Some(&path), &[local.clone(), cargo.clone()], true, Some(local.clone()));
+        let roles: Vec<(&Path, Vec<&str>)> = found.iter().map(|(f, r)| (f.as_path(), r.clone())).collect();
+        assert_eq!(roles, [
+            (cargo.as_path(), vec!["first on PATH", "run by the Claude Code plugin's hooks"]),
+            (brew.as_path(), vec!["also on PATH"]),
+            (root.join("link/holdback").as_path(), vec!["also on PATH", "run by the Claude Code plugin's hooks where holdback is not on PATH", "run by the background service"]),
+        ]);
+
+        let checks = binary_checks(found, "0.7.0", Some(18787)).await;
+        let lines: Vec<(Option<bool>, &str)> = checks.iter().map(|c| (c.ok, c.fix.as_str())).collect();
+        assert_eq!(lines, [(Some(false), "update it to 0.7.0, or remove it"), (Some(true), ""), (Some(true), "")]);
+        assert!(checks[0].detail.starts_with("holdback 0.6.2 at ") && checks[0].detail.ends_with("; holdback serve on port 18787 is 0.7.0"), "{}", checks[0].detail);
+
+        // with no holdback on PATH, the hooks run the first fallback that exists
+        let found = installed_binaries(None, &[root.join("none/holdback"), cargo.clone()], true, None);
+        assert_eq!(found, [(cargo.clone(), vec!["run by the Claude Code plugin's hooks"])]);
+        let checks = binary_checks(found, "0.6.2", None).await;
+        assert_eq!((checks[0].ok, checks[0].detail.ends_with("plugin's hooks")), (Some(true), true), "{}", checks[0].detail);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// The doctor counts the saved values and the sessions they restore in, explains a map from holdback 0.6, and
+    /// suggests `holdback prune` for values that restore in no session. It names no value.
+    #[test]
+    fn doctor_reports_saved_values_that_restore_nowhere() {
+        let ph = |n: u32| format!("[SECRET_{n}]");
+        let current = json!({"values": {(ph(601)): "HookOrchidMarker", (ph(602)): "PlainOrchidMarker", (ph(603)): "OtherOrchidMarker"},
+            "meta": {(ph(601)): {"sessions": ["sess-a", "sess-b"]}, (ph(602)): {"sessions": []}, (ph(603)): {"sessions": ["sess-b"]}}});
+        let checks = vault_checks(&current, &json!({"keep": ["x"], "replace": []}), None);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].detail, "hook mode saved 3 values for 2 sessions; keep 1, always replace 0");
+        assert_eq!((checks[1].ok, checks[1].detail.as_str(), checks[1].fix.as_str()), (None, "saved values that restore in no session: 1", "holdback prune"));
+
+        let old = json!({"values": {(ph(601)): "HookOrchidMarker", (ph(602)): "ProxyOrchidMarker", (ph(603)): "PlainOrchidMarker"},
+            "meta": {(ph(601)): {"session": "sess-a"}, (ph(602)): {"session": "proxy:anthropic:0a1b"}}});
+        let checks = vault_checks(&old, &Value::Null, None);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].detail, "hook mode saved 2 values for 1 sessions; keep 0, always replace 0");
+        assert_eq!(checks[1].ok, None);
+        assert!(checks[1].detail.contains("proxy requests added (1), keeps each value that names a hook session for that session (1), and keeps the values that name no session (1)"), "{}", checks[1].detail);
+        assert!(checks.iter().all(|c| !c.detail.contains("OrchidMarker") && !c.detail.contains("SECRET_")));
+
+        let none = vault_checks(&Value::Null, &Value::Null, None);
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].detail, "hook mode saved 0 values for 0 sessions; keep 0, always replace 0");
+    }
+
+    /// M3-16: the vault line shows the running server's counts from its status with the secret, and none from the
+    /// status without it.
+    #[test]
+    fn doctor_reads_counts_from_the_status_with_the_secret() {
+        let public = json!({"version": VERSION, "detector": "distilled"});
+        let full = json!({"version": VERSION, "detector": "distilled", "active_values": 3, "retired_values": 1});
+        assert_eq!(vault_checks(&Value::Null, &Value::Null, Some(&public))[0].detail, "hook mode saved 0 values for 0 sessions; keep 0, always replace 0");
+        assert_eq!(
+            vault_checks(&Value::Null, &Value::Null, Some(&full))[0].detail,
+            "hook mode saved 0 values for 0 sessions (3 active for spreading, 1 retired under today's rules); keep 0, always replace 0"
+        );
+    }
 
     fn temp_env(label: &str) -> (PathBuf, Env) {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

@@ -4,10 +4,21 @@
       {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh", "timeout": 120}]}
     ],
     "PreToolUse": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PreToolUse", "timeout": 120}]}
+      {"matcher": "^(?:(?:Read|Bash|Glob|Grep|Write|Edit|AskUserQuestion|TodoWrite|ToolSearch|NotebookEdit)$|mcp__)", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PreToolUse", "timeout": 120}]},
+      {"matcher": "^(?!(?:Read|Bash|Glob|Grep|Write|Edit|AskUserQuestion|TodoWrite|ToolSearch|NotebookEdit)$|mcp__)", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PreToolUse unsupported", "timeout": 120}]}
     ],
     "PostToolUse": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 300}]}
+      {"matcher": "^Read$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Read", "timeout": 300}]},
+      {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Bash", "timeout": 300}]},
+      {"matcher": "^Glob$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Glob", "timeout": 300}]},
+      {"matcher": "^Grep$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Grep", "timeout": 300}]},
+      {"matcher": "^Write$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Write", "timeout": 300}]},
+      {"matcher": "^Edit$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Edit", "timeout": 300}]},
+      {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse AskUserQuestion", "timeout": 300}]},
+      {"matcher": "^TodoWrite$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse TodoWrite", "timeout": 300}]},
+      {"matcher": "^ToolSearch$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse ToolSearch", "timeout": 300}]},
+      {"matcher": "^NotebookEdit$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse NotebookEdit", "timeout": 300}]},
+      {"matcher": "^mcp__", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse MCP", "timeout": 300}]}
     ],
     "PostToolUseFailure": [
       {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 120}]}

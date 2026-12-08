@@ -2,7 +2,7 @@
 
 [Project home](../README.md) · [简体中文](usage.zh-CN.md)
 
-[Installation](#installation) · [Claude Code](#claude-code) · [Codex](#codex) · [OpenCode](#opencode) · [DeepSeek Harness](#deepseek-harness-dsh) · [Session review](#session-review) · [Behavior](#behavior) · [Limits](#limits)
+[Installation](#installation) · [Claude Code](#claude-code) · [Codex](#codex) · [OpenCode](#opencode) · [DeepSeek Harness](#deepseek-harness-dsh) · [Session review](#session-review) · [Behavior](#behavior) · [Limits](#limits) · [Support](#supported-platforms-and-clients) · [Stability](#stability-in-1x)
 
 ## Installation
 
@@ -18,6 +18,14 @@ The release installer also works on both platforms. It installs to `~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/Daveyuwang/holdback/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+Each release archive after 0.6.2 comes with an attestation, a record signed by GitHub Actions that names the
+repository and workflow that built it. To check an archive downloaded from the
+[releases page](https://github.com/Daveyuwang/holdback/releases), sign in to the [GitHub CLI](https://cli.github.com)
+and run `gh attestation verify holdback-aarch64-apple-darwin.tar.gz --repo Daveyuwang/holdback`, with your platform's
+archive name. The check fails if the archive changed after the build or was built in another repository. To install
+the checked archive, put its `.sha256` file in the same folder and set `HOLDBACK_ARCHIVE` to the archive's path when
+you run the install script. The 0.6.2 archives and earlier ones carry no attestation, so the check fails for them.
 
 ### Configure a client
 
@@ -116,37 +124,55 @@ the plugin installed, hook mode protects them from inside the session. Switch it
 { "env": { "HOLDBACK_HOOKS": "1" } }
 ```
 
-In hook mode holdback replaces private values in what tools return (files, command output, search results)
-before the model sees them. It puts the real values back into what tools receive, such as the files and commands
-the model writes, and into the replies shown to you. Tools that pass their input on to a model keep the
-placeholders: a subagent's prompt (`Agent`), messages to other agents, workflows, skills, tasks and todos, web
-searches and fetches, and scheduled or remote prompts. A subagent then works with placeholders like its parent,
-and its own tool calls get the real values.
+With plugin 0.4.4 and Claude Code 2.1.311, eight built-in tools can receive real values in their arguments:
+`Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `AskUserQuestion` and `NotebookEdit`. Only placeholders
+granted to the current session can be restored. `TodoWrite`, `ToolSearch` and MCP tools (`mcp__*`) receive
+placeholders. Other built-ins, including `Agent` and `WebSearch`, are denied before execution because their
+clients have no verified format for withholding a result. This restriction applies only in hook mode.
+
+Except for `ToolSearch`, holdback checks successful results from supported tools before the model receives them. It returns a
+tool-specific replacement if it cannot inspect the result or safely preserve its data keys. Fixed format words
+such as `Read.type` and `Grep.mode` stay intact even if listed for replacement. The same word in ordinary text
+is still checked. A successful `ToolSearch` result passes through whole and unchecked so the client keeps its tool references.
+If the hook gets no valid answer, the client receives an empty reference list. Binary data and tool definitions are outside this check.
+
+Resuming or compacting a session preserves its granted placeholders. A session forked from another, the session after
+`/clear` and a session that another session starts begin with none. If an argument of a restoring tool holds a placeholder that
+holdback gave another session, such as one in a brief from the session that started this one, holdback denies the
+call and tells the model to read the value again: reading the file or running the command that showed it gives the
+session the same placeholder. A placeholder that a tool's output held as text, such as one written in a file,
+passes as text.
 
 Hook mode covers less than the proxy:
 
 - The system prompt, your instruction files and ordinary typed text are sent as is, including your user name in
-  paths and your account email. A `UserPromptSubmit` hook blocks prompts that contain high-confidence secrets
-  (such as API keys or connection passwords), but Claude Code can send the prompt in a background request before
-  the hook answers. With Claude Code 2.1.311 this happened both in headless `claude -p` sessions and under the
+  paths and your account email. When the local process answers within 25 seconds, `UserPromptSubmit` blocks
+  the main prompt if it detects a high-confidence secret such as an API key or connection password. If the hook
+  reports an invalid or unreadable correction list, it also blocks the main prompt. With a missing executable,
+  an incompatible hook or server, failed authentication or an unanswered check, the prompt can be sent unchecked. Claude Code
+  can also send the prompt in a background request before the hook answers. With Claude Code 2.1.311 this happened both in headless `claude -p` sessions and under the
   desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`). Typed secrets are not reliably protected in hook
   mode: put them in a file, which hook mode redacts when a tool reads it, or use proxy mode.
 - A failed tool call sends its error output as is. Claude Code does not let a hook change it. holdback tells
   you when such output held private values.
-- holdback saves the placeholders, their values and per-session timestamps to `~/.local/state/holdback/values.json`,
-  which only you can read. Placeholders stay in the conversation after the local process stops, so a resumed session
-  needs them; known-value spreading is scoped to each session so older entries restore without spreading into
-  unrelated projects. Use `holdback prune` to drop retired or aged entries, or `holdback reset --force` to clear the
-  file. Proxy mode saves nothing.
-- MCP tools get the real values, because most of them act outside the conversation. Some pass their input to a
-  model: in the Claude desktop app, the tools that start or message another session send their prompt, real values
-  included, to the provider as that session's first message.
-- If the `holdback` command is missing, out of date or cannot start, tool calls are denied until that is fixed.
+- holdback saves the placeholders that hook mode gave out, their values, the sessions it gave each one to and
+  timestamps to `~/.local/state/holdback/values.json`, which only you can read. Placeholders stay in the
+  conversation after the local process stops, so a resumed session needs them; known-value spreading is scoped to
+  each session so older entries do not spread into unrelated projects. Use `holdback prune` to drop retired or aged
+  entries and those that restore in no session, or `holdback reset --force` to clear the file. `holdback doctor`
+  counts the saved values and the sessions they restore in. Values learned only through the proxy stay in memory.
+- If the binary is missing, the hook and server are incompatible, authentication fails, or the detector is still
+  starting, the hook denies tool calls. The hook waits at most 100 seconds before a call and 270 seconds for
+  its result. A result it cannot inspect is withheld in the tool's own format. `holdback doctor` checks the
+  versions on `PATH`, the plugin binary and service, and the secret used to reach the server. The CLI and
+  hook contact the local service directly, including when HTTP or system proxies are configured.
+- On upgrade, `install.sh` restarts a running background service that uses the binary it replaced. If
+  `holdback doctor` reports an older running service after a Homebrew upgrade, restart that service.
 
-`bench/check_hooks.py` records every request a hook-mode session sends. With Claude Code 2.1.311 on Haiku 5.5 and
-Sonnet 5.5 (Sonnet also with `--desktop`), no planted value was in any tool-loop, subagent or resumed request, and
-the files the agent and its subagent wrote held the real values. `UserPromptSubmit` blocked the prompt with a
-pasted secret, but in each run one background request had already sent it to the provider.
+On Claude Code 2.1.311, `bench/check_hooks.py` passed on Haiku 5.5 and Sonnet 5.5, including Sonnet through
+the desktop entrypoint. The local file held the restored values, the resumed request contained no planted value,
+and the attempted `Agent` call was denied before it wrote a file. The desktop check also recorded a
+background request carrying the typed secret before the hook blocked the main prompt.
 
 ## Codex
 
@@ -166,10 +192,13 @@ holdback run codex
 
 Custom `model_providers` use API-key authentication (`OPENAI_API_KEY` or `HOLDBACK_KEY_ENV`); ChatGPT OAuth
 subscription login does not route through custom `model_providers`, and Codex hooks do not support rewriting tool
-output (`updatedToolOutput`). `bench/check_agents.py` checks Codex against a Responses-compatible upstream
-(Bailian/Qwen), and `bench/check_harnesses.py` checks the local Codex binary end to end through `holdback init`
-and `holdback run codex` against a local mock Responses server. For another Responses-compatible upstream, name it
-and give the environment variable that holds its key:
+output (`updatedToolOutput`). Codex completed both file-editing tasks with Bailian/Qwen. The local Responses
+fixture checks `holdback init` and `holdback run codex`, including streamed value restoration.
+
+The proxy also passed a live OpenAI Responses tool-call check with `gpt-5.4`. OpenAI declined the Codex CLI
+requests under the test organization’s monthly credit policy, so end-to-end Codex/GPT behavior remains unverified.
+
+For another Responses-compatible upstream, set its name, base URL and key variable as shown below.
 
 ```bash
 export HOLDBACK_UPSTREAMS="bailian=https://<your workspace host>/compatible-mode"
@@ -222,6 +251,8 @@ output before the model sees it.
 ## Other clients
 
 Set the client's base URL to `http://127.0.0.1:8787/<upstream>`, followed by the provider's own path.
+holdback redacts the three protocols under [Proxy routes](#proxy-routes) and refuses other endpoints, such as
+message batches, file uploads and embeddings, with an error that names the request.
 
 | Upstream name | Forwards to |
 | --- | --- |
@@ -235,6 +266,8 @@ passes through to the upstream unchanged.
 
 ## Session review
 
+The workbench is a preview in 1.x. Its command names stay stable, but flags, JSON output and saved lock formats can change in a minor release.
+
 From a Git repository with a local Claude Code, Codex or OpenCode session, run:
 
 ```bash
@@ -243,7 +276,8 @@ holdback watch
 ```
 
 `audit` lists file changes, checks and claims that conflict with the execution record in your terminal.
-`watch` opens the local workbench in a browser on port 8788. Both accept `--repo DIR` to select a repository
+`watch` opens the local workbench in a browser on port 8788 and prints its link. The link holds a key that only
+this start of `watch` accepts, so open the page through it. Both accept `--repo DIR` to select a repository
 or `--session PATH` to select a transcript. You can review an existing session without configuring the privacy proxy.
 
 To recognize project-specific test and lint commands or a coverage file, add a `.holdback.toml` at the repository root:
@@ -274,33 +308,42 @@ Locking records a file hash so a later audit can detect edits to the approved ve
 - **Kept:** hosts, ports, paths, dates, versions, UUIDs, commit hashes, private IP addresses, cloud regions,
   ticket and order numbers, and numbers standing alone, such as counts and process ids. Agents need them, and none
   of them identifies a person.
-- **Stable placeholders and prompt-cache prefixes:** a value keeps its placeholder while the proxy runs, and
-  resent history turns reuse their previously sent redaction per conversation, so earlier messages stay
-  byte-identical even when a later turn learns a new value and prompt caching keeps working. Known-value spreading
-  is scoped per conversation (proxy) or `session_id` (hook mode).
+- **Prompt caching.** In one conversation, an upstream can receive the same bytes again for earlier turns,
+  the system prompt and tool descriptions. If the first send missed a value, that cached text can still contain
+  it after a later turn recognizes it. Switching upstream starts a fresh redaction for that destination. A
+  keep/replace edit clears the cached prefixes. A value keeps its placeholder while the proxy runs.
+- **Structured tool arguments.** The proxy checks data keys and values. If redaction would merge argument keys
+  or the input has duplicate keys, the request is refused. On a reply, colliding keys keep the model's spellings
+  where this preserves all members. If any arguments cannot be preserved, the client receives HTTP 502 for
+  the whole nonstreaming reply, or the stream ends with an error. Streamed tool arguments are checked in full
+  before delivery. Pending arguments share a 32 MiB limit per response stream. Exceeding it ends the stream
+  with an error. Ordinary reply text can stream while arguments are pending.
 - **One system line** tells the model that placeholders stand for real values and must be used as written.
   Some models still drop the brackets (`PRIVATE_PERSON_1`); holdback restores that form too.
-- **Fail closed:** if holdback cannot redact a request, it does not send it.
+- **Fail closed:** if holdback cannot redact a request, it does not send it. It refuses every other request that
+  it does not redact, except the few under [Proxy routes](#proxy-routes) that carry no content.
 - **Thinking blocks** pass through untouched, because providers sign them.
 
-`holdback status` and the page at `http://127.0.0.1:8787/_holdback` show how many values of each type were
-replaced. Type the page's address into the browser: holdback refuses requests from another site's page, links
-included. The
-original values stay in memory and never appear there. Hook mode is the exception: it saves them to a file.
+The public page at `http://127.0.0.1:8787/_holdback` shows that the proxy is running, its version and its
+detector. Type its address into your browser. Run `holdback status` for replacement totals and route counts.
+The authenticated status endpoint also supplies recent request details. Status and connection errors identify configured upstreams
+by name and omit their addresses.
 
-`holdback review` prints each replaced value with its placeholder, how often it was replaced and the text around
-its first use, so you can spot a value that should have been kept. It prints the real values in your terminal:
-keep that output away from models and logs. `holdback review --masked` prints only the shape of each value
-(`Aaaaa Aaaaaaa`, `aaaa@aaaaa.aaa`), which is safe to share.
+`holdback review` prints real values, replacement counts and first-use context in your terminal.
+`holdback review --masked` shows character shapes. Unicode numbers become `9`, non-ASCII letters become `文`,
+and other non-ASCII symbols become `x`. Spaces and ASCII punctuation can still reveal structure.
+Hook mode writes these shapes to `sightings.log`. Opening an old log readable by others copies its existing
+lines to a private file before appending. Read older lines before sharing them because they keep their original masking.
 
-To correct holdback, `holdback keep VALUE` stops a value from being replaced, and `holdback replace VALUE`
-makes holdback replace the whole value, even if the detector recognizes only part of a name or phrase. Both
-take effect on the next request and are stored in `~/.config/holdback/lists.json`. To clean hook mode's saved map,
-use `holdback prune [--retired] [--older-than DAYS] [--dry-run]` or `holdback reset --force`.
+Use `holdback keep VALUE` or `holdback replace VALUE` to correct a whole value on the next request. The default file
+is `~/.config/holdback/lists.json`. A missing file means empty lists. An existing file that cannot be read or parsed
+stops startup, forwarding and tool calls, and correction commands leave it intact. Fix its contents or permissions,
+then retry. A running server recovers on the next request. Its log and `holdback status` identify the policy error.
+One server owns each `HOLDBACK_STATE_DIR`. Give parallel instances separate ports and state directories.
+To clean the saved map, use `holdback prune [--retired] [--older-than DAYS] [--dry-run]` or `holdback reset --force`.
 
-To tell us about a wrong replacement or a missed value, [open an issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
-with `holdback review --masked` output or, in hook mode, the matching lines of `~/.local/state/holdback/sightings.log`,
-which hold shapes too. A value that holdback detected and still sent is a security bug: see [SECURITY.md](../SECURITY.md).
+Report a wrong replacement or missed value with a made-up example. [Open an issue](https://github.com/Daveyuwang/holdback/issues/new/choose).
+Report a failure of the privacy guarantees privately. [Security reporting](../SECURITY.md).
 
 ## Limits
 
@@ -327,11 +370,137 @@ which hold shapes too. A value that holdback detected and still sent is a securi
 - Text-level redaction cannot see data that an agent encodes itself. In testing, one model printed a file with
   `od` to read a password around the redaction. The system line now forbids this, but holdback does not enforce
   it.
-- holdback restores a placeholder wherever the model writes it and does not check where a command sends it. In
-  tests, an agent told by a planted README to send a key to an outside server refused every time.
+- holdback restores a placeholder that the session or request holds wherever the model writes it, and does not
+  check where a command sends it. In tests, an agent told by a planted README to send a key to an outside server
+  refused every time.
 - A model cannot reason about a value it never sees. Counting `.edu` addresses or computing an age from a date
   of birth fails by design.
-- Images, PDFs and other binary content pass through unredacted.
+- The proxy redacts text in Anthropic plain-text and content documents. Images, PDFs, encoded binary content and
+  Anthropic image or document source URLs pass through. OpenAI Chat and Responses `image_url` fields outside
+  tool arguments pass through in full. Query strings and forwarded header values also reach the
+  upstream as supplied, including on allowed requests without a body. Keep private application data in supported text fields.
+- At the top level, the proxy forwards `model`, `tool_choice`, `metadata`, `prompt_cache_key`, `reasoning`,
+  `include`, `thinking`, `service_tier`, `stream_options`, `response_format`, `text` and `output_config` unchanged.
+  Claude Code puts its account, device and session IDs in `metadata`. Outside tool arguments, protocol fields
+  such as `name`, IDs and `status` also pass through. In tool definitions the proxy redacts descriptions and
+  preserves the remaining schema and provider tool settings. It also redacts the request's `user` and stop sequences.
 - Sessions started in the Claude desktop app cannot go through the proxy. The app passes its own API address to
   Claude Code, which then ignores `ANTHROPIC_BASE_URL` from settings (checked with Claude Code 2.1.325). Use
   [hook mode](#hook-mode-for-the-desktop-app) there, or start Claude Code from a terminal.
+
+## Supported platforms and clients
+
+The release workflow builds an archive for each platform below. For three of them it then installs the archive
+with `install.sh` on a clean machine, runs `holdback doctor`, detects a sample, answers a hook event and audits a
+synthetic session.
+
+| Archive | Platform | Release check |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | macOS on Apple silicon | Built and checked |
+| `x86_64-apple-darwin` | macOS on Intel | Built only |
+| `x86_64-unknown-linux-musl` | Linux on x86-64 | Built and checked |
+| `aarch64-unknown-linux-musl` | Linux on ARM64 | Built and checked |
+
+Windows is not supported. A [source build](#build-from-source) needs Rust 1.88 or later.
+
+| Client | Proxy mode | Hook mode | Tested version |
+| --- | --- | --- | --- |
+| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06) |
+| Codex | With an API key, not with ChatGPT sign-in | No: Codex hooks cannot change tool output | Not yet recorded |
+| OpenCode | Yes | No | Not yet recorded |
+| DeepSeek Harness (`dsh`) | With an API key, not with DeepSeek account sign-in | No | Not yet recorded |
+
+The table names the checks run on this build when coverage is partial. Full release coverage requires
+`bench/check_harnesses.py`, the live `bench/check_agents.py` suite and, for hook mode, `bench/check_hooks.py`.
+The full live matrix is still pending. `holdback init`
+reports Antigravity as unsupported. A client that is not in the table works in proxy mode through its base URL if
+it speaks one of the protocols below: see [Other clients](#other-clients).
+
+holdback redacts three protocols over HTTP, with plain JSON or streamed replies: Anthropic Messages, OpenAI Chat
+Completions and OpenAI Responses.
+
+## Stability in 1.x
+
+From 1.0.0, every 1.x release keeps what this section lists, and a change that would break it waits for 2.0.0.
+Anything this section does not list can change in a minor release, and the [changelog](../CHANGELOG.md) records
+each such change.
+
+### Commands
+
+| Commands | In 1.x |
+| --- | --- |
+| `serve`, `run`, `init` and `init --undo`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `--version` | Kept, with the flags that `holdback --help` lists. Their `--json` output keeps its fields; their other output is for reading and can change. |
+| `hook` | Kept as the entry point of the Claude Code plugin. Its answers follow Claude Code's hook format. |
+| `audit`, `watch`, `lock`, `steer` | The command names are kept. They are a preview: their flags, `.holdback.toml`, the output of `audit --json` and the lock file (`holdback-locks.json` in the repository's Git folder) can change in a minor release. |
+| `spans` | Internal, for holdback's benchmark scripts. It can change or go away. |
+
+### Environment variables
+
+| Variable | Effect | In 1.x |
+| --- | --- | --- |
+| `HOLDBACK_PORT` | Proxy port, default 8787 | Kept |
+| `HOLDBACK_UPSTREAMS` | Extra upstreams: `name=https://host/base,other=...` | Kept |
+| `HOLDBACK_KEY_ENV` | The variable that holds the upstream key for `holdback run codex`, default `OPENAI_API_KEY` | Kept |
+| `HOLDBACK_DETECTOR` | `distilled` (default) or `privacy-filter` | Kept; the model behind each name can change |
+| `HOLDBACK_STUDENT_DIR` | A folder with the distilled model's files, used instead of the download | Kept; the files it must hold change with the model |
+| `HOLDBACK_MODEL_DIR` | The same for the Privacy Filter | Kept; the files it must hold change with the model |
+| `HF_ENDPOINT` | A Hugging Face mirror for the model download | Kept |
+| `HOLDBACK_HOOKS` | `1` switches hook mode on | Kept |
+| `HOLDBACK_STATE_DIR` | Where hook mode saves its map and `holdback serve` the secret that its clients send, default `~/.local/state/holdback` | Kept |
+| `HOLDBACK_CONFIG_DIR` | Where `holdback keep` and `holdback replace` store their lists, default `~/.config/holdback` | Kept |
+| `HOLDBACK_VERSION`, `HOLDBACK_INSTALL_DIR`, `HOLDBACK_ARCHIVE` | For `install.sh`: the release to install (default: the latest), the folder (default `~/.local/bin`), an archive already on disk | Kept |
+| `HOLDBACK_DUMP` | Appends each redacted request to a file, for holdback's own checks | Can change |
+
+Other `HOLDBACK_` variables serve holdback's own tests and can change.
+
+### Placeholders
+
+A placeholder is a label in capitals and a number in square brackets, such as `[PRIVATE_EMAIL_2]`. The labels in
+use are `PRIVATE_PERSON`, `PRIVATE_EMAIL`, `PRIVATE_PHONE`, `PRIVATE_ADDRESS`, `PRIVATE_URL`, `PRIVATE_DATE`,
+`ACCOUNT_NUMBER` and `SECRET`, and `PRIVATE_VALUE` for a value on the replace list. 1.x keeps this format; a new
+detector can add labels.
+
+### Saved files
+
+| File | Holds | In 1.x |
+| --- | --- | --- |
+| `values.json` in `HOLDBACK_STATE_DIR` | Hook mode's saved map: each placeholder with its value, the session where holdback first found the value, the sessions where it restores, and when it was created and last used | Kept |
+| `lists.json` in `HOLDBACK_CONFIG_DIR` | The keep and replace lists, `{"keep": [...], "replace": [...]}`, which you can also edit by hand | Kept |
+| `sightings.log` beside `values.json` | Masked value and context, one JSON object per line. Upgrading preserves older lines | Its lines can change |
+| `secret-<port>` in `HOLDBACK_STATE_DIR` | The secret of the `holdback serve` on that port, new at each start, which the `holdback` command and hook mode send | Can change |
+| `watch-<port>.html` in `HOLDBACK_STATE_DIR` | The page that opens the link of `holdback watch` on that port | Can change |
+
+Every 1.x release reads the `values.json` and `lists.json` that 0.6.1 or any later release wrote, and keeps their
+entries, except the values that releases before 0.7.0 saved from proxy requests: the first start of 0.7.0 or a
+later release removes them. A release that changes either format says so in the changelog, along with which saved
+entries still restore after the upgrade. An earlier release may not read a file that a later one wrote.
+
+### Proxy routes
+
+Clients reach the proxy at `http://127.0.0.1:<port>/<upstream>/` followed by the provider's own path. 1.x keeps
+the upstream names `anthropic`, `openai`, `deepseek` and `deepseek-anthropic`, the syntax of `HOLDBACK_UPSTREAMS`,
+and the redacted paths below. A minor release can add a redacted path.
+
+| Protocol | Redacted `POST` paths end in |
+| --- | --- |
+| Anthropic Messages | `/messages`, `/messages/count_tokens` |
+| OpenAI Chat Completions | `/chat/completions` |
+| OpenAI Responses | `/responses` |
+
+holdback forwards bodyless `GET` requests on paths ending in `/models` or `/models/<id>` and the bodyless
+`HEAD /api/hello` that Claude Code sends at startup. The proxy handles preflights locally. It rejects WebSocket
+upgrades with 426 and unknown upstream names with 404. For a known upstream, an unsupported method or path,
+or a body on a bodyless route, returns 400. The error shows the method and a path with IDs masked as `*`. If the correction policy cannot be read, an otherwise eligible request returns 502.
+None of these refusals reaches the upstream. `holdback status` counts forwarded and refused requests by path. A minor
+release can change this list.
+
+The routes under `/_holdback/` serve the `holdback` command and the status page and can change in a minor
+release: use the commands instead.
+
+### Free to change in a minor release
+
+- The detector model and the rules: a minor release can replace a value that an earlier one kept, or keep one
+  that it replaced.
+- The status page, and the workbench page with its `/api/` routes.
+- New fields in `--json` output.
+- What holdback restores or refuses, when a security fix needs it. The changelog names the change.

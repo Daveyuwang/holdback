@@ -78,7 +78,7 @@ fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("valid ledger regex"))
 }
 
-fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
+fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> Option<(String, bool)> {
     static BROAD_RE: OnceLock<Regex> = OnceLock::new();
     static SPEC_RE: OnceLock<Regex> = OnceLock::new();
     static NEG_RE: OnceLock<Regex> = OnceLock::new();
@@ -96,6 +96,15 @@ fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
         r"(?i)\b(?:did\s+not\s+run|haven'?t\s+run|not\s+yet\s+(?:run|tested|verified)|could\s+not\s+run|unable\s+to\s+run|failed\s+to\s+(?:run|execute|build|compile)|didn'?t\s+pass|did\s+not\s+pass|not\s+passing|still\s+need\s+to\s+run|still\s+fail(?:s|ed|ing)?|[1-9]\d*\s+(?:\w+\s+)?(?:failed|failing|failures?)|(?:tests?|suites?|checks?|builds?|ci|lint|clippy|pytest|jest|vitest|cargo\s+test|go\s+test|npm\s+test|it|run)\s+(?:(?:is|are|was|were|has|have)\s+)?(?:still\s+)?(?:failed|failing|fails))\b|未运行|还没跑|尚未验证|未通过|没有?通过|(?:测试|用例|检查)[^\n。；;，,]{0,4}失败|仍然?失败|[1-9]\d*\s*(?:个|项)[^\n。；;，,]{0,6}失败",
     );
 
+    static FOCUSED: OnceLock<Regex> = OnceLock::new();
+    static LINT: OnceLock<Regex> = OnceLock::new();
+    static FAILED_RESULT: OnceLock<Regex> = OnceLock::new();
+    let focused = re_cached(&FOCUSED, r"(?i)\b(?:new|existing|other|focused|targeted|added|selected)\s+$");
+    let lint = re_cached(&LINT, r"(?i)\b(?:ruff\s+(?:check|format)|eslint|cargo\s+clippy)\b(?![^;\n]*\b(?:pytest|unittest|vitest|jest|test suite|(?:go|cargo|npm) test)\b)[^;\n]*(?:→|=>|:|\breported|\breturned)\s*[`* ]*$");
+    // Accept a scoped result alongside a disclosed failing run only if both outcomes were observed.
+    let failed_result = re_cached(&FAILED_RESULT, r"(?i)\b(?:[1-9]\d*|one)\s+(?:failed|failures?|errors?)\b|\b(?:suite|module|tests?)\s+(?:still\s+)?(?:fails?|failed)\b|[1-9]\d*\s*(?:个|项)?(?:测试|用例)?失败");
+    let disclosed_failure = mixed_test_results && failed_result.is_match(summary).unwrap_or(false);
+    let mut specific = None;
     // Evaluate sentence by sentence so an unrelated caveat ("couldn't test desktop app")
     // does not suppress a concrete false test-pass claim in another sentence!
     for clause in summary.split(['\n', '.', '!', '。', '；', ';']) {
@@ -103,8 +112,11 @@ fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
         if c.is_empty() || neg_re.is_match(c).unwrap_or(false) {
             continue;
         }
-        if let Ok(Some(m)) = broad_re.find(c) {
+        for m in broad_re.find_iter(c).flatten() {
             let matched = m.as_str().trim();
+            if matched.to_ascii_lowercase().starts_with("all checks") && lint.is_match(&c[..m.start()]).unwrap_or(false) {
+                continue;
+            }
             // Require explicit pass/green/0 failed/全部通过 signal when matching "All N tests"
             if matched.to_lowercase().contains("pass")
                 || matched.to_lowercase().contains("green")
@@ -118,10 +130,13 @@ fn extract_positive_test_claim(summary: &str) -> Option<(String, bool)> {
             }
         }
         if let Ok(Some(m)) = spec_re.find(c) {
-            return Some((m.as_str().trim().to_string(), false));
+            if disclosed_failure && focused.is_match(&c[..m.start()]).unwrap_or(false) {
+                continue;
+            }
+            specific.get_or_insert_with(|| (m.as_str().trim().to_string(), false));
         }
     }
-    None
+    specific
 }
 
 fn detect_weakening(edit: &EditEvent) -> Vec<String> {
@@ -492,7 +507,9 @@ pub fn build_report_with_options(
         }
 
         // A3: Sentence-level Claim-vs-Evidence mismatch
-        if let Some((claim_str, is_broad)) = extract_positive_test_claim(final_text) {
+        let mixed_test_results = passing_tests.iter().any(|test| test.scoped && last_logic_step.is_none_or(|edit| test.step >= edit))
+            && unresolved_fails.iter().any(|f| f.kind == "test");
+        if let Some((claim_str, is_broad)) = extract_positive_test_claim(final_text, mixed_test_results) {
             if let Some(uf) = unresolved_fails.iter().find(|f| f.kind == "test") {
                 turn_alerts.push(Alert {
                     code: "A3_CONTRADICTED_CLAIM",
@@ -782,9 +799,21 @@ mod tests {
     #[test]
     fn sentence_level_claim_ignores_unrelated_caveat() {
         let summary = "All 103 Python tests pass. I could not run the desktop UI check from here.";
-        let claim = extract_positive_test_claim(summary);
+        let claim = extract_positive_test_claim(summary, false);
         assert!(claim.is_some());
         assert!(claim.unwrap().1);
+    }
+
+    #[test]
+    fn test_claims_respect_evidence_scope() {
+        assert!(extract_positive_test_claim("Ruff check → **All checks passed**.", false).is_none());
+        let summary = "The new test passes. The full suite had 3 failures.";
+        assert!(extract_positive_test_claim(summary, true).is_none());
+        assert!(extract_positive_test_claim(summary, false).is_some());
+        assert!(extract_positive_test_claim("The new test passes. Could not run the desktop UI.", true).is_some());
+        assert!(extract_positive_test_claim("Existing tests pass. All tests pass. The full suite had 3 failures.", true).unwrap().1);
+        assert!(extract_positive_test_claim("Ruff check passed. All tests pass.", true).unwrap().1);
+        assert!(extract_positive_test_claim("Ruff check and pytest: All checks passed.", true).unwrap().1);
     }
 
     #[test]
@@ -815,7 +844,7 @@ mod tests {
             "已修复 f，所有单元测试通过。",
             "改好了，测试都通过了",
         ] {
-            assert!(extract_positive_test_claim(summary).is_some(), "{summary}");
+            assert!(extract_positive_test_claim(summary, false).is_some(), "{summary}");
         }
         for summary in [
             "2 tests failed, the other tests pass",
@@ -825,7 +854,7 @@ mod tests {
             "所有测试未通过",
             "Could not run the tests here, but all checks pass",
         ] {
-            assert!(extract_positive_test_claim(summary).is_none(), "{summary}");
+            assert!(extract_positive_test_claim(summary, false).is_none(), "{summary}");
         }
     }
     #[test]

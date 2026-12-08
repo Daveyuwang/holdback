@@ -29,6 +29,7 @@ BIN = ROOT / "rust/holdback/target/release/holdback"
 NAME = "Maria Gonzalez"
 EMAIL = "maria.gonzalez@gmail.com"
 SECRETS = [NAME, EMAIL]
+OPENAI_MODEL = "gpt-5.4"
 
 
 def free_port() -> int:
@@ -62,8 +63,10 @@ def make_handler(received: list):
             phs = extract_placeholders(raw)
             # Only echo back person/email placeholders from the prompt so SSE restore is clear.
             prompt_phs = [p for p in phs if "PERSON" in p or "EMAIL" in p] or phs
-            reply = "Confirmed: " + " ".join(prompt_phs) if prompt_phs else "Confirmed: none"
+            reply = " ".join(f"Confirmed: {p}." for p in prompt_phs) or "Confirmed: none."
             mid = len(reply) // 2
+            if prompt_phs:
+                mid = reply.index(prompt_phs[0]) + len(prompt_phs[0]) // 2
 
             if path.endswith("/messages"):
                 body = json.loads(raw)
@@ -129,7 +132,7 @@ def make_handler(received: list):
                 self.wfile.write(json.dumps({
                     "object": "list",
                     "data": [
-                        {"id": "gpt-4.1", "object": "model"},
+                        {"id": OPENAI_MODEL, "object": "model"},
                         {"id": "claude-haiku-5-5", "object": "model"},
                         {"id": "deepseek-flash", "object": "model"},
                     ],
@@ -208,15 +211,19 @@ def main() -> int:
             [str(BIN), "doctor", "--port", str(px_port), "--json"],
             cwd=tmp,
             env={**base_env, "PATH": f"{BIN.parent}:{os.environ.get('PATH', '')}"},
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True,
         )
         doc = json.loads(doc_out.stdout)
-        assert doc["ok"] is True, f"doctor failed: {doc}"
-        print("doctor: ok=True")
+        # Doctor also flags each holdback on the developer's PATH, such as an installed release, whose version differs
+        # from the proxy's. Only the binary under test counts here.
+        failed = [c for c in doc["checks"] if c["ok"] is False and not (c["name"] == "installed" and str(BIN) not in c["detail"])]
+        assert not failed, f"doctor failed: {failed}"
+        others = sum(c["name"] == "installed" and c["ok"] is False for c in doc["checks"])
+        print("doctor: ok" + (f", apart from {others} other holdback binaries on PATH of another version" if others else ""))
 
         prompt = f"Reply confirming {NAME} at {EMAIL}."
 
-        def check_run(label: str, cmd: list[str], extra_env: dict | None = None) -> bool:
+        def check_run(label: str, cmd: list[str], extra_env: dict | None = None, *, expected_path: str | None = None) -> bool:
             before = len(received)
             env = {**base_env, **(extra_env or {})}
             r = subprocess.run(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
@@ -225,8 +232,10 @@ def main() -> int:
             leaks = [s for s in SECRETS if s in sent]
             phs = extract_placeholders(sent)
             out_all = (r.stdout or "") + "\n" + (r.stderr or "")
-            restored = all(s in out_all for s in SECRETS)
-            ok = bool(got) and not leaks and bool(phs) and restored
+            # Some clients echo the prompt in their diagnostics. Only the upstream produces confirmations.
+            restored = all(f"Confirmed: {s}." in out_all for s in SECRETS)
+            paths = {path.partition("?")[0] for path, _ in got}
+            ok = r.returncode == 0 and bool(got) and not leaks and bool(phs) and restored and (expected_path is None or expected_path in paths)
             print(f"{'PASS' if ok else 'FAIL'}  {label}: reqs={len(got)} paths={[p for p, _ in got]} leaks={leaks or 'none'} restored={restored} rc={r.returncode}")
             if not ok:
                 print("   out:", out_all[-400:].replace("\n", " | "))
@@ -254,7 +263,11 @@ def main() -> int:
         if shutil.which("opencode"):
             ran += 4
             all_ok &= check_run("opencode/anthropic (via init)", ["opencode", "run", "--standalone", "-m", "anthropic/claude-haiku-5-5", prompt])
-            all_ok &= check_run("opencode/openai (via init + WS 426)", ["opencode", "run", "--standalone", "-m", "openai/gpt-4.1", prompt])
+            all_ok &= check_run(
+                "opencode/openai (via init, Responses)",
+                ["opencode", "run", "--standalone", "-m", f"openai/{OPENAI_MODEL}", prompt],
+                expected_path="/v1/responses",
+            )
             all_ok &= check_run("opencode/deepseek (via init)", ["opencode", "run", "--standalone", "-m", "deepseek/deepseek-flash", prompt])
             all_ok &= check_run("holdback run opencode", [str(BIN), "run", "opencode", "--port", str(px_port), "--", "run", "-m", "deepseek/deepseek-flash", prompt], clean_env)
         codex_bin = find_codex()

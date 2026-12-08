@@ -5,6 +5,8 @@ restores values in replies. The workbench reads agent transcripts, Git changes a
 
 ## Project rules
 
+- Until 1.0, the privacy proxy and workbench accept only fixes, hardening, measurement and documentation.
+- Keep milestone plans, internal review notes and outreach drafts in ignored local files.
 - Keep each commit message to one line and fewer than eight words. A one-word message such as `update` is fine.
 - Keep the English and Simplified Chinese READMEs in sync. Lead with what holdback does, a runnable first example
   and a real product demo. Use descriptive headings and link badges to the release, check or license they represent.

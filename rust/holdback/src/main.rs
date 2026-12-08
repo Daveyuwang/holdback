@@ -1,4 +1,5 @@
 //! holdback: keep personal data and secrets out of requests to cloud models.
+mod checked_json;
 mod detect;
 mod hooks;
 mod models;
@@ -42,7 +43,8 @@ usage:
   holdback keep VALUE...                         never replace these values; with no value, show both lists
   holdback replace VALUE...                      always replace these values, such as a name the detector misses
   holdback prune [--port N] [--retired] [--older-than DAYS] [--dry-run]
-                                                 drop retired or old entries from the saved placeholder map
+                                                 drop saved entries that are retired, kept or restore in no session
+                                                 (the default, or --retired), or unused for DAYS (--older-than)
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
   holdback audit [--session PATH] [--repo DIR] [--coverage PATH] [--json] [--all-turns]
                                                  audit an agent session: semantic units, claim-to-evidence ledger, coverage, locks
@@ -60,13 +62,26 @@ detector: holdback's distilled model (about 115 MB), downloaded on first start t
   HOLDBACK_DETECTOR=privacy-filter runs OpenAI's Privacy Filter instead (about 0.9 GB); HF_ENDPOINT picks a mirror
 hook mode: saves its placeholder map to ~/.local/state/holdback; override with HOLDBACK_STATE_DIR";
 
+/// Where hook mode saves the placeholder map and `holdback serve` the secret of its endpoints.
+fn state_dir() -> PathBuf {
+    std::env::var("HOLDBACK_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| default_state_dir())
+}
+
+/// `~/.local/state/holdback`. The Claude Code plugin's `session_start.sh` finds the same folder for the log of a proxy
+/// that it starts.
+fn default_state_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    Path::new(&home).join(".local").join("state").join("holdback")
+}
+
 /// Where hook mode saves the placeholder map.
 fn store_file() -> PathBuf {
-    let dir = std::env::var("HOLDBACK_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        Path::new(&home).join(".local").join("state").join("holdback")
-    });
-    dir.join("values.json")
+    state_dir().join("values.json")
+}
+
+/// The log of a `holdback serve` that holdback starts itself, in the state folder, which only the user can read.
+fn server_log() -> PathBuf {
+    state_dir().join("holdback.log")
 }
 
 /// Where `holdback keep` and `holdback replace` record the user's corrections.
@@ -82,48 +97,108 @@ fn lists_file() -> PathBuf {
 /// before its next request.
 fn correct(list: &str, values: &[String]) -> Result<()> {
     let path = lists_file();
-    let mut file: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    for key in ["keep", "replace"] {
-        let mut items: Vec<String> = file[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).filter(|v| !values.contains(v)).collect();
-        if key == list {
-            items.extend(values.iter().cloned());
-        }
-        file[key] = json!(items);
-    }
-    if !values.is_empty() {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
-    }
+    let file = vault::correct(&path, list, values)?;
     println!("never replaced: {}\nalways replaced: {}\n(edit {} to remove an entry)", file["keep"], file["replace"], path.display());
     Ok(())
 }
 
-async fn serve(port: u16) -> Result<()> {
+/// Binds the port, writes this start's secret and only then serves (see `server::listen`).
+async fn serve(port: u16, startup_log: bool) -> Result<()> {
     let t0 = Instant::now();
+    use std::io::Write;
+    let mut owner = vault::lock_state(&state_dir())?;
+    owner.set_len(0)?;
+    write!(owner, "{port}")?;
+    if startup_log {
+        // Only the owner redirects its own output. A competing launcher cannot replace its log.
+        let log = vault::create_private(&server_log())?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                // SAFETY: log is open for both calls. dup2 installs a separate descriptor for each stream.
+                if unsafe { libc::dup2(log.as_raw_fd(), fd) } == -1 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+    }
     let store = store_file();
     let vault = vault::Vault::open(models::load().await?, lists_file(), &store)?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("port {port} is in use"))?;
+    let (listener, secret) = server::listen(port, &state_dir()).await?;
+    let port = listener.local_addr()?.port();
     eprintln!("Ready on http://127.0.0.1:{port} in {:.1}s (status page: http://127.0.0.1:{port}/_holdback)", t0.elapsed().as_secs_f32());
-    axum::serve(listener, server::app(vault, store)).await?;
+    axum::serve(listener, server::app(vault, store, secret, port)).await?;
     Ok(())
 }
 
-/// A page of the running proxy's own interface, or None when no proxy answers.
+/// The secret of the `holdback serve` on `port`, and the file it came from: the newest `secret-<port>` in this
+/// command's state folder and in that of the background service when it serves `port`. The two differ when only
+/// one of them has HOLDBACK_STATE_DIR set, such as a hook that Claude Code runs with its own environment.
+fn secret(port: u16) -> Option<(String, PathBuf)> {
+    let mut dirs = vec![state_dir()];
+    if let Some(service) = service::installed(port) {
+        let dir = service.env.get("HOLDBACK_STATE_DIR").map(PathBuf::from).unwrap_or_else(default_state_dir);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    let (_, file) = dirs
+        .iter()
+        .map(|d| server::secret_file(d, port))
+        .filter_map(|f| Some((std::fs::metadata(&f).ok()?.modified().ok()?, f)))
+        .max()?;
+    Some((vault::read_private(&file).ok()?.trim().to_string(), file))
+}
+
+/// What to do when `holdback serve` refuses a command's secret.
+const REFUSED_FIX: &str = "It runs with another HOLDBACK_STATE_DIR: give this command the same one, or restart holdback serve with this command's";
+
+/// Why the `holdback serve` on `port` refused this command, which sent the secret in `file` or found none.
+fn refused(port: u16, file: Option<&Path>) -> String {
+    match file {
+        Some(file) => format!("holdback serve on port {port} refused the secret in {}", file.display()),
+        None => format!("holdback serve on port {port} needs the secret it wrote when it started, and this command found no {}", server::secret_file(&state_dir(), port).display()),
+    }
+}
+
+/// The client for the local `holdback serve`. It never goes through a proxy, whatever HTTP_PROXY, http_proxy, ALL_PROXY
+/// or the system settings name.
+fn local_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().expect("http client")
+}
+
+/// The public status of the running proxy, or None when no proxy answers.
 async fn ask(port: u16, page: &str) -> Option<Value> {
-    let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/_holdback/{page}")).timeout(Duration::from_secs(1)).send().await.ok()?;
+    let r = local_client().get(format!("http://127.0.0.1:{port}/_holdback/{page}")).timeout(Duration::from_secs(1)).send().await.ok()?;
     serde_json::from_slice(&r.bytes().await.ok()?).ok()
 }
 
-async fn ask_post(port: u16, page: &str, body: Value) -> Option<Value> {
-    let r = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/_holdback/{page}"))
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .ok()?;
-    r.status().is_success().then_some(serde_json::from_slice(&r.bytes().await.ok()?).ok()?)
+/// Sends a request to an endpoint of the running proxy that returns or changes user data: a GET without a body, a
+/// JSON POST with one. It carries the secret of `holdback serve`, or an empty one when this command found none,
+/// because a request without the header is how `holdback serve` tells a hook from before 0.7.0. Returns the answer
+/// and the file the secret came from; None when no proxy answers.
+async fn send(port: u16, page: &str, body: Option<Value>) -> Option<(reqwest::Response, Option<PathBuf>)> {
+    let client = local_client();
+    let url = format!("http://127.0.0.1:{port}/_holdback/{page}");
+    let req = match &body {
+        Some(body) => client.post(&url).header("content-type", "application/json").body(body.to_string()),
+        None => client.get(&url),
+    };
+    let (key, file) = secret(port).unzip();
+    let r = req.header(server::SECRET_HEADER, key.unwrap_or_default()).timeout(Duration::from_secs(5)).send().await.ok()?;
+    Some((r, file))
+}
+
+/// Calls an endpoint of the running proxy that returns or changes user data (see `send`). None when no proxy
+/// answers; an error when it refuses or fails.
+async fn call(port: u16, page: &str, body: Option<Value>) -> Result<Option<Value>> {
+    let Some((r, file)) = send(port, page, body).await else { return Ok(None) };
+    match r.status() {
+        s if s.is_success() => Ok(Some(serde_json::from_slice(&r.bytes().await?).context("unexpected answer from the proxy")?)),
+        reqwest::StatusCode::UNAUTHORIZED => bail!("{}. {REFUSED_FIX}", refused(port, file.as_deref())),
+        s => bail!("holdback serve on port {port} answered {s}: {}", r.text().await.unwrap_or_default().trim()),
+    }
 }
 
 fn parse_days(raw: &str) -> Result<u64> {
@@ -146,9 +221,12 @@ async fn prune_cmd(args: &[String]) -> Result<()> {
     if older_than.is_none() {
         retired = true;
     }
-    let (removed, remaining) = match ask_post(port, "prune", json!({"older_than_days": older_than, "retired": retired, "dry_run": dry_run})).await {
+    let (removed, remaining) = match call(port, "prune", Some(json!({"older_than_days": older_than, "retired": retired, "dry_run": dry_run}))).await? {
         Some(res) => (res["removed"].as_u64().unwrap_or(0) as usize, res["remaining"].as_u64().unwrap_or(0) as usize),
-        None => vault::prune_file(&store_file(), &lists_file(), older_than, retired, dry_run)?,
+        None => {
+            let _lock = vault::lock_state(&state_dir())?;
+            vault::prune_file(&store_file(), &lists_file(), older_than, retired, dry_run)?
+        }
     };
     let verb = if dry_run { "would remove" } else { "removed" };
     println!("{verb} {removed} saved values ({remaining} remaining)");
@@ -160,9 +238,12 @@ async fn reset_cmd(args: &[String]) -> Result<()> {
     if !rest.iter().any(|a| a == "--force") {
         bail!("pass --force to clear all saved placeholders (resumed older hook sessions will no longer restore them)");
     }
-    let removed = match ask_post(port, "reset", json!({})).await {
+    let removed = match call(port, "reset", Some(json!({}))).await? {
         Some(res) => res["removed"].as_u64().unwrap_or(0) as usize,
-        None => vault::reset_file(&store_file())?,
+        None => {
+            let _lock = vault::lock_state(&state_dir())?;
+            vault::reset_file(&store_file())?
+        }
     };
     println!("cleared {removed} saved values");
     Ok(())
@@ -175,7 +256,7 @@ async fn running(port: u16) -> Option<Value> {
 /// Prints every replaced value so wrong replacements can be found. The values are real unless `masked`, which
 /// shows their shape (see vault::shape).
 async fn review(port: u16, masked: bool) -> Result<()> {
-    let Some(rows) = ask(port, "review").await else { bail!("no proxy on port {port}; start one with `holdback serve`") };
+    let Some(rows) = call(port, "review", None).await? else { bail!("no proxy on port {port}; start one with `holdback serve`") };
     let rows = rows.as_array().context("unexpected answer from the proxy")?;
     let text = |r: &Value, key: &str| -> String {
         let s = r[key].as_str().unwrap_or("").replace(char::is_control, " ");
@@ -212,25 +293,30 @@ fn take_options(args: &[String]) -> (u16, Option<String>, Vec<String>) {
     (port, upstream, rest)
 }
 
-/// Starts `holdback serve` and waits until it answers. `detached` puts it in its own process group, so it
-/// outlives the hook or session that started it.
-async fn start_proxy(port: u16, detached: bool) -> Result<std::process::Child> {
-    let log = std::env::temp_dir().join("holdback.log");
-    let file = std::fs::File::create(&log)?;
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["serve", "--port", &port.to_string()]).stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    #[cfg(unix)]
-    if detached {
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+/// Starts `holdback serve`, with its output in `server_log()`, and waits until it answers. `detached` puts it in its
+/// own process group, so it outlives the hook or session that started it.
+async fn start_proxy(port: u16, detached: bool) -> Result<Option<std::process::Child>> {
+    let dir = state_dir();
+    let mut child = None;
+    if !vault::state_serves(&dir, port) {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["serve", "--port", &port.to_string(), "--startup-log"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(unix)]
+        if detached {
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        }
+        child = Some(cmd.spawn()?);
     }
-    let mut child = cmd.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(1800);
     while running(port).await.is_none() {
-        if let Some(status) = child.try_wait().ok().flatten() {
-            bail!("the proxy exited ({status}); see {}", log.display());
+        if let Some(ours) = &mut child && ours.try_wait()?.is_some() {
+            child = None;
+        }
+        if child.is_none() && !vault::state_serves(&dir, port) {
+            bail!("the proxy did not start on port {port}; see {}", server_log().display());
         }
         if Instant::now() > deadline {
-            bail!("the proxy did not start; see {}", log.display());
+            bail!("the proxy did not start; see {}", server_log().display());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -238,25 +324,72 @@ async fn start_proxy(port: u16, detached: bool) -> Result<std::process::Child> {
 }
 
 /// hook: one Claude Code hook event on standard input, the hook's answer on standard output. Starts the local
-/// process when it is not running. If it cannot be reached, tool output is withheld (see hooks::unavailable).
+/// process when it is not running. If that does not answer in time, refuses this hook's secret or is older than this
+/// hook, the tool call is denied or its output withheld (see hooks::unavailable). Input that is not a hook event gets
+/// no answer and exit status 2: the plugin's `hook.sh` then denies a PreToolUse call, as Claude Code does for a hook
+/// that exits with 2.
 async fn hook(port: u16) -> Result<()> {
-    let event = std::io::read_to_string(std::io::stdin())?;
-    let ask = || async {
-        let r = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{port}/_holdback/hook"))
-            .header("content-type", "application/json")
-            .body(event.clone())
-            .send()
-            .await
-            .ok()?;
-        r.status().is_success().then_some(r.text().await.ok()?)
+    let raw = std::io::read_to_string(std::io::stdin())?;
+    let Some(event) = hook_event(&raw) else {
+        eprintln!("holdback hook: standard input is not a Claude Code hook event, so holdback cannot answer it");
+        std::process::exit(2);
     };
-    let mut answer = ask().await;
-    if answer.is_none() && running(port).await.is_none() && start_proxy(port, true).await.is_ok() {
-        answer = ask().await;
-    }
-    println!("{}", answer.unwrap_or_else(|| hooks::unavailable(&serde_json::from_str(&event).unwrap_or(Value::Null)).to_string()));
+    let deadline = hook_deadline(event["hook_event_name"].as_str().unwrap_or(""));
+    println!("{}", hook_answer(port, &raw, &event, deadline).await);
     Ok(())
+}
+
+/// The event in `raw`: a JSON object with a `hook_event_name`.
+fn hook_event(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw).ok().filter(|event| event["hook_event_name"].is_string())
+}
+
+/// How long `holdback hook` may take for an event: less than the timeout that the plugin's `hooks.json` gives it, so
+/// that holdback's own answer decides the event.
+fn hook_deadline(event: &str) -> Duration {
+    Duration::from_secs(match event {
+        "PostToolUse" => 270,
+        "MessageDisplay" | "UserPromptSubmit" => 25,
+        _ => 100,
+    })
+}
+
+/// The answer to `event`, whose text is `raw`, from the `holdback serve` on `port`, or the fail-closed answer when
+/// none comes within `deadline`. A server that this hook started keeps starting.
+async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) -> String {
+    let answer = tokio::time::timeout(deadline, ask_hook(port, raw)).await.unwrap_or(Err(hooks::Unanswered::Late));
+    answer.unwrap_or_else(|why| {
+        // An invalid policy can prevent the server from starting at all.
+        let why = if matches!(why, hooks::Unanswered::NotRunning | hooks::Unanswered::Late) && vault::read_lists(&lists_file()).is_err() {
+            hooks::Unanswered::Lists
+        } else {
+            why
+        };
+        hooks::unavailable(event, why).to_string()
+    })
+}
+
+/// Sends the hook event `raw` to the `holdback serve` on `port`, and starts one first when none runs.
+async fn ask_hook(port: u16, raw: &str) -> Result<String, hooks::Unanswered> {
+    let ask = || async {
+        let mut req = local_client().post(format!("http://127.0.0.1:{port}/_holdback/hook")).header("content-type", "application/json").body(raw.to_string());
+        // read for each call: a proxy that this hook starts writes a new secret. Without one the header goes empty:
+        // an event with no header at all is answered as one from a hook older than the server
+        req = req.header(server::SECRET_HEADER, secret(port).map(|(s, _)| s).unwrap_or_default());
+        match req.send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => Err(hooks::Unanswered::Refused),
+            // a holdback serve from before 0.7.0 answers without the mark, and restores by its older rules
+            Ok(r) if r.status().is_success() && !r.headers().contains_key(server::HOOK_HEADER) => Err(hooks::Unanswered::OlderServer),
+            Ok(r) if r.status().is_success() => r.text().await.map_err(|_| hooks::Unanswered::NotRunning),
+            _ => Err(hooks::Unanswered::NotRunning),
+        }
+    };
+    let answer = ask().await;
+    if matches!(answer, Err(hooks::Unanswered::NotRunning)) && running(port).await.is_none() {
+        start_proxy(port, true).await.map_err(|_| hooks::Unanswered::NotRunning)?;
+        return ask().await;
+    }
+    answer
 }
 
 async fn run(agent: &str, args: &[String]) -> Result<i32> {
@@ -264,8 +397,8 @@ async fn run(agent: &str, args: &[String]) -> Result<i32> {
     let base = format!("http://127.0.0.1:{port}");
     let mut started = None;
     if running(port).await.is_none() {
-        eprintln!("holdback: starting the proxy (log: {})", std::env::temp_dir().join("holdback.log").display());
-        started = Some(start_proxy(port, false).await?);
+        eprintln!("holdback: starting the proxy (log: {})", server_log().display());
+        started = start_proxy(port, false).await?;
     }
     let (cmd, env): (Vec<String>, Vec<(String, String)>) = match agent {
         "claude" => {
@@ -400,13 +533,32 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("serve") => serve(take_options(&args[1..]).0).await,
+        Some("serve") => serve(take_options(&args[1..]).0, args[1..].iter().any(|a| a == "--startup-log")).await,
         Some("run") if args.len() >= 2 => std::process::exit(run(&args[1], &args[2..]).await?),
         Some("status") => {
             let port = take_options(&args[1..]).0;
-            let Some(st) = running(port).await else { bail!("no proxy on port {port}; start one with `holdback serve`") };
+            let Some(st) = call(port, "status", None).await? else { bail!("no proxy on port {port}; start one with `holdback serve`") };
+            if let Some(reason) = st["lists_error"].as_str() {
+                println!("{reason}");
+            }
             println!("{} private values kept locally; replaced: {}", st["distinct_values"], st["replaced_by_type"]);
-            println!("details: http://127.0.0.1:{port}/_holdback");
+            let rows = st["unredacted"].as_array().cloned().unwrap_or_default();
+            for (outcome, label) in [("refused", "refused"), ("failed", "could not redact"), ("forwarded", "forwarded as is")] {
+                let items: Vec<String> = rows
+                    .iter()
+                    .filter(|r| r["outcome"] == outcome)
+                    .map(|r| format!("{} {} {} ({})", r["method"].as_str().unwrap_or(""), r["upstream"].as_str().unwrap_or(""), r["path"].as_str().unwrap_or(""), r["count"]))
+                    .collect();
+                if !items.is_empty() {
+                    println!("{label}: {}", items.join(", "));
+                }
+            }
+            if let Some(n) = st["unredacted_other"].as_u64().filter(|&n| n > 0) {
+                println!("not redacted, in rows not shown: {n}");
+            }
+            if let Some(n) = st["kept_placeholders"].as_u64().filter(|&n| n > 0) {
+                println!("left as text in replies: {n} placeholders that their requests did not hold");
+            }
             Ok(())
         }
         Some("review") => {
@@ -440,5 +592,172 @@ async fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set in the child process that `run_child` starts.
+    const CHILD: &str = "HOLDBACK_TEST_CHILD";
+
+    /// Runs the ignored test `name` of this binary in a child process: with HOME, HOLDBACK_STATE_DIR and
+    /// HOLDBACK_CONFIG_DIR in a scratch folder, so that it reads no file of the user's holdback, and with no proxy
+    /// variable but those in `vars`. Asserts that it ran and passed.
+    fn run_child(name: &str, vars: &[(&str, &str)]) {
+        let home = std::env::temp_dir().join(format!("hb-main-test-{}-{}", std::process::id(), name.rsplit(':').next().unwrap()));
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([name, "--exact", "--ignored", "--test-threads=1"]);
+        for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+            cmd.env_remove(var);
+        }
+        cmd.env("HOME", &home).env("HOLDBACK_STATE_DIR", home.join("state")).env("HOLDBACK_CONFIG_DIR", home.join("config")).env(CHILD, "1");
+        let out = cmd.envs(vars.iter().copied()).output().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{name} with {vars:?}:\n{text}");
+    }
+
+    fn in_child() {
+        assert!(std::env::var_os(CHILD).is_some(), "run through its parent test, which isolates it");
+    }
+
+    /// A stand-in `holdback serve` on a free port. Its hook answers carry the mark of this version when `marked`;
+    /// those of a holdback serve from before 0.7.0 do not.
+    async fn stand_in(marked: bool) -> u16 {
+        use axum::response::IntoResponse;
+        let hook = move || async move {
+            let mut resp = r#"{"answer":1}"#.into_response();
+            if marked {
+                resp.headers_mut().insert(server::HOOK_HEADER, axum::http::HeaderValue::from_static(setup::VERSION));
+            }
+            resp
+        };
+        let app = axum::Router::new()
+            .route("/_holdback/status", axum::routing::get(|| async { axum::Json(json!({"version": setup::VERSION, "detector": "distilled"})) }))
+            .route("/_holdback/review", axum::routing::get(|| async { axum::Json(json!([])) }))
+            .route("/_holdback/hook", axum::routing::post(hook));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    fn pre_tool_use() -> Value {
+        json!({"hook_event_name": "PreToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": "make"}})
+    }
+
+    fn post_tool_use() -> Value {
+        json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": "make"},
+            "tool_response": {"stdout": "Build finished.", "stderr": "", "interrupted": false}})
+    }
+
+    /// The answer of `holdback hook` to `event` from the server on `port`.
+    async fn answer(port: u16, event: &Value, deadline: Duration) -> Value {
+        serde_json::from_str(&hook_answer(port, &event.to_string(), event, deadline).await).unwrap()
+    }
+
+    /// M3-2: with HTTP_PROXY, http_proxy or ALL_PROXY set, the status, `holdback review` and `holdback hook` still
+    /// reach the local holdback serve directly, and the proxy that the variable names gets no connection.
+    #[test]
+    fn local_requests_ignore_proxy_variables() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", proxy.local_addr().unwrap());
+        for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            run_child("tests::child_local_requests_reach_the_server", &[(var, &url)]);
+            let connection = proxy.accept();
+            assert!(connection.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "{var}: the proxy got {connection:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "run by local_requests_ignore_proxy_variables"]
+    async fn child_local_requests_reach_the_server() {
+        in_child();
+        let port = stand_in(true).await;
+        assert_eq!(ask(port, "status").await.unwrap()["version"], setup::VERSION);
+        assert_eq!(call(port, "review", None).await.unwrap(), Some(json!([])));
+        assert!(matches!(ask_hook(port, &pre_tool_use().to_string()).await, Ok(body) if body == r#"{"answer":1}"#));
+
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/claude-code/hooks/session_start.sh");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(plugin).env("HOLDBACK_PORT", port.to_string()).env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}/anthropic"));
+        let out = tokio::time::timeout(Duration::from_secs(5), cmd.kill_on_drop(true).output()).await.unwrap().unwrap();
+        let message: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success() && message["systemMessage"].as_str().unwrap().starts_with("holdback: on."));
+    }
+
+    /// M3-7: `holdback hook` gives up on each event at least 5 s before the timeout that the plugin's hooks.json
+    /// gives the hook, so its own answer decides the event.
+    #[test]
+    fn hook_deadlines_end_before_the_plugin_timeouts() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/claude-code/hooks/hooks.json");
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let events = config["hooks"].as_object().unwrap();
+        assert!(events.contains_key("PreToolUse") && events.contains_key("PostToolUse"));
+        for (event, groups) in events {
+            for hook in groups.as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()) {
+                let timeout = Duration::from_secs(hook["timeout"].as_u64().unwrap());
+                assert!(hook_deadline(event) + Duration::from_secs(5) <= timeout, "{event}: {:?} against {timeout:?}", hook_deadline(event));
+            }
+        }
+    }
+
+    /// M3-7: a holdback serve that takes connections and does not answer gets a denied PreToolUse call and withheld
+    /// PostToolUse output once the deadline passes, with a reason that says it may still be starting.
+    #[test]
+    fn a_server_that_does_not_answer_gets_a_fail_closed_answer() {
+        run_child("tests::child_a_server_that_does_not_answer", &[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_server_that_does_not_answer_gets_a_fail_closed_answer"]
+    async fn child_a_server_that_does_not_answer() {
+        in_child();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+        let t0 = Instant::now();
+        let pre = answer(port, &pre_tool_use(), Duration::from_secs(2)).await;
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert_eq!(pre["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(pre["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("has not answered yet"), "{pre}");
+        let post = answer(port, &post_tool_use(), Duration::from_secs(2)).await;
+        let output = &post["hookSpecificOutput"]["updatedToolOutput"];
+        assert!(output["stdout"].as_str().unwrap().starts_with("[withheld: ") && output["stdout"].as_str().unwrap().contains("has not answered yet"), "{post}");
+    }
+
+    /// M3-8: a holdback serve that answers hook events without the mark of 0.7.0 and later gets a denied
+    /// PreToolUse call and withheld PostToolUse output, with a reason that says to restart it. A marked answer is
+    /// passed on as it came.
+    #[test]
+    fn an_older_server_gets_a_fail_closed_answer() {
+        run_child("tests::child_an_older_server", &[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by an_older_server_gets_a_fail_closed_answer"]
+    async fn child_an_older_server() {
+        in_child();
+        let (older, current) = (stand_in(false).await, stand_in(true).await);
+        let pre = answer(older, &pre_tool_use(), Duration::from_secs(10)).await;
+        assert_eq!(pre["hookSpecificOutput"]["permissionDecision"], "deny");
+        let reason = pre["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("older than this hook") && reason.contains("Restart holdback serve"), "{reason}");
+        let post = answer(older, &post_tool_use(), Duration::from_secs(10)).await;
+        assert!(post["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap().starts_with("[withheld: "), "{post}");
+        let event = pre_tool_use();
+        assert_eq!(hook_answer(current, &event.to_string(), &event, Duration::from_secs(10)).await, r#"{"answer":1}"#);
+    }
+
+    /// M3-13: only a JSON object with a `hook_event_name` is a hook event; `holdback hook` answers nothing else.
+    #[test]
+    fn hook_event_takes_only_hook_events() {
+        for raw in ["", "not json", r#"{"hook_event_name": "PreToolUse""#, "[]", r#"{"session_id": "sess-1"}"#, r#"{"hook_event_name": 7}"#] {
+            assert!(hook_event(raw).is_none(), "{raw}");
+        }
+        assert_eq!(hook_event(&pre_tool_use().to_string()), Some(pre_tool_use()));
     }
 }

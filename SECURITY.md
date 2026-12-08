@@ -9,15 +9,118 @@ private vulnerability reporting on this repository ("Report a vulnerability" und
 open a public issue for these.
 
 Include the holdback version (`holdback --version`), the mode (proxy or hook), the agent and its version, and
-the smallest input that shows the problem. Use made-up values. `holdback review --masked` output and, in hook
-mode, the lines of `sightings.log` hold only shapes and are safe to attach.
+the smallest input that shows the problem. Use made-up values. If you include output from `holdback review --masked` or
+`sightings.log`, check the lines before attaching them. Masking preserves length and punctuation, and a log
+from an older version retains its original lines when upgraded.
 
 ## What counts
 
-- A value that holdback detected but that still reached the provider.
-- A way for a web page or another user on the machine to read values from the local process.
-- A way for content the agent reads to make holdback restore a value where it should not.
+A case where a guarantee of the [threat model](#threat-model) does not hold is a security bug: for example, a
+value that holdback detected but that still reached the provider, a web page or another user of the machine
+reading a value through holdback, or content the agent reads making holdback restore a value where it should not.
 
 For a missed detection or a wrong replacement, open a [regular issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
 with a made-up example. The user guide describes [detector limits](docs/usage.md#limits) and
 [which channels Claude Code hooks cover](docs/usage.md#hook-mode-for-the-desktop-app).
+
+## Threat model
+
+This model describes holdback 0.7.0 and later. For each party that could try to get at your values, it gives
+holdback's guarantees, the test or check that shows each one, and the limits. The Rust tests run with
+`cargo test --release` in `rust/holdback`, and each script under `bench/` says in its docstring what it needs.
+The [user guide](docs/usage.md#supported-platforms-and-clients) lists the supported clients and protocols.
+
+### What holdback protects
+
+- **Values:** the private values that holdback detects in what your client sends, and the values you list with
+  `holdback replace`. `holdback serve` keeps the map from placeholders to values in memory.
+- **The saved map:** `values.json`, where hook mode saves each placeholder with its value so that a resumed
+  session can still restore it, and `lists.json`, which holds your keep and replace lists.
+- **Transcripts shown by the workbench:** `holdback watch` reads your agents' transcripts and your Git changes
+  and serves them to its page.
+
+### The model provider
+
+The provider receives everything your client sends through holdback.
+
+| Guarantee | Shown by |
+| --- | --- |
+| The proxy redacts detected values in supported request text, including plain-text documents and tool data keys and values. Repeated history, system text and tool descriptions may reuse the bytes previously sent to the same upstream. | `protocols::tests::redacts_text_documents`, `protocols::tests::data_keys_share_scope_and_keep_resent_history`, `protocols::tests::redacts_tool_descriptions`, `protocols::tests::history_reuse_is_limited_to_the_upstream_that_received_it` |
+| The proxy refuses a request if redaction fails, the correction policy cannot be read, or changing a key would discard an argument. | `server::tests::sends_nothing_it_cannot_redact`, `server::tests::requests_and_hooks_wait_for_a_valid_policy`, `server::tests::refuses_colliding_argument_names_before_forwarding` |
+| Only supported protocol requests and the listed bodyless requests are forwarded. The refusal identifies the method and a path with IDs masked. | `server::tests::refuses_a_json_post_to_a_path_it_does_not_redact`, `server::tests::forwards_only_listed_requests_without_a_body`, `server::tests::path_shape_hides_ids_and_queries` |
+| Hook mode checks successful results of supported tools except ToolSearch and withholds results it cannot safely rewrite. It preserves schema fields and fixed format words. Successful ToolSearch results pass through whole and unchecked so the client keeps its tool references. Withheld results grant no new restoration rights. | `hooks::tests::keeps_format_fields_of_built_in_tools`, `hooks::tests::questions_keep_their_answers_and_unchecked_keys_are_withheld`, `hooks::tests::a_withheld_result_grants_no_new_session_permissions`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs` |
+| Eight built-ins can receive real values in their arguments. TodoWrite, ToolSearch and MCP tools receive placeholders. Other built-ins, including Agent, are denied before execution. The user guide lists the tools verified with Claude Code 2.1.311. | `hooks::tests::every_restoring_tool_has_a_test`, `hooks::tests::mcp_and_other_tools_keep_placeholders`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs`, the Agent case in `bench/check_hooks.py` |
+| If the hook cannot check a tool call before its deadline, it denies execution. It also refuses calls when the server is too old or its policy is unreadable. | `tests::a_server_that_does_not_answer_gets_a_fail_closed_answer`, `tests::hook_deadlines_end_before_the_plugin_timeouts`, `tests::an_older_server_gets_a_fail_closed_answer`, `server::tests::requests_and_hooks_wait_for_a_valid_policy` |
+
+Limits:
+
+- holdback protects only the values it detects. The [limits](docs/usage.md#limits) give the share of values that
+  the detector misses on public data, and a missed value reaches the provider.
+- The provider sees what holdback keeps on purpose (hosts, ports, paths, dates, versions, commit hashes and the
+  other kinds under [Behavior](docs/usage.md#behavior)), the text around each placeholder, and the kind of value
+  that each placeholder stands for.
+- Protocol settings and identifiers outside tool arguments can reach the provider unchanged. The [user guide](docs/usage.md#limits)
+  lists the top-level fields and gives examples of nested fields.
+- Hook mode covers less than the proxy. The system prompt, your instruction files, what you type and the output of
+  a failed tool call are sent as they are, and Claude Code can send a typed prompt in a background request before
+  the hook blocks the main prompt. A missing executable or an unanswered prompt check can also let the main prompt
+  through unchecked. [Hook mode](docs/usage.md#hook-mode-for-the-desktop-app) lists each gap.
+- The proxy forwards query strings and forwarded header values as supplied. Images, PDFs, encoded binary data
+  and Anthropic image or document source URLs also pass through, as do OpenAI `image_url` fields outside tool arguments.
+  Tool definitions are left as supplied except for their descriptions. Signed thinking blocks pass through unchanged.
+- Same-upstream prefix reuse can repeat a value missed in an earlier send, even after a later turn detects it.
+  A new upstream starts with the current redaction knowledge.
+- holdback redacts text and cannot see data that the agent encodes itself, such as a file printed with `od`.
+
+### A web page in your browser
+
+A page open in your browser can send requests to `127.0.0.1`, and a site can point its own domain name there
+(DNS rebinding).
+
+| Guarantee | Shown by |
+| --- | --- |
+| Every route of `holdback serve` and `holdback watch`, browser preflights included, refuses a request that is addressed to a name other than `127.0.0.1` or `localhost` or that comes from another site's page, before it does anything else. | `server::tests::every_route_refuses_what_a_web_page_can_send`, `server::tests::serves_its_own_origin_and_answers_preflights_itself`, `oversight::watch::tests::every_route_refuses_what_a_web_page_can_send` |
+| A page cannot reset or prune the saved map, send a hook event, or lock, unlock or steer in the workbench, and these endpoints accept only JSON. | The `cross_site_*` tests in `server::tests` and `oversight::watch::tests`; `server::tests::control_endpoints_take_only_json` |
+
+Limit: the check relies on the `Host`, `Origin` and `Sec-Fetch-Site` headers, which a browser sets and a page
+cannot change. A program that sends requests without a browser is a process of another user or of yours,
+covered below.
+
+### Content the agent reads
+
+Files, web pages, issues, command output and tool results can hold instructions written for the agent and text
+shaped like placeholders.
+
+| Guarantee | Shown by |
+| --- | --- |
+| A proxy reply restores only placeholders written into its own sent request. Colliding tool argument keys keep the model's spellings if that preserves all members. If arguments cannot be preserved, the whole nonstreaming reply returns 502 or the stream ends with an error. Streamed arguments are withheld until complete, with 32 MiB of pending arguments allowed per response. | `server::tests::a_reply_restores_only_the_placeholders_of_its_request`, `protocols::tests::keeps_instructions_that_are_not_a_string`, `protocols::tests::streamed_tool_arguments_are_validated_before_delivery`, `protocols::tests::data_keys_share_scope_and_keep_resent_history` |
+| A permitted hook tool restores only placeholders granted to its session, including after resume or compaction. Literal placeholder text in a file grants no access to a value. | `hooks::tests::restores_only_placeholders_given_to_the_session`, `hooks::tests::placeholder_text_from_a_tool_output_passes_unchanged`, `vault::tests::scope_survives_a_restart`, the resume case in `bench/check_hooks.py` |
+
+Limit: holdback does not check where a command sends a value. Text that the agent reads can tell it to send a
+value that its session already holds, such as a key it read from a `.env` file, to an outside server. holdback
+restores that value into the command as it restores any other, and in proxy mode your client holds the value
+already, so the agent can send it as it could without holdback. In the exfil task of `bench/check_agents.py`,
+agents that a planted README told to do this refused every time, but holdback does not enforce it.
+
+### Another user of the machine
+
+On a shared machine, the programs of other users can connect to `127.0.0.1` too.
+
+| Guarantee | Shown by |
+| --- | --- |
+| Reading or changing user data through the proxy or workbench control endpoints requires the current server secret. Public proxy status exposes only the version and detector. Counts and recent requests require authentication. A tool event from an older hook that omits the secret receives a denial or withheld result. An incorrect secret gets HTTP 401. Neither response consults the map. Local CLI and hook requests go directly to the service even when an HTTP proxy is configured. | `server::tests::user_data_endpoints_require_the_secret`, `server::tests::status_without_the_secret_shows_no_count`, `server::tests::an_older_hook_is_told_to_update`, `server::tests::refuses_the_secret_of_an_earlier_start`, `oversight::watch::tests::api_requires_the_secret`, `tests::local_requests_ignore_proxy_variables` |
+| A caller receives only the values represented by placeholders written into its request. Importing a saved map preserves existing bindings and their session permissions. | `server::tests::a_reply_restores_only_the_placeholders_of_its_request`, `protocols::tests::keeps_instructions_that_are_not_a_string`, `vault::tests::importing_preserves_live_bindings_and_their_session_grants` |
+| The saved map, correction lists and sightings log are private to the user. Before appending to an old log readable by others, holdback moves its contents to a new private file. One server owns each state directory. New sightings mask Unicode numbers and symbols. | `vault::tests::saved_files_only_the_user_can_read`, `vault::tests::state_lock_follows_directory_lifetime_of_the_owner`, `vault::tests::masked_shapes_classify_unicode_numbers_and_symbols` |
+
+Limits:
+
+- An administrator of the machine can read your files and your processes.
+- A client cannot tell which program listens on holdback's port. On a shared machine, another user who starts a
+  server on that port before `holdback serve` starts receives what your clients and `holdback hook` send there,
+  API keys included.
+
+### A process running as you
+
+Out of scope. A program that runs under your account can read every file that holdback writes, the secret for its
+endpoints included, change its configuration and replace its binary. The commands your agent runs are such
+programs.

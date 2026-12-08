@@ -1,0 +1,41 @@
+name: Weekly client compatibility
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub sends scheduled-run notifications to the person who last changed this cron.
+    - cron: '27 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  clients:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build holdback and fetch the pinned detector
+        working-directory: rust/holdback
+        run: |
+          cargo build --release --locked
+          echo '{"texts":["Contact dev@example.com"]}' | ./target/release/holdback spans /dev/stdin
+      - name: Install current clients
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/clients" @anthropic-ai/claude-code@latest @openai/codex@latest @opencode/cli@latest @deepseek-ai/dsh@latest
+          echo "$RUNNER_TEMP/clients/bin" >> "$GITHUB_PATH"
+      - name: Check all four clients against the local upstream
+        run: |
+          for client in claude codex opencode dsh; do
+            command -v "$client"
+            "$client" --version
+          done
+          python3 bench/check_harnesses.py

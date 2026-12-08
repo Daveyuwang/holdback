@@ -5,6 +5,7 @@
 //! service (LaunchAgent on macOS, systemd user unit on Linux) using only non-secret config vars.
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -145,6 +146,101 @@ pub fn parse_plist_port(text: &str) -> Option<u16> {
     let s = after.find("<string>")? + "<string>".len();
     let e = after[s..].find("</string>")?;
     after[s..s + e].trim().parse().ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The program a LaunchAgent starts: the first of its `ProgramArguments`.
+#[cfg(any(target_os = "macos", test))]
+fn plist_exe(text: &str) -> Option<PathBuf> {
+    let (_, after) = text.split_once("<key>ProgramArguments</key>")?;
+    let (_, after) = after.split_once("<string>")?;
+    let (exe, _) = after.split_once("</string>")?;
+    Some(PathBuf::from(xml_unescape(exe)))
+}
+
+/// The variables in a LaunchAgent's `EnvironmentVariables`.
+#[cfg(any(target_os = "macos", test))]
+fn plist_env(text: &str) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    let Some((_, after)) = text.split_once("<key>EnvironmentVariables</key>") else { return env };
+    let Some((mut rest, _)) = after.split_once("</dict>") else { return env };
+    while let Some((_, after)) = rest.split_once("<key>") {
+        let Some((key, after)) = after.split_once("</key>") else { break };
+        let Some((_, after)) = after.split_once("<string>") else { break };
+        let Some((value, after)) = after.split_once("</string>") else { break };
+        env.insert(xml_unescape(key), xml_unescape(value));
+        rest = after;
+    }
+    env
+}
+
+/// The variables in a systemd unit's `Environment=` lines.
+#[cfg(any(target_os = "linux", test))]
+fn unit_env(text: &str) -> HashMap<String, String> {
+    let unquote = |s: &str| {
+        let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return s.replace("%%", "%") };
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            out.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+        }
+        out.replace("%%", "%")
+    };
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("Environment="))
+        .filter_map(|item| unquote(item).split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect()
+}
+
+/// The program a systemd unit starts: the first word of its `ExecStart=`, quoted as `render_linux_unit` quotes it.
+#[cfg(any(target_os = "linux", test))]
+fn unit_exe(text: &str) -> Option<PathBuf> {
+    let rest = text.lines().find_map(|line| line.trim().strip_prefix("ExecStart="))?;
+    let exe = match rest.strip_prefix('"') {
+        Some(quoted) => {
+            let (mut exe, mut chars) = (String::new(), quoted.chars());
+            loop {
+                match chars.next()? {
+                    '"' => break exe,
+                    '\\' => exe.push(chars.next()?),
+                    c => exe.push(c),
+                }
+            }
+        }
+        None => rest.split_whitespace().next()?.to_string(),
+    };
+    Some(PathBuf::from(exe.replace("%%", "%")))
+}
+
+/// What the installed background service runs, as `holdback service install` wrote it.
+pub struct Installed {
+    /// The `holdback` binary it starts.
+    pub exe: Option<PathBuf>,
+    /// The variables it sets. Clients read its `HOLDBACK_STATE_DIR` to find the secret of the server it runs.
+    pub env: HashMap<String, String>,
+}
+
+/// The installed background service when it serves `port`, or None when no service serves that port.
+pub fn installed(port: u16) -> Option<Installed> {
+    #[cfg(target_os = "macos")]
+    {
+        let text = std::fs::read_to_string(macos_plist_path(&home())).ok()?;
+        (parse_plist_port(&text)? == port).then(|| Installed { exe: plist_exe(&text), env: plist_env(&text) })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(linux_unit_path(&home())).ok()?;
+        (parse_unit_port(&text)? == port).then(|| Installed { exe: unit_exe(&text), env: unit_env(&text) })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = port;
+        None
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -670,11 +766,16 @@ mod tests {
         let env = vec![
             ("HOLDBACK_UPSTREAMS".into(), "a=http://127.0.0.1:9000?x=1&y=2".into()),
             ("HOLDBACK_DETECTOR".into(), "distilled".into()),
+            ("HOLDBACK_STATE_DIR".into(), "/var/hb <a> \"b\" 'c' &amp;".into()),
         ];
         let xml = render_macos_plist(exe, 18787, log, &env);
         assert!(xml.contains("<string>/Users/test/.local/bin/holdback</string>"));
         assert!(xml.contains("http://127.0.0.1:9000?x=1&amp;y=2"));
         assert_eq!(parse_plist_port(&xml), Some(18787));
+        assert_eq!(plist_env(&xml), env.into_iter().collect(), "a client reads the service's variables back");
+        assert_eq!(plist_exe(&xml).as_deref(), Some(exe), "doctor reads the service's binary back");
+        let odd = Path::new("/opt/hb & co/\"x\" <y>/holdback");
+        assert_eq!(plist_exe(&render_macos_plist(odd, 18787, log, &[])).as_deref(), Some(odd));
     }
 
     #[test]
@@ -682,10 +783,14 @@ mod tests {
         let home = Path::new("/home/test");
         assert!(linux_unit_path(home).ends_with(LINUX_UNIT));
         let exe = Path::new("/home/test/.local/bin/holdback");
-        let env = vec![("HOLDBACK_DETECTOR".into(), "distilled".into())];
+        let env = vec![("HOLDBACK_DETECTOR".into(), "distilled".into()), ("HOLDBACK_STATE_DIR".into(), r#"/var/hb 100% "b" \c"#.into())];
         let unit = render_linux_unit(exe, 18787, &env);
         assert!(unit.contains("ExecStart=\"/home/test/.local/bin/holdback\" serve --port 18787"));
         assert!(unit.contains("Environment=\"HOLDBACK_DETECTOR=distilled\""));
         assert_eq!(parse_unit_port(&unit), Some(18787));
+        assert_eq!(unit_env(&unit), env.into_iter().collect(), "a client reads the service's variables back");
+        assert_eq!(unit_exe(&unit).as_deref(), Some(exe), "doctor reads the service's binary back");
+        let odd = Path::new(r#"/opt/hb co/"x" 100% \y/holdback"#);
+        assert_eq!(unit_exe(&render_linux_unit(odd, 18787, &[])).as_deref(), Some(odd));
     }
 }

@@ -51,6 +51,32 @@ tar -xzf "$tmp/$name" -C "$tmp"
 mkdir -p "$DIR"
 install -m 755 "$tmp/holdback" "$DIR/holdback"
 echo "installed $("$DIR/holdback" --version) to $DIR/holdback"
+
+# A background service that runs this binary keeps running the one it started with until it restarts.
+# HOLDBACK_NO_SERVICE_CTL=1 leaves the service manager alone, as `holdback service` does.
+restart=
+if [ "${HOLDBACK_NO_SERVICE_CTL:-}" != 1 ]; then
+  label=io.github.daveyuwang.holdback
+  if [ "$(uname -s)" = Darwin ]; then
+    plist="$HOME/Library/LaunchAgents/$label.plist"
+    if [ -f "$plist" ] && grep -qF "<string>$DIR/holdback</string>" "$plist" && launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+      restart="launchctl kickstart -k gui/$(id -u)/$label"
+    fi
+  else
+    unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/holdback.service"
+    if [ -f "$unit" ] && grep -qF "$DIR/holdback" "$unit" && systemctl --user is-active --quiet holdback.service 2>/dev/null; then
+      restart="systemctl --user restart holdback.service"
+    fi
+  fi
+fi
+if [ -n "$restart" ]; then
+  if $restart >/dev/null 2>&1; then
+    echo "restarted the background service, which now runs this version"
+  else
+    echo "could not restart the background service, which still runs the version it started with: run   $restart" >&2
+  fi
+fi
+
 case ":$PATH:" in
   *":$DIR:"*) ;;
   *) echo "add it to PATH: put   export PATH=\"$DIR:\$PATH\"   in your shell profile" ;;
