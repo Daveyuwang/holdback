@@ -536,4 +536,39 @@ mod tests {
         assert!(pkt.contains("A3_STALE_TEST_CLAIM"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A session the workbench cannot read in full says so: as incomplete evidence with an alert in front, or,
+    /// when nothing can be read, as an error that carries the evidence status and a next step.
+    #[tokio::test]
+    async fn watch_api_reports_missing_evidence() {
+        use crate::oversight::trace::fixtures::*;
+        let (root, _) = fixture();
+        let dir = root.display().to_string();
+        let mut sql = reference_sql(Layout::Split, &dir);
+        sql += &part("ses_chat", "msg_gone", 0, &json!({"type": "text", "text": "SYNTHETIC-RECORD-TEXT"}));
+        let db = build_db(&sql);
+        let client = reqwest::Client::new();
+        let key = crate::server::SECRET_HEADER;
+
+        let (addr, token) = serve(root.clone(), session_path(&db, "ses_chat")).await;
+        let resp = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let audit: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(audit["evidence"]["status"], "incomplete");
+        assert_eq!(audit["evidence"]["issues"][0]["code"], "orphan_part");
+        assert_eq!(audit["alerts"][0]["code"], "A0_INCOMPLETE_EVIDENCE");
+        assert!(!audit.to_string().contains("SYNTHETIC-RECORD-TEXT"));
+
+        let missing = root.join("gone.db");
+        let (addr, token) = serve(root.clone(), session_path(&missing, "ses_chat")).await;
+        let resp = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["evidence"]["status"], "unreadable");
+        assert_eq!(body["evidence"]["issues"][0]["code"], "missing_database");
+        assert!(body["evidence"]["recovery"].as_str().is_some_and(|r| !r.is_empty()));
+        assert!(body["error"].as_str().is_some_and(|e| e.contains("cannot be judged")));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
