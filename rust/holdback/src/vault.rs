@@ -4,7 +4,7 @@
 //! history every turn sends byte-identical redacted history (prompt caching keeps working), and a value the
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::detect::{Detector, Span};
-use crate::precision::{detect_prose, high_confidence_secrets, refine};
+use crate::precision::{TextRules, detect_prose, high_confidence_secrets, refine, refine_with};
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use serde_json::{Value, json};
@@ -248,7 +248,14 @@ impl Vault {
         if let Some(hit) = self.cache.get(text) {
             return Ok(hit.clone());
         }
-        let spans = refine(text, &detect_prose(&mut self.detector, text)?);
+        // the rules that need only the text run beside the detector, which stays on this thread: on a rayon worker,
+        // `native::sgemm` gives up its own threads off macOS
+        let mut rules = None;
+        let detected = rayon::in_place_scope(|s| {
+            s.spawn(|_| rules = Some(TextRules::of(text)));
+            detect_prose(&mut self.detector, text)
+        });
+        let spans = refine_with(text, &detected?, rules.context("text rules did not run")?);
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
