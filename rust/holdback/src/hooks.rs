@@ -695,4 +695,26 @@ pub(crate) mod tests {
         assert_eq!(out["numFiles"], 0);
         assert!(out["content"].as_str().unwrap().starts_with("[withheld: ") && !out.to_string().contains(EMAIL), "{out}");
     }
+
+    /// Whatever keeps the local process from checking an event, a PreToolUse call is denied and PostToolUse output is
+    /// withheld, and the answer holds nothing of the tool's input or output.
+    #[test]
+    fn every_unchecked_event_fails_closed() {
+        let pre = json!({"hook_event_name": "PreToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": format!("mail {EMAIL} < notes.txt")}});
+        let post = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": "cat notes.txt"},
+            "tool_response": {"stdout": format!("Reach {PERSON} at {EMAIL}"), "stderr": "", "interrupted": false}});
+        let reasons: [fn() -> Unanswered; 6] =
+            [|| Unanswered::Lists, || Unanswered::NotRunning, || Unanswered::Refused, || Unanswered::Older, || Unanswered::Late, || Unanswered::OlderServer];
+        for (i, why) in reasons.iter().enumerate() {
+            let denied = unavailable(&pre, why());
+            assert!(denies(&denied) && denied["hookSpecificOutput"].get("updatedInput").is_none(), "reason {i}: {denied}");
+            let withheld = unavailable(&post, why());
+            let stdout = withheld["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap_or("");
+            assert!(stdout.starts_with("[withheld: "), "reason {i}: {withheld}");
+            for answer in [denied, withheld] {
+                let text = answer.to_string();
+                assert!(!text.contains(EMAIL) && !text.contains(PERSON) && !text.contains("notes.txt"), "reason {i}: {text}");
+            }
+        }
+    }
 }
