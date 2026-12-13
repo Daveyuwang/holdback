@@ -1157,7 +1157,7 @@ mod tests {
     use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
     use crate::models::DISTILLED;
     use serde_json::{Value, json};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     /// Restores every placeholder the map holds, as a reply to a request that held them all would.
     fn restore_all(vault: &Vault, text: &str) -> String {
@@ -1586,5 +1586,140 @@ mod tests {
         assert_eq!(vault.prune(None, true, false).unwrap(), (1, 1));
         assert_eq!(vault.restore(&hook, false, &in_a).0, "HookOrchidMarker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where each replacement in one proxy request came from, by the counts that `review` keeps: the detector or a
+    /// rule (`detected`), the replace list (`listed`), or a value known from an earlier text of the session that
+    /// was not found in this one (`known`). A string resent from history is not searched again and counts nothing.
+    fn sources(vault: &mut Vault, text: &str, session: &str, slot: Option<&str>, wrote: &mut HashSet<String>) -> (String, Vec<(String, &'static str)>) {
+        let before: HashMap<String, (usize, usize)> = vault.seen.iter().map(|(v, s)| (v.clone(), (s.detected, s.total))).collect();
+        let out = vault.redact_proxy(text, session, "anthropic", slot, true, wrote).unwrap();
+        let mut found = vec![];
+        for (value, seen) in &vault.seen {
+            let (d0, t0) = before.get(value).copied().unwrap_or_default();
+            let (detected, total) = (seen.detected - d0, seen.total - t0);
+            let listed = if vault.lists.replace.contains(value) { total - detected } else { 0 };
+            for (n, source) in [(detected, "detected"), (listed, "listed"), (total - detected - listed, "known")] {
+                found.extend(std::iter::repeat_n((value.clone(), source), n));
+            }
+        }
+        found.sort();
+        (out, found)
+    }
+
+    fn owned(pairs: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        pairs.iter().map(|&(v, s)| (v.to_string(), s)).collect()
+    }
+
+    /// One conversation through the proxy path meets the same values again: on first sight, in a resent history,
+    /// in a new context where the detector finds nothing, under the keep and replace lists, and in another
+    /// conversation. Each replacement has its source, the port beside the password stays, a reply restores exactly
+    /// what its own request held, and a resent turn keeps its bytes.
+    #[test]
+    fn a_session_replaces_each_value_for_its_own_reason() {
+        let dir = scratch("sequence");
+        let lists = dir.join("lists.json");
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &dir.join("values.json")).unwrap();
+        let (pw, email) = ("FakeVaultPw-5432", "odalys.fenwright@example.test");
+
+        // first sight: the URL rule finds the password and the detector the email; the host and port stay
+        let first = format!("Connect with postgres://app:{pw}@db.example.test:5432/orders and mail {email} when done.");
+        let mut wrote = HashSet::new();
+        let (sent, found) = sources(&mut vault, &first, "s1", Some("m0"), &mut wrote);
+        assert_eq!(found, owned(&[(pw, "detected"), (email, "detected")]));
+        assert!(sent.contains("@db.example.test:5432/orders") && !sent.contains(pw) && !sent.contains(email), "{sent}");
+        let pw_ph = vault.to_ph[pw].clone();
+        assert_eq!(vault.restore(&sent, false, &Scope::Request(&wrote)).0, first);
+
+        // the reply edits the port and keeps the placeholder; restored in pieces, the arguments are the edit exactly
+        let reply = sent.replace(":5432/", ":5433/");
+        let edited = first.replace(":5432/", ":5433/");
+        for cut in 0..=reply.len() {
+            if !reply.is_char_boundary(cut) {
+                continue;
+            }
+            let (mut stream, mut kept) = (StreamRestorer::new(false), 0);
+            let scope = Scope::Request(&wrote);
+            let out = stream.feed(&reply[..cut], &vault, &scope, &mut kept) + &stream.feed(&reply[cut..], &vault, &scope, &mut kept) + &stream.flush(&vault, &scope, &mut kept);
+            assert_eq!((out.as_str(), kept), (edited.as_str(), 0), "cut at {cut}");
+        }
+        let escaped = serde_json::to_string(&reply).unwrap();
+        let restored = vault.restore(&escaped[1..escaped.len() - 1], true, &Scope::Request(&wrote)).0;
+        assert_eq!(serde_json::from_str::<String>(&format!("\"{restored}\"")).unwrap(), edited);
+
+        // the same history resent: the same bytes and placeholders, and nothing searched or counted again
+        let mut again = HashSet::new();
+        let (resent, found) = sources(&mut vault, &first, "s1", Some("m0"), &mut again);
+        assert_eq!((resent.as_str(), found.len(), &again), (sent.as_str(), 0, &wrote));
+
+        // a new context where the detector finds nothing: both known values are replaced, the port is not
+        let second = format!("psql: password {pw} rejected on port 5432; ask {email}.");
+        vault.cache.insert(second.clone(), vec![]);
+        let mut wrote2 = HashSet::new();
+        let (sent2, found) = sources(&mut vault, &second, "s1", Some("m1"), &mut wrote2);
+        assert_eq!(found, owned(&[(pw, "known"), (email, "known")]));
+        assert_eq!(wrote2, wrote, "a value keeps its placeholder");
+        assert!(sent2.contains("on port 5432;") && sent2.contains(&pw_ph), "{sent2}");
+
+        // the replace list: a value the detector does not find, replaced wherever it appears, and restored only in
+        // the reply to a request that held it
+        let codename = "cobalt-fixture-7";
+        super::correct(&lists, "replace", &[codename.to_string()]).unwrap();
+        vault.refresh().unwrap();
+        let third = format!("Ship {codename} to db.example.test:5432 now.");
+        let mut wrote3 = HashSet::new();
+        let (sent3, found) = sources(&mut vault, &third, "s1", Some("m2"), &mut wrote3);
+        assert_eq!(found, owned(&[(codename, "listed")]));
+        assert!(sent3.contains("db.example.test:5432"));
+        assert_eq!(vault.restore(&sent3, false, &Scope::Request(&wrote3)).0, third);
+        assert_eq!(vault.restore(&sent3, false, &Scope::Request(&wrote2)), (sent3.clone(), 1), "another request's reply restored it");
+        assert_eq!(vault.restore(&sent, false, &Scope::Request(&wrote3)), (sent.clone(), 2), "another request's reply restored them");
+
+        // the keep list wins over the detector and the known values; the resent history follows the new lists, and
+        // the password keeps its placeholder
+        super::correct(&lists, "keep", &[email.to_string()]).unwrap();
+        vault.refresh().unwrap();
+        let mut wrote4 = HashSet::new();
+        let (resent, found) = sources(&mut vault, &first, "s1", Some("m0"), &mut wrote4);
+        assert_eq!(found, owned(&[(pw, "detected")]));
+        assert_eq!(resent, sent.replace(&vault.to_ph[email], email));
+        let (_, found) = sources(&mut vault, &second, "s1", Some("m1"), &mut HashSet::new());
+        assert_eq!(found, owned(&[(pw, "known")]));
+
+        // another conversation: a value found there gets the same placeholder; one the detector misses there is not
+        // replaced, because known values spread only inside the conversation that met them
+        let mut wrote5 = HashSet::new();
+        let (sent5, found) = sources(&mut vault, &first, "s2", Some("m0"), &mut wrote5);
+        assert_eq!(found, owned(&[(pw, "detected")]));
+        assert!(sent5.contains(&pw_ph));
+        let bare = format!("retry with {pw} later");
+        vault.cache.insert(bare.clone(), vec![]);
+        assert_eq!(sources(&mut vault, &bare, "s3", None, &mut HashSet::new()), (bare.clone(), vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A field declared with a type is not a secret, so the type never becomes a known value that would be replaced
+    /// all over the code. A short secret assigned to such a field in two texts still spreads to a third where the
+    /// detector finds nothing.
+    #[test]
+    fn a_type_never_spreads_and_a_repeated_secret_does() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        for text in ["struct Config {\n    api_key: String,\n    token: Option<String>,\n}", "interface Config {\n  apiKey: string;\n}", "struct Login {\n    password: String,\n}"] {
+            let (_, found) = sources(&mut vault, text, "code", None, &mut HashSet::new());
+            assert_eq!(found, vec![], "{text}");
+        }
+        let code = "fn key(&self) -> Option<String> { self.api_key.clone() }";
+        assert_eq!(sources(&mut vault, code, "code", None, &mut HashSet::new()).0, code);
+
+        let secret = "Zq7Lm2x";
+        for text in [format!("api_key: {secret}\n"), format!("token = {secret}\n")] {
+            let (_, found) = sources(&mut vault, &text, "code", None, &mut HashSet::new());
+            assert_eq!(found, owned(&[(secret, "detected")]), "{text}");
+        }
+        let bare = format!("echo {secret} | ./login");
+        vault.cache.insert(bare.clone(), vec![]);
+        let (sent, found) = sources(&mut vault, &bare, "code", None, &mut HashSet::new());
+        assert_eq!(found, owned(&[(secret, "known")]));
+        assert!(!sent.contains(secret));
     }
 }
