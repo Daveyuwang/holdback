@@ -73,6 +73,10 @@ struct AppState {
     recent: Mutex<VecDeque<Value>>,
     /// Known placeholders that replies held but their requests did not, left as text.
     kept: AtomicUsize,
+    /// Requests redacted and sent upstream, and hook events answered, since this start: what `holdback doctor` and
+    /// `holdback status` call traffic. A listening port alone shows none.
+    redacted_requests: AtomicUsize,
+    hook_events: AtomicUsize,
     unredacted: Mutex<Unredacted>,
     dump: Option<String>,
     store: PathBuf,
@@ -171,6 +175,8 @@ fn app_with(vault: Vault, store: PathBuf, upstreams: HashMap<String, String>, se
         usage: Mutex::new(HashMap::new()),
         recent: Mutex::new(VecDeque::new()),
         kept: AtomicUsize::new(0),
+        redacted_requests: AtomicUsize::new(0),
+        hook_events: AtomicUsize::new(0),
         unredacted: Mutex::new(Unredacted::default()),
         dump: std::env::var("HOLDBACK_DUMP").ok(),
         store,
@@ -282,7 +288,8 @@ async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         let u = st.unredacted.lock().unwrap();
         (u.rows(), u.other)
     };
-    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other}))
+    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other,
+        "traffic": {"redacted_requests": st.redacted_requests.load(Ordering::Relaxed), "hook_events": st.hook_events.load(Ordering::Relaxed)}}))
         .into_response()
 }
 
@@ -334,6 +341,7 @@ async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checke
     .and_then(|r| r);
     match answered {
         Ok((answer, what, replaced, new_values)) => {
+            st.hook_events.fetch_add(1, Ordering::Relaxed);
             if !replaced.is_empty() {
                 record(&st, "hook", &what, &replaced, new_values, t0.elapsed().as_millis());
             }
@@ -561,7 +569,12 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
         }
     }
     let resp = match req.send().await {
-        Ok(r) => r,
+        Ok(r) => {
+            if kind.is_some() {
+                st.redacted_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            r
+        }
         Err(e) => return error(kind, StatusCode::BAD_GATEWAY, &format!("holdback could not reach the upstream '{name}': {}", failure(&e))),
     };
     let status = resp.status();

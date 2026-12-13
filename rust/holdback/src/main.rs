@@ -106,6 +106,7 @@ fn correct(list: &str, values: &[String]) -> Result<()> {
 async fn serve(port: u16, startup_log: bool) -> Result<()> {
     let t0 = Instant::now();
     use std::io::Write;
+    check_port(port).await?;
     let mut owner = vault::lock_state(&state_dir())?;
     owner.set_len(0)?;
     write!(owner, "{port}")?;
@@ -125,11 +126,61 @@ async fn serve(port: u16, startup_log: bool) -> Result<()> {
     }
     let store = store_file();
     let vault = vault::Vault::open(models::load().await?, lists_file(), &store)?;
-    let (listener, secret) = server::listen(port, &state_dir()).await?;
+    let (listener, secret) = match server::listen(port, &state_dir()).await {
+        Ok(bound) => bound,
+        Err(e) if in_use(&e) => bail!(port_taken(port).await),
+        Err(e) => return Err(e),
+    };
     let port = listener.local_addr()?.port();
     eprintln!("Ready on http://127.0.0.1:{port} in {:.1}s (status page: http://127.0.0.1:{port}/_holdback)", t0.elapsed().as_secs_f32());
     axum::serve(listener, server::app(vault, store, secret, port)).await?;
     Ok(())
+}
+
+/// Fails before the model loads when another process holds `port`, with what holds it and what to do.
+async fn check_port(port: u16) -> Result<()> {
+    if port == 0 {
+        return Ok(());
+    }
+    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(port_taken(port).await),
+        Err(e) => Err(e).with_context(|| format!("could not listen on port {port}")),
+    }
+}
+
+fn in_use(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse))
+}
+
+/// What holds `port`, which this holdback serve cannot bind, and one way out: a holdback serve that answers, or
+/// another program.
+async fn port_taken(port: u16) -> String {
+    if let Some(st) = ask(port, "status").await {
+        let version = st["version"].as_str().unwrap_or("of another version");
+        return format!(
+            "holdback {version} is already running on port {port}, so this one cannot start there. `holdback status --port {port}` shows it; to run this binary instead, stop it first (`kill $(lsof -tiTCP:{port} -sTCP:LISTEN)`)"
+        );
+    }
+    let free = free_port_after(port).await;
+    format!(
+        "port {port} is in use by another program, so holdback serve cannot start there. Stop that program (`lsof -nP -iTCP:{port} -sTCP:LISTEN` names it), or use a free port: `holdback serve --port {free}`, and `holdback init --port {free}` so configured clients follow"
+    )
+}
+
+/// The first port after `port` that this machine can listen on now, to suggest one.
+async fn free_port_after(port: u16) -> u16 {
+    for p in port.saturating_add(1)..=port.saturating_add(50) {
+        if tokio::net::TcpListener::bind(("127.0.0.1", p)).await.is_ok() {
+            return p;
+        }
+    }
+    port.saturating_add(1)
+}
+
+/// Whether a program accepts connections on `port`, holdback or not.
+pub(crate) async fn listening(port: u16) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_)))
 }
 
 /// The secret of the `holdback serve` on `port`, and the file it came from: the newest `secret-<port>` in this
@@ -249,6 +300,69 @@ async fn reset_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `holdback status`: what the running proxy has replaced and what traffic reached it. Facts go to standard
+/// output, hints to standard error.
+async fn status_cmd(port: u16) -> Result<()> {
+    let Some(st) = call(port, "status", None).await? else {
+        if listening(port).await {
+            bail!(port_taken(port).await);
+        }
+        bail!("no proxy on port {port}; start one with `holdback serve --port {port}`, or run `holdback doctor` to see what is set up");
+    };
+    let (facts, hints) = status_lines(&st, port);
+    for line in facts {
+        println!("{line}");
+    }
+    for line in hints {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines of `holdback status` for the status `st` of the proxy on `port`: facts, then hints.
+fn status_lines(st: &Value, port: u16) -> (Vec<String>, Vec<String>) {
+    let version = st["version"].as_str().unwrap_or("older than 0.1.0");
+    let mut facts = vec![format!("holdback {version} on port {port} with the {} detector", st["detector"].as_str().unwrap_or("?"))];
+    let mut hints = vec![];
+    if version != setup::VERSION {
+        hints.push(format!(
+            "this command is holdback {}, the proxy on port {port} is {version}: restart the proxy so both match (`holdback doctor` names the fix)",
+            setup::VERSION
+        ));
+    }
+    if let Some(reason) = st["lists_error"].as_str() {
+        facts.push(reason.to_string());
+    }
+    facts.push(format!("{} private values kept locally; replaced: {}", st["distinct_values"], st["replaced_by_type"]));
+    let rows = st["unredacted"].as_array().cloned().unwrap_or_default();
+    for (outcome, label) in [("refused", "refused"), ("failed", "could not redact"), ("forwarded", "forwarded as is")] {
+        let items: Vec<String> = rows
+            .iter()
+            .filter(|r| r["outcome"] == outcome)
+            .map(|r| format!("{} {} {} ({})", r["method"].as_str().unwrap_or(""), r["upstream"].as_str().unwrap_or(""), r["path"].as_str().unwrap_or(""), r["count"]))
+            .collect();
+        if !items.is_empty() {
+            facts.push(format!("{label}: {}", items.join(", ")));
+        }
+    }
+    if let Some(n) = st["unredacted_other"].as_u64().filter(|&n| n > 0) {
+        facts.push(format!("not redacted, in rows not shown: {n}"));
+    }
+    if let Some(n) = st["kept_placeholders"].as_u64().filter(|&n| n > 0) {
+        facts.push(format!("left as text in replies: {n} placeholders that their requests did not hold"));
+    }
+    let traffic = &st["traffic"];
+    match (traffic["redacted_requests"].as_u64(), traffic["hook_events"].as_u64()) {
+        (Some(0), Some(0)) => {
+            facts.push("traffic: no request or hook event since the proxy started".into());
+            hints.push("A listening proxy protects only the clients that send their requests to it. `holdback doctor` shows which clients are set up.".into());
+        }
+        (Some(requests), Some(events)) => facts.push(format!("traffic: {requests} requests redacted and sent, {events} hook events answered since the proxy started")),
+        _ => facts.push(format!("traffic: not reported by holdback {version}")),
+    }
+    (facts, hints)
+}
+
 async fn running(port: u16) -> Option<Value> {
     ask(port, "status").await
 }
@@ -313,6 +427,9 @@ async fn start_proxy(port: u16, detached: bool) -> Result<Option<std::process::C
             child = None;
         }
         if child.is_none() && !vault::state_serves(&dir, port) {
+            if listening(port).await && running(port).await.is_none() {
+                bail!(port_taken(port).await);
+            }
             bail!("the proxy did not start on port {port}; see {}", server_log().display());
         }
         if Instant::now() > deadline {
@@ -395,6 +512,11 @@ async fn ask_hook(port: u16, raw: &str) -> Result<String, hooks::Unanswered> {
 async fn run(agent: &str, args: &[String]) -> Result<i32> {
     let (port, upstream, rest) = take_options(args);
     let base = format!("http://127.0.0.1:{port}");
+    let key_env = std::env::var("HOLDBACK_KEY_ENV").unwrap_or_else(|_| "OPENAI_API_KEY".into());
+    if agent == "codex" && std::env::var_os(&key_env).is_none_or(|v| v.is_empty()) {
+        // Codex takes a custom provider's key only from this variable, never from a ChatGPT sign-in.
+        bail!("{}", setup::codex_needs_key(&key_env));
+    }
     let mut started = None;
     if running(port).await.is_none() {
         eprintln!("holdback: starting the proxy (log: {})", server_log().display());
@@ -407,7 +529,6 @@ async fn run(agent: &str, args: &[String]) -> Result<i32> {
         }
         "codex" => {
             let up = upstream.unwrap_or_else(|| "openai".into());
-            let key_env = std::env::var("HOLDBACK_KEY_ENV").unwrap_or_else(|_| "OPENAI_API_KEY".into());
             let provider = format!("model_providers.holdback={{name=\"holdback\",base_url=\"{base}/{up}/v1\",env_key=\"{key_env}\",wire_api=\"responses\"}}");
             let bin = setup::find_codex_bin()
                 .map(|p| p.display().to_string())
@@ -535,32 +656,7 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("serve") => serve(take_options(&args[1..]).0, args[1..].iter().any(|a| a == "--startup-log")).await,
         Some("run") if args.len() >= 2 => std::process::exit(run(&args[1], &args[2..]).await?),
-        Some("status") => {
-            let port = take_options(&args[1..]).0;
-            let Some(st) = call(port, "status", None).await? else { bail!("no proxy on port {port}; start one with `holdback serve`") };
-            if let Some(reason) = st["lists_error"].as_str() {
-                println!("{reason}");
-            }
-            println!("{} private values kept locally; replaced: {}", st["distinct_values"], st["replaced_by_type"]);
-            let rows = st["unredacted"].as_array().cloned().unwrap_or_default();
-            for (outcome, label) in [("refused", "refused"), ("failed", "could not redact"), ("forwarded", "forwarded as is")] {
-                let items: Vec<String> = rows
-                    .iter()
-                    .filter(|r| r["outcome"] == outcome)
-                    .map(|r| format!("{} {} {} ({})", r["method"].as_str().unwrap_or(""), r["upstream"].as_str().unwrap_or(""), r["path"].as_str().unwrap_or(""), r["count"]))
-                    .collect();
-                if !items.is_empty() {
-                    println!("{label}: {}", items.join(", "));
-                }
-            }
-            if let Some(n) = st["unredacted_other"].as_u64().filter(|&n| n > 0) {
-                println!("not redacted, in rows not shown: {n}");
-            }
-            if let Some(n) = st["kept_placeholders"].as_u64().filter(|&n| n > 0) {
-                println!("left as text in replies: {n} placeholders that their requests did not hold");
-            }
-            Ok(())
-        }
+        Some("status") => status_cmd(take_options(&args[1..]).0).await,
         Some("review") => {
             let (port, _, rest) = take_options(&args[1..]);
             review(port, rest.iter().any(|a| a == "--masked")).await
@@ -602,24 +698,37 @@ mod tests {
     /// Set in the child process that `run_child` starts.
     const CHILD: &str = "HOLDBACK_TEST_CHILD";
 
+    /// Variables that would point a child at the user's own clients, models, keys or holdback settings.
+    const USER_VARS: &[&str] = &[
+        "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "HOLDBACK_PORT", "HOLDBACK_DETECTOR", "HOLDBACK_STUDENT_DIR", "HOLDBACK_MODEL_DIR", "HOLDBACK_UPSTREAMS", "HOLDBACK_KEY_ENV",
+        "HOLDBACK_HOOKS", "HOLDBACK_DUMP", "HOLDBACK_MARKETPLACE", "OPENAI_API_KEY", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME",
+        "XDG_CONFIG_HOME", "CARGO_HOME", "HF_ENDPOINT",
+    ];
+
     /// Runs the ignored test `name` of this binary in a child process: with HOME, HOLDBACK_STATE_DIR and
-    /// HOLDBACK_CONFIG_DIR in a scratch folder, so that it reads no file of the user's holdback, and with no proxy
-    /// variable but those in `vars`. Asserts that it ran and passed.
+    /// HOLDBACK_CONFIG_DIR in a scratch folder, so that it reads no file of the user's holdback, and with none of
+    /// `USER_VARS` but those in `vars`. Asserts that it ran and passed.
     fn run_child(name: &str, vars: &[(&str, &str)]) {
         let home = std::env::temp_dir().join(format!("hb-main-test-{}-{}", std::process::id(), name.rsplit(':').next().unwrap()));
+        run_child_in(name, &home, vars);
+    }
+
+    /// `run_child` with HOME at `home`, which the caller may have filled, and which is removed afterwards.
+    pub(crate) fn run_child_in(name: &str, home: &Path, vars: &[(&str, &str)]) {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([name, "--exact", "--ignored", "--test-threads=1"]);
-        for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+        for var in USER_VARS {
             cmd.env_remove(var);
         }
-        cmd.env("HOME", &home).env("HOLDBACK_STATE_DIR", home.join("state")).env("HOLDBACK_CONFIG_DIR", home.join("config")).env(CHILD, "1");
+        cmd.env("HOME", home).env("HOLDBACK_STATE_DIR", home.join("state")).env("HOLDBACK_CONFIG_DIR", home.join("config")).env(CHILD, "1");
         let out = cmd.envs(vars.iter().copied()).output().unwrap();
-        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(home);
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && text.contains("1 passed"), "{name} with {vars:?}:\n{text}");
     }
 
-    fn in_child() {
+    pub(crate) fn in_child() {
         assert!(std::env::var_os(CHILD).is_some(), "run through its parent test, which isolates it");
     }
 
@@ -786,5 +895,22 @@ mod tests {
             assert!(hook_event(raw).is_none(), "{raw}");
         }
         assert_eq!(hook_event(&pre_tool_use().to_string()), Some(pre_tool_use()));
+    }
+
+    /// `holdback status` reports traffic as its own fact, says when none arrived, and flags a proxy of another
+    /// version.
+    #[test]
+    fn status_reports_traffic_and_a_stale_proxy() {
+        let st = |version: &str, traffic: Value| json!({"version": version, "detector": "distilled", "distinct_values": 0, "replaced_by_type": {}, "traffic": traffic});
+        let (facts, hints) = status_lines(&st(setup::VERSION, json!({"redacted_requests": 3, "hook_events": 2})), 18787);
+        assert_eq!(facts[0], format!("holdback {} on port 18787 with the distilled detector", setup::VERSION));
+        assert_eq!(facts.last().unwrap(), "traffic: 3 requests redacted and sent, 2 hook events answered since the proxy started");
+        assert!(hints.is_empty(), "{hints:?}");
+        let (facts, hints) = status_lines(&st(setup::VERSION, json!({"redacted_requests": 0, "hook_events": 0})), 18787);
+        assert_eq!(facts.last().unwrap(), "traffic: no request or hook event since the proxy started");
+        assert!(hints[0].contains("protects only the clients that send their requests to it") && hints[0].contains("holdback doctor"), "{hints:?}");
+        let (facts, hints) = status_lines(&st("0.6.2", Value::Null), 18787);
+        assert_eq!(facts.last().unwrap(), "traffic: not reported by holdback 0.6.2");
+        assert!(hints[0].contains("the proxy on port 18787 is 0.6.2: restart the proxy"), "{hints:?}");
     }
 }
