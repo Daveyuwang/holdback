@@ -333,7 +333,7 @@ static REFERENCE: LazyLock<Regex> =
 fn reference(text: &str, start: usize, end: usize) -> bool {
     let before = text[..start].len() - text[..start].trim_end_matches(['$', '{', ' ']).len();
     let after = text[end..].len() - text[end..].trim_start_matches(['}', ' ']).len();
-    let token = text[start - before.min(3)..end + after.min(2)].trim();
+    let token = text[start - before.min(3)..end + after.min(3)].trim();
     let Ok(Some(c)) = REFERENCE.captures(token) else { return false };
     let name = value_of(&c).as_str();
     let random = name.len() >= 8 && name.contains(|c: char| c.is_ascii_digit()) && name.contains(|c: char| c.is_ascii_lowercase());
@@ -1177,6 +1177,10 @@ mod tests {
         let host = "docker run -e DB_HOST=db.example.org app";
         let at = host.find('=').unwrap();
         assert!(super::refine(host, &[Span { start: at, end: at + 15, label: "secret".into() }]).is_empty());
+        // a variable in double braces, with spaces inside, is judged with both closing braces
+        let tpl = "Bearer {{ DB_PASSWORD }}";
+        let at = tpl.find('D').unwrap();
+        assert!(super::refine(tpl, &[Span { start: at, end: at + 11, label: "secret".into() }]).is_empty());
         assert_eq!(left("PASSPORT=«12345»", "account_number"), 0);
         assert_eq!(left("passport: «12345»", "account_number"), 0);
         // and they find nothing where no value is given: a password prompt, a variable, an uncommitted line
