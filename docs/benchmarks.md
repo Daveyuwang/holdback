@@ -21,7 +21,7 @@ uv run python bench/detect_eval.py --seed 11
 uv run python bench/public_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --messy
-uv run python bench/speed.py
+python3 bench/latency.py
 uv run python bench/task_eval.py --runs 1
 ```
 
@@ -69,6 +69,45 @@ On developer text that does name real people, `bench/dev_eval.py --authors` coun
 `authors` lists of the nine crates that `bench/real_eval.py` uses: 12 of the 14 names and all 12 emails, against 8
 names and 11 emails with the Privacy Filter. Both keep a lone first name and a one-word handle. Four of these
 maintainers also appear in the distilled model's training text, from their other crates; it replaces the others too.
+
+## Proxy latency
+
+`bench/latency.py` measures what the proxy adds on a successful request. A loopback stub answers every Anthropic
+Messages request with the same short stream; each input goes once straight to the stub and once through
+`holdback serve` to it, in alternating order, and the table gives the median per-pair difference in time to the
+end of the reply. A reply that differs from the direct one, or any non-200 answer, counts as a failure; every run
+below had none. Inputs are synthetic from seed 7. The proxy starts with empty state and settings folders.
+
+| Distilled detector (Apple M5, three alternating runs) | 0.7.0 | 1.0.0 |
+| --- | --- | --- |
+| Start until the status page answers | 44-48 ms | 44-46 ms |
+| First request after start | 26.4 ms | 15.5 ms |
+| New request of about 900 characters, median of 40 | 12.8 ms | 7.8 ms |
+| Same, 95th percentile | 13.8 ms | 8.1-8.5 ms |
+| Exact resend | 0.16 ms | 0.16 ms |
+| One-line edit in 13 KB of source, median of 5 | 23.4 ms | 10.6 ms |
+| New 48,000 characters of source, median of 3 | 414 ms | 374 ms |
+| 100 KB inline base64 data URI with an email, median of 3 | 51 ms | 56 ms |
+| Four clients, requests per second (sequential) | 78 (77) | 129 (126) |
+| Slowest request with four clients | 90 ms | 54 ms |
+| Memory, idle and after the workload | 50 and 127 MB | 51-53 and 126-127 MB |
+
+The 1.0.0 gains come from running the attention heads in parallel, reusing repeated windows, computing the text
+rules beside detection, and keeping short calls on the performance cores. Logits stay bitwise identical, and the
+spans and rewritten bytes match 0.7.0. Three targets were missed: a new 48,000-character input still costs 374 ms
+against a 250 ms goal, because its matrix products alone take about 250 ms at about 1.4 TFLOPS; four clients reach
+only 1.03 times the sequential throughput, because the matrix unit is already saturated and the placeholder map
+is shared; idle memory is 1 to 3 MB above 0.7.0's. The data URI row comes from a fourth run of each build, added after the
+other three, and moves by a few ms from run to run.
+
+With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 adds 96 ms to a new 900-character request (0.7.0: 102 ms), 85 ms
+to a one-line edit (97 ms), 2.7 s to 48,000 characters (2.8 s) and 57 ms to the data URI (76 ms), and serves
+about 10 requests per second.
+
+```bash
+python3 bench/latency.py                                   # this build
+python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
+```
 
 ## Real agent sessions
 

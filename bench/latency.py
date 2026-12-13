@@ -7,7 +7,8 @@ answer or any reply that differs from the direct one is a failure. Inputs are sy
 fixed seed; the script prints only sizes, counts and timings.
 
 Workloads follow docs/internal/implementation-1.0.0.md section 4: process start, new ~900-character requests,
-exact resends, one-line edits in 13 KB, new 48,000-character sources, four concurrent clients, and memory.
+exact resends, one-line edits in 13 KB, new 48,000-character sources, a 100 KB inline data URI, four concurrent clients,
+memory and proxy CPU.
 
 Usage: python3 bench/latency.py [--bin PATH] [--label NAME] [--seed 7]
 Nothing leaves loopback. The proxy gets a temporary HOME, state and settings folders.
@@ -307,6 +308,12 @@ def main():
         big = [body_of(src[o:o + 48_000]) for o in (0, 50_000, 100_000)]
         res["new_48000_chars"] = paired(direct, proxied, big, failures)
 
+        # A 100 KB inline base64 data URI beside an email; each copy differs so none is a resend.
+        b64 = "data:image/png;base64," + "Ab3+Cd4/Ef5+Gh6/" * 6250
+        mail = "ada.lovelace" + "@" + "example.org"
+        uris = [body_of(f"{b64} sent by {mail}, copy {k}") for k in range(3)]
+        res["data_uri_100kb"] = paired(direct, proxied, uris, failures)
+
         # Concurrency: the same fresh input set, once sequentially, then over four clients.
         conc_in = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(32)]
         seq_set, par_set = conc_in[:16], conc_in[16:]
@@ -361,7 +368,7 @@ def main():
         return f"{name:<24} n={a.get('n', 0):<3} first +{a.get('median_ms', '-')} ms (p95 {a.get('p95_ms', '-')})  done +{b.get('median_ms', '-')} ms"
     print(f"{version}  sha256 {digest[:12]}  {res['machine']}")
     print(f"start to ready           median {res['start_to_ready'].get('median_ms')} ms of 3; first request {res['first_request_after_start_done'].get('median_ms')} ms")
-    for k in ("new_900_chars", "exact_resend", "one_line_edit_13kb", "new_48000_chars"):
+    for k in ("new_900_chars", "exact_resend", "one_line_edit_13kb", "new_48000_chars", "data_uri_100kb"):
         print(row(k, res[k]))
     c = res["concurrency"]
     print(f"four clients             {c['four_clients_throughput_rps']} rps vs {c['sequential_throughput_rps']} sequential ({c['speedup']}x), slowest {c['slowest_four_clients_ms']} ms")

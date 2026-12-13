@@ -115,8 +115,8 @@ without network access, `HOLDBACK_STUDENT_DIR` names a folder where you put the 
 
 holdback runs the model with its own code and maps the weight file into memory instead of copying it; the mapped
 file counts as file cache, which the system can reclaim. The proxy answers less than 0.05 seconds after it starts,
-uses about 40 MB of memory when idle and about 120 MB after long inputs, and adds about 15 ms to a request of 900
-characters (`bench/speed.py`). On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust
+uses about 50 MB of memory when idle and about 130 MB after long inputs, and adds about 8 ms to a new request of
+900 characters and about 11 ms after a one-line edit in 13 KB, measured on an Apple M5 (`bench/latency.py`). On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust
 library.
 
 `HOLDBACK_DETECTOR=privacy-filter` runs the Privacy Filter itself instead, in its 4-bit ONNX form (about 0.9 GB;

@@ -160,11 +160,13 @@ non-Rust tasks (`bench/real_eval.py --wide`: Python and TypeScript repos with 18
 inline base64 previews), Haiku 5.5 passes 4 of 4 with hook mode on and off, with 0 planted secrets sent and 0 of 4
 saved values wrong.
 
-**Cost.** The proxy answers 0.03 seconds after it starts, idles at about 37 MB, adds about 13 ms to a request of 865
-characters, 0.43 seconds to a first request of 48,000 characters (against 76 ms and 3.1 seconds with the Privacy
-Filter), and 53 ms to a 100 KB inline base64 data URI with an email beside it (skipped before the detector runs).
-A text that differs a little from an earlier one, such as a file after an edit, costs only its changed windows:
-about 25 ms for 13 KB.
+**Cost.** Measured in 1.0.0 against direct sends to the same loopback stub (`bench/latency.py`, Apple M5), the
+proxy answers about 0.045 seconds after it starts, idles at about 52 MB, and adds 7.8 ms to a new request of about
+900 characters, 0.37 seconds to a new input of 48,000 characters (against 96 ms and 2.7 seconds with the Privacy
+Filter), and about 55 ms to a 100 KB inline base64 data URI with an email beside it (skipped before the detector
+runs). A text that differs a little from an earlier one, such as a file after an edit, costs only its changed
+windows: 10.6 ms for a one-line edit in 13 KB. The [benchmarks](benchmarks.md#proxy-latency) compare these with
+0.7.0.
 
 ## 5. Where holdback loses
 
@@ -197,7 +199,7 @@ uv run python bench/public_eval.py [--compare]   # public sets, other tools
 uv run python bench/dev_eval.py [--held-out]     # false replacements on developer output
 uv run python bench/real_eval.py --model claude-haiku-5-5   # real sessions, needs a logged-in claude
 uv run python bench/check_harnesses.py           # offline multi-harness E2E (claude, codex, opencode, dsh)
-uv run python bench/speed.py                     # start time, memory, time per request
+python3 bench/latency.py                         # start time, memory, added time per request
 uv run python bench/task_eval.py --runs 1        # task success, calls model APIs
 uv run --group distill python distill/heldout.py ~/.cache/holdback/holdback-student
 ```
