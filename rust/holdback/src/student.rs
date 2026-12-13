@@ -17,9 +17,9 @@ const BODY: usize = 254;
 const GROUP: usize = 16;
 /// Windows whose labels are remembered.
 const REMEMBERED: usize = 8192;
-/// Tokens in a call from which the per-window and per-row work runs on several threads; below it, thread
+/// Tokens in a call from which the attention heads and the per-row work run on several threads; below it, thread
 /// handoffs cost more than they save.
-const PARALLEL: usize = 512;
+const PARALLEL: usize = 64;
 
 pub struct Student {
     model: Bert,
@@ -233,31 +233,48 @@ impl Bert {
             self.linear(x, &format!("{p}.attention.self.query"), t, h, h, q)?;
             self.linear(x, &format!("{p}.attention.self.key"), t, h, h, k)?;
             self.linear(x, &format!("{p}.attention.self.value"), t, h, h, v)?;
-            // each window attends only to itself, so windows run in parallel, each on its own rows of ctx
+            // each window attends only to itself and each head to its own columns, so every (window, head) pair
+            // runs on its own: it writes its rows to a block of tmp, [window][head][row][column], copied into ctx after
             let mut parts = vec![];
-            let (mut rest, mut at) = (&mut ctx[..], 0);
+            let (mut rest, mut at) = (&mut tmp[..], 0);
             for row in &rows {
-                let (mine, tail) = rest.split_at_mut(row.len() * h);
-                parts.push((at, row.len(), mine));
-                rest = tail;
+                for head in 0..nh {
+                    let (mine, tail) = rest.split_at_mut(row.len() * d);
+                    parts.push((at * h + head * d, row.len(), mine));
+                    rest = tail;
+                }
                 at += row.len();
             }
             let (q, k, v) = (&q[..], &k[..], &v[..]);
-            let attend = |(at, n, out): (usize, usize, &mut [f32])| {
+            let attend = |(off, n, out): (usize, usize, &mut [f32])| {
                 SCORES.with_borrow_mut(|scores| {
                     scores.resize(n * n, 0.0);
-                    for head in 0..nh {
-                        let off = at * h + head * d;
-                        sgemm(false, true, n, n, d, &q[off..], h, &k[off..], h, scores, n);
-                        scores.chunks_mut(n).for_each(|r| softmax(r, scale));
-                        sgemm(false, false, n, d, n, scores, n, &v[off..], h, &mut out[head * d..], h);
-                    }
+                    sgemm(false, true, n, n, d, &q[off..], h, &k[off..], h, scores, n);
+                    scores.chunks_mut(n).for_each(|r| softmax(r, scale));
+                    sgemm(false, false, n, d, n, scores, n, &v[off..], h, out, d);
                 })
             };
             if t < PARALLEL {
                 parts.into_iter().for_each(attend);
             } else {
                 parts.into_par_iter().for_each(attend);
+            }
+            let mut windows = vec![];
+            let (mut rest, mut from) = (&mut ctx[..], &tmp[..]);
+            for row in &rows {
+                let (mine, tail) = rest.split_at_mut(row.len() * h);
+                windows.push((mine, &from[..row.len() * h], row.len()));
+                (rest, from) = (tail, &from[row.len() * h..]);
+            }
+            let gather = |(out, blocks, n): (&mut [f32], &[f32], usize)| {
+                for (i, block) in blocks.chunks(d).enumerate() {
+                    out[(i % n) * h + (i / n) * d..][..d].copy_from_slice(block);
+                }
+            };
+            if t < PARALLEL {
+                windows.into_iter().for_each(gather);
+            } else {
+                windows.into_par_iter().for_each(gather);
             }
             self.linear(ctx, &format!("{p}.attention.output.dense"), t, h, h, tmp)?;
             x.iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a += b);
