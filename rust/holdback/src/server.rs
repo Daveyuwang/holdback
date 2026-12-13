@@ -603,7 +603,12 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
         let mut upstream = resp.bytes_stream();
         let mut rewriter = StreamRewriter::new(kind, scope);
         let (mut buf, mut event, mut data): (Vec<u8>, Option<String>, Vec<String>) = (vec![], None, vec![]);
-        'stream: while let Some(Ok(chunk)) = upstream.next().await {
+        'stream: while let Some(chunk) = upstream.next().await {
+            // a reply cut by a failed connection must not end like a complete one
+            let Ok(chunk) = chunk else {
+                let _ = tx.send(Err(std::io::Error::other("the upstream stream failed"))).await;
+                break 'stream;
+            };
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1469,6 +1474,418 @@ mod tests {
                 serde_json::from_str::<Value>(&body).unwrap()["content"][0]["input"].clone()
             };
             assert!(input["note"] == json!(description), "stream {stream}: the tool call lost a value");
+        }
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// `text` in pieces cut inside each placeholder it holds, or in two halves when it holds none.
+    fn cut_inside_placeholders(text: &str) -> Vec<String> {
+        let written = fancy_regex::Regex::new(r"\[[A-Z][A-Z_]*_\d+\]").unwrap();
+        let mut points: Vec<usize> = written.find_iter(text).flatten().flat_map(|m| [m.start() + 3, m.end() - 2]).collect();
+        if points.is_empty() {
+            points.push((0..=text.len() / 2).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0));
+        }
+        points.sort_unstable();
+        points.dedup();
+        let mut pieces = vec![];
+        let mut last = 0;
+        for p in points {
+            pieces.push(text[last..p].to_string());
+            last = p;
+        }
+        pieces.push(text[last..].to_string());
+        pieces
+    }
+
+    /// A streamed reply in `kind` whose text is `said` and which calls the tool `note` with `{"note": said}`, both
+    /// cut inside each placeholder, with a mark of the event that starts the tool call and of the one that completes it.
+    fn split_events(kind: Kind, said: &str) -> (String, [&'static str; 2]) {
+        let args = json!({"note": said}).to_string();
+        let sse = |events: Vec<(Option<&str>, Value)>| {
+            events.into_iter().map(|(e, d)| format!("{}data: {d}\n\n", e.map(|e| format!("event: {e}\n")).unwrap_or_default())).collect::<String>()
+        };
+        match kind {
+            Kind::Anthropic => {
+                let mut ev = vec![
+                    (Some("message_start"), json!({"type": "message_start", "message": {"type": "message", "role": "assistant", "content": []}})),
+                    (Some("content_block_start"), json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+                ];
+                for p in cut_inside_placeholders(said) {
+                    ev.push((Some("content_block_delta"), json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": p}})));
+                }
+                ev.push((Some("content_block_stop"), json!({"type": "content_block_stop", "index": 0})));
+                ev.push((Some("content_block_start"), json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_01", "name": "note", "input": {}}})));
+                for p in cut_inside_placeholders(&args) {
+                    ev.push((Some("content_block_delta"), json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": p}})));
+                }
+                ev.push((Some("content_block_stop"), json!({"type": "content_block_stop", "index": 1})));
+                ev.push((Some("message_delta"), json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})));
+                ev.push((Some("message_stop"), json!({"type": "message_stop"})));
+                (sse(ev), [r#"{"type":"content_block_start","index":1,"#, r#"{"type":"content_block_stop","index":1}"#])
+            }
+            Kind::Chat => {
+                let chunk = |delta: Value, finish: Value| (None, json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}));
+                let mut ev = vec![chunk(json!({"role": "assistant", "content": ""}), Value::Null)];
+                for p in cut_inside_placeholders(said) {
+                    ev.push(chunk(json!({"content": p}), Value::Null));
+                }
+                ev.push(chunk(json!({"tool_calls": [{"index": 0, "id": "call_01", "type": "function", "function": {"name": "note", "arguments": ""}}]}), Value::Null));
+                for p in cut_inside_placeholders(&args) {
+                    ev.push(chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": p}}]}), Value::Null));
+                }
+                ev.push(chunk(json!({}), json!("tool_calls")));
+                (sse(ev) + "data: [DONE]\n\n", [r#""tool_calls":[{"index":0,"id":"call_01""#, r#""finish_reason":"tool_calls""#])
+            }
+            Kind::Responses => {
+                let mut ev = vec![
+                    json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": []}}),
+                ];
+                for p in cut_inside_placeholders(said) {
+                    ev.push(json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": p}));
+                }
+                ev.push(json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": said}));
+                ev.push(json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "call_id": "call_01", "name": "note", "arguments": ""}}));
+                for p in cut_inside_placeholders(&args) {
+                    ev.push(json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": p}));
+                }
+                ev.push(json!({"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 1, "arguments": args}));
+                ev.push(json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "call_id": "call_01", "name": "note", "arguments": args}}));
+                ev.push(json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}));
+                let ev = ev.into_iter().enumerate().map(|(i, mut d)| {
+                    d["sequence_number"] = json!(i);
+                    (None, d)
+                });
+                (sse(ev.collect()), [r#""output_index":1,"item""#, r#""type":"response.function_call_arguments.done""#])
+            }
+        }
+    }
+
+    /// The text of the last user message of a request in `kind`.
+    fn last_user_text(kind: Kind, request: &Value) -> String {
+        let list = if kind == Kind::Responses { &request["input"] } else { &request["messages"] };
+        list.as_array().into_iter().flatten().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).last().unwrap_or("").to_string()
+    }
+
+    /// A stand-in for the provider in all three protocols, by path, that keeps every request it receives. It answers
+    /// with `split_events` of what it heard last in a user message that held a placeholder, so a request without one
+    /// gets the words of an earlier conversation. Its bytes go out in pieces, cut inside each multibyte character.
+    /// With `x-cut: N` it stops N bytes into the event that completes the tool call. With `x-fail` it stops before
+    /// the tool call starts and fails the connection instead of ending the stream.
+    async fn split_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::new(Mutex::new(String::new()));
+        let (log, memory) = (seen.clone(), heard);
+        let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let (log, memory) = (log.clone(), memory.clone());
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let kind = Kind::of(uri.path()).expect("a protocol path");
+                let said = {
+                    let mut memory = memory.lock().unwrap();
+                    let text = last_user_text(kind, &request);
+                    if text.contains('[') {
+                        *memory = text;
+                    }
+                    memory.clone()
+                };
+                log.lock().unwrap().push(request);
+                let (mut raw, [started, done]) = split_events(kind, &said);
+                let fail = headers.contains_key("x-fail");
+                let cut = headers.get("x-cut").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+                if let Some((mark, offset)) = if fail { Some((started, 0)) } else { cut.map(|n| (done, n)) } {
+                    let at = raw.find(mark).unwrap();
+                    let start = raw[..at].rfind("\n\n").map_or(0, |i| i + 2);
+                    raw.truncate(start + offset);
+                }
+                let raw = raw.into_bytes();
+                let mut points: Vec<usize> = raw.iter().enumerate().filter(|(_, b)| **b >= 0xC0).map(|(i, _)| i + 1).collect();
+                points.extend((29..raw.len()).step_by(83));
+                points.sort_unstable();
+                points.dedup();
+                let mut pieces: Vec<Result<Bytes, std::io::Error>> = vec![];
+                let mut last = 0;
+                for p in points.into_iter().chain([raw.len()]) {
+                    pieces.push(Ok(Bytes::copy_from_slice(&raw[last..p])));
+                    last = p;
+                }
+                if fail {
+                    pieces.push(Err(std::io::Error::other("connection lost")));
+                }
+                let stream = futures_util::stream::iter(pieces).then(|piece| async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    piece
+                });
+                ([("content-type", "text/event-stream")], Body::from_stream(stream))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    /// A streamed request in `kind` whose user message is `said`: its path after the upstream name, and its body.
+    fn protocol_request(kind: Kind, said: &str) -> (&'static str, Value) {
+        match kind {
+            Kind::Anthropic => ("/v1/messages", json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": said}],
+                "tools": [{"name": "note", "description": "Take a note.", "input_schema": {"type": "object", "properties": {"note": {"type": "string"}}}}]})),
+            Kind::Chat => ("/v1/chat/completions", json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": said}]})),
+            Kind::Responses => ("/v1/responses", json!({"model": "m", "stream": true, "input": [{"role": "user", "content": said}]})),
+        }
+    }
+
+    /// A streamed reply in `kind` as a client puts it together: its text, its tool arguments and, for Responses,
+    /// the text and arguments that its `done` events repeat. Every complete event must be JSON.
+    fn read_split(kind: Kind, body: &str) -> (String, String, Vec<String>) {
+        let (mut text, mut args, mut done) = (String::new(), String::new(), vec![]);
+        for data in body.split("\n\n").filter(|e| !e.is_empty()).filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: "))) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let d: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("{kind:?}: an event that is not JSON ({e})"));
+            match kind {
+                Kind::Anthropic => match d["delta"]["type"].as_str() {
+                    Some("text_delta") => text += d["delta"]["text"].as_str().unwrap(),
+                    Some("input_json_delta") => args += d["delta"]["partial_json"].as_str().unwrap(),
+                    _ => {}
+                },
+                Kind::Chat => {
+                    let delta = &d["choices"][0]["delta"];
+                    text += delta["content"].as_str().unwrap_or("");
+                    for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                        args += call["function"]["arguments"].as_str().unwrap_or("");
+                    }
+                }
+                Kind::Responses => match d["type"].as_str().unwrap_or("") {
+                    "response.output_text.delta" => text += d["delta"].as_str().unwrap(),
+                    "response.function_call_arguments.delta" => args += d["delta"].as_str().unwrap(),
+                    "response.output_text.done" => done.push(d["text"].as_str().unwrap().to_string()),
+                    "response.function_call_arguments.done" => done.push(d["arguments"].as_str().unwrap().to_string()),
+                    "response.output_item.done" => done.push(d["item"]["arguments"].as_str().unwrap().to_string()),
+                    _ => {}
+                },
+            }
+        }
+        (text, args, done)
+    }
+
+    /// The streamed reply of the proxy at `base` to `request` in `kind`: the bytes that arrived before the stream
+    /// ended, and whether it ended in an error.
+    async fn stream_through(base: &str, path: &str, request: &Value, headers: &[(&str, &str)]) -> (String, bool) {
+        let mut req = reqwest::Client::new().post(format!("{base}/up{path}")).header("content-type", "application/json").body(request.to_string());
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (mut body, mut failed) = (Vec::new(), false);
+        let mut stream = resp.bytes_stream();
+        while let Some(piece) = stream.next().await {
+            match piece {
+                Ok(piece) => body.extend_from_slice(&piece),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        (String::from_utf8(body).expect("whole characters"), failed)
+    }
+
+    /// Every protocol: a streamed reply whose text and tool arguments the provider cut inside each placeholder, and
+    /// whose bytes arrive cut inside multibyte characters, gets back exactly the values of its request, a value
+    /// whose quotes JSON escapes included. Another conversation's reply that holds the same placeholders keeps them
+    /// as text, in its text and in its tool arguments.
+    #[tokio::test]
+    async fn split_streams_restore_exactly_and_only_their_own_request() {
+        use crate::hooks::tests::{EMAIL, PERSON};
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let quoted = r#"Orchid "North" Ledger"#;
+        std::fs::write(dir.join("lists.json"), json!({"replace": [quoted]}).to_string()).unwrap();
+        let vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), dir.join("lists.json"), &dir.join("values.json")).unwrap();
+        let (up, seen) = split_upstream().await;
+        let (base, store) = serve(vault, &up).await;
+        let said = format!("Contact {PERSON} at {EMAIL} about the {quoted} → refund ✓ in C:\\ledger.");
+        for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+            let (path, request) = protocol_request(kind, &said);
+            let (body, failed) = stream_through(&base, path, &request, &[]).await;
+            assert!(!failed, "{kind:?}: the stream failed");
+            let heard = last_user_text(kind, seen.lock().unwrap().last().unwrap());
+            let sent = seen.lock().unwrap().last().unwrap().to_string();
+            assert!(!sent.contains(PERSON) && !sent.contains(EMAIL) && !sent.contains("Orchid"), "{kind:?}: a value reached the provider");
+            assert!(heard.matches("[PRIVATE_").count() >= 3, "{kind:?}: {heard}");
+            let (text, args, done) = read_split(kind, &body);
+            assert!(text == said, "{kind:?}: the text lost a value");
+            assert!(serde_json::from_str::<Value>(&args).unwrap() == json!({"note": said}), "{kind:?}: the arguments lost a value");
+            for snapshot in &done {
+                assert!(*snapshot == said || serde_json::from_str::<Value>(snapshot).ok() == Some(json!({"note": said})), "{kind:?}: a done event lost a value");
+            }
+            assert_eq!(done.len(), if kind == Kind::Responses { 3 } else { 0 });
+
+            // another conversation, whose reply holds the placeholders of the first
+            let (path, request) = protocol_request(kind, "Summarize the notes.");
+            let (body, failed) = stream_through(&base, path, &request, &[]).await;
+            assert!(!failed && !body.contains(PERSON) && !body.contains(EMAIL) && !body.contains("Orchid"), "{kind:?}: a reply restored another request's values");
+            let (text, args, done) = read_split(kind, &body);
+            assert_eq!(text, heard, "{kind:?}");
+            assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"note": heard}), "{kind:?}");
+            assert!(done.iter().all(|d| d == &heard || serde_json::from_str::<Value>(d).ok() == Some(json!({"note": heard}))), "{kind:?}");
+        }
+        assert!(status_of(&base, &store).await["kept_placeholders"].as_u64().unwrap() >= 9);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// A stream that ends inside a tool call, between events or within one, delivers none of the call's arguments
+    /// and ends in an error, in every protocol. The text before it arrives restored.
+    #[tokio::test]
+    async fn a_truncated_tool_call_is_not_delivered() {
+        use crate::hooks::tests::{EMAIL, PERSON};
+        let (up, _) = split_upstream().await;
+        let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
+        let said = format!("Contact {PERSON} at {EMAIL} about the refund.");
+        for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+            for cut in ["0", "9"] {
+                let (path, request) = protocol_request(kind, &said);
+                let (body, failed) = stream_through(&base, path, &request, &[("x-cut", cut)]).await;
+                assert!(failed, "{kind:?} cut {cut}: the stream ended as if complete");
+                let complete = &body[..body.rfind("\n\n").map_or(0, |i| i + 2)];
+                assert_eq!(complete, body, "{kind:?} cut {cut}: a partial event reached the client");
+                let (text, args, _) = read_split(kind, &body);
+                assert!(args.is_empty() && !body.contains("note"), "{kind:?} cut {cut}: part of a tool call reached the client");
+                assert!(text == said, "{kind:?} cut {cut}: the text before the cut was not restored");
+            }
+        }
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// A connection to the provider that fails during a stream fails the client's stream too, also after a part that
+    /// holds no tool call, so the client cannot take a cut reply for a complete one.
+    #[tokio::test]
+    async fn a_failed_upstream_stream_fails_the_client_stream() {
+        use crate::hooks::tests::EMAIL;
+        let (up, _) = split_upstream().await;
+        let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
+        for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+            let (path, request) = protocol_request(kind, &format!("Contact {EMAIL} about the refund."));
+            let (body, failed) = stream_through(&base, path, &request, &[("x-fail", "1")]).await;
+            assert!(!read_split(kind, &body).0.is_empty(), "{kind:?}: no text arrived before the failure");
+            assert!(failed, "{kind:?}: a failed upstream stream ended as if complete");
+        }
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// Concurrent conversations in all three protocols, each with an address of its own, get distinct
+    /// placeholders, and each streamed reply restores its own address and no other.
+    #[tokio::test]
+    async fn concurrent_sessions_keep_distinct_placeholders() {
+        let (up, seen) = split_upstream().await;
+        let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
+        let kinds = [Kind::Anthropic, Kind::Chat, Kind::Responses];
+        let address = |i: usize| format!("billing.desk{i}@example.com");
+        let tasks: Vec<_> = (0..9)
+            .map(|i| {
+                let (base, kind) = (base.clone(), kinds[i % 3]);
+                let said = format!("Send invoice {i} to {}.", address(i));
+                tokio::spawn(async move {
+                    let (path, request) = protocol_request(kind, &said);
+                    let (body, failed) = stream_through(&base, path, &request, &[]).await;
+                    assert!(!failed);
+                    let (text, args, _) = read_split(kind, &body);
+                    (kind, said, text, args)
+                })
+            })
+            .collect();
+        for task in futures_util::future::join_all(tasks).await {
+            let (kind, said, text, args) = task.unwrap();
+            assert!(text == said, "{kind:?}: a reply restored another conversation's address");
+            assert!(serde_json::from_str::<Value>(&args).unwrap() == json!({"note": said}), "{kind:?}");
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 9);
+        let written = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap();
+        let mut placeholders = HashSet::new();
+        for (i, request) in seen.iter().enumerate() {
+            let sent = request.to_string();
+            assert!((0..9).all(|n| !sent.contains(&address(n))), "an address reached the provider");
+            let kind = kinds.into_iter().find(|k| last_user_text(*k, request).contains('[')).unwrap();
+            let found: Vec<String> = written.find_iter(&last_user_text(kind, request)).flatten().map(|m| m.as_str().to_string()).collect();
+            assert_eq!(found.len(), 1, "request {i}");
+            placeholders.extend(found);
+        }
+        assert_eq!(placeholders.len(), 9, "two addresses shared a placeholder");
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// Thinking blocks are signed by the provider. In a request's history they reach the provider exactly as the
+    /// client sent them, the values they hold included, and in a reply, as JSON or as a stream, their text and
+    /// signature reach the client as the provider sent them, a placeholder of the request in them included, while
+    /// the reply's text is restored.
+    #[tokio::test]
+    async fn signed_thinking_blocks_pass_byte_for_byte() {
+        use crate::hooks::tests::{EMAIL, PERSON};
+        let thinking = json!({"type": "thinking", "thinking": format!("The user wrote to {PERSON} at {EMAIL}; answer politely."), "signature": "EqoBCkYIBxgCKkBzaWduZWQ="});
+        let hidden = json!({"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"});
+        let last = Arc::new(Mutex::new(Value::Null));
+        let seen = last.clone();
+        let app = Router::new().fallback(move |body: Bytes| {
+            let seen = seen.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let heard = last_user_text(Kind::Anthropic, &request);
+                let ph = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap().find(&heard).ok().flatten().map(|m| m.as_str().to_string()).unwrap_or_default();
+                let stream = request["stream"] == true;
+                *seen.lock().unwrap() = request;
+                let reasoning = format!("Reply to {ph}.");
+                if !stream {
+                    let content = json!([{"type": "thinking", "thinking": reasoning, "signature": "c2lnbmVk"}, {"type": "text", "text": format!("Mail {ph}.")}]);
+                    return ([("content-type", "application/json")], json!({"type": "message", "content": content}).to_string());
+                }
+                let events = [
+                    json!({"type": "message_start", "message": {"type": "message", "content": []}}),
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": reasoning}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2lnbmVk"}}),
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+                    json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": format!("Mail {ph}.")}}),
+                    json!({"type": "content_block_stop", "index": 1}),
+                    json!({"type": "message_stop"}),
+                ];
+                ([("content-type", "text/event-stream")], events.iter().map(|d| format!("event: {}\ndata: {d}\n\n", d["type"].as_str().unwrap())).collect::<String>())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let up = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
+        let client = reqwest::Client::new();
+        for stream in [false, true] {
+            let request = json!({"model": "m", "stream": stream, "messages": [
+                {"role": "user", "content": "Draft the reply."},
+                {"role": "assistant", "content": [thinking, hidden, {"type": "text", "text": "Drafting."}]},
+                {"role": "user", "content": format!("Write to {EMAIL} now.")},
+            ]});
+            let resp = client.post(format!("{base}/up/v1/messages")).header("content-type", "application/json").body(request.to_string()).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.text().await.unwrap();
+            let sent = last.lock().unwrap().clone();
+            assert_eq!(sent["messages"][1]["content"][0].to_string(), thinking.to_string(), "stream {stream}: a thinking block changed");
+            assert_eq!(sent["messages"][1]["content"][1].to_string(), hidden.to_string(), "stream {stream}: a redacted thinking block changed");
+            let ph = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap().find(sent["messages"][2]["content"].as_str().unwrap()).unwrap().unwrap().as_str().to_string();
+            let (reasoning, signature, text) = if stream {
+                let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
+                let delta = |kind: &str, field: &str| events.iter().filter(|e| e["delta"]["type"] == kind).map(|e| e["delta"][field].as_str().unwrap()).collect::<String>();
+                (delta("thinking_delta", "thinking"), delta("signature_delta", "signature"), delta("text_delta", "text"))
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                let block = |i: usize, field: &str| reply["content"][i][field].as_str().unwrap().to_string();
+                (block(0, "thinking"), block(0, "signature"), block(1, "text"))
+            };
+            assert_eq!((reasoning, signature), (format!("Reply to {ph}."), "c2lnbmVk".to_string()), "stream {stream}: a thinking block changed");
+            assert!(text == format!("Mail {EMAIL}."), "stream {stream}: the text was not restored");
         }
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
