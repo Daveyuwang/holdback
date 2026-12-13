@@ -869,4 +869,21 @@ mod tests {
         }
         assert_eq!(hook_event(&pre_tool_use().to_string()), Some(pre_tool_use()));
     }
+
+    /// `holdback status` reports traffic as its own fact, says when none arrived, and flags a proxy of another
+    /// version.
+    #[test]
+    fn status_reports_traffic_and_a_stale_proxy() {
+        let st = |version: &str, traffic: Value| json!({"version": version, "detector": "distilled", "distinct_values": 0, "replaced_by_type": {}, "traffic": traffic});
+        let (facts, hints) = status_lines(&st(setup::VERSION, json!({"redacted_requests": 3, "hook_events": 2})), 18787);
+        assert_eq!(facts[0], format!("holdback {} on port 18787 with the distilled detector", setup::VERSION));
+        assert_eq!(facts.last().unwrap(), "traffic: 3 requests redacted and sent, 2 hook events answered since the proxy started");
+        assert!(hints.is_empty(), "{hints:?}");
+        let (facts, hints) = status_lines(&st(setup::VERSION, json!({"redacted_requests": 0, "hook_events": 0})), 18787);
+        assert_eq!(facts.last().unwrap(), "traffic: no request or hook event since the proxy started");
+        assert!(hints[0].contains("protects only the clients that send their requests to it") && hints[0].contains("holdback doctor"), "{hints:?}");
+        let (facts, hints) = status_lines(&st("0.6.2", Value::Null), 18787);
+        assert_eq!(facts.last().unwrap(), "traffic: not reported by holdback 0.6.2");
+        assert!(hints[0].contains("the proxy on port 18787 is 0.6.2: restart the proxy"), "{hints:?}");
+    }
 }

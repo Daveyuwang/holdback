@@ -1924,7 +1924,7 @@ fn next_step(f: &Facts) -> (&'static str, String) {
         && !configured.is_empty()
         && let Some(fetch) = &f.model.fetch
     {
-        return ("missing_model", format!("The {} detector is not downloaded yet, and {} need it: {fetch}.", f.model.name.unwrap_or("selected"), configured.join(", ")));
+        return ("missing_model", format!("The {} detector is not downloaded yet, and the proxy for {} needs it: {fetch}.", f.model.name.unwrap_or("selected"), configured.join(" and ")));
     }
     if let Some((harness, key)) = &c.missing_key {
         let running = if listening { "Proxy running. " } else { "" };
@@ -2606,5 +2606,464 @@ mod tests {
         assert!(checks.iter().any(|c| c.name == "harness antigravity" && c.ok.is_none()));
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    // ---- Setup states, each in a child process with a scratch HOME (see `run_setup_child`) ----
+
+    /// Runs the ignored child test `name` with HOME in a fresh scratch folder whose `bin`, the only folder on PATH,
+    /// holds a stand-in `holdback` of this version, HOLDBACK_NO_SERVICE_CTL=1 so the service manager is left alone,
+    /// and HF_ENDPOINT at a closed local port so that a download, which none of these tests may start, fails at once.
+    fn run_setup_child(name: &str) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("hb-setup-child-{}-{nanos}", std::process::id()));
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("holdback");
+        std::fs::write(&fake, format!("#!/bin/sh\necho holdback {VERSION}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cache = crate::models::DISTILLED.cache_dir();
+        let vars = [
+            ("PATH", bin.to_str().unwrap()),
+            ("HOLDBACK_NO_SERVICE_CTL", "1"),
+            ("HF_ENDPOINT", "http://127.0.0.1:9"),
+            ("HOLDBACK_TEST_CACHE", cache.to_str().unwrap()),
+        ];
+        crate::tests::run_child_in(name, &home, &vars);
+    }
+
+    /// The child's Env: every client folder under its scratch HOME, no client binary, no key.
+    fn child_env() -> (PathBuf, Env) {
+        crate::tests::in_child();
+        let home = home_dir();
+        assert!(home.starts_with(std::env::temp_dir()), "{}", home.display());
+        let env = Env {
+            cwd: home.clone(),
+            claude_dir: home.join(".claude"),
+            codex_dir: home.join(".codex"),
+            opencode_dir: home.join(".config/opencode"),
+            dsh_dir: home.join(".dsh"),
+            claude_bin: None,
+            codex_bin: None,
+            opencode_bin: None,
+            dsh_bin: None,
+            antigravity_present: false,
+            set_vars: BTreeSet::new(),
+        };
+        (home, env)
+    }
+
+    /// Makes the pinned distilled model visible in the child's cache, read-only, by a link to the parent's.
+    fn link_model(home: &Path) {
+        let cache = PathBuf::from(std::env::var("HOLDBACK_TEST_CACHE").unwrap());
+        assert!(crate::models::DISTILLED.pinned(&cache), "the tests need the pinned distilled model in {}", cache.display());
+        let dir = home.join(".cache/holdback");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cache, dir.join("holdback-student")).unwrap();
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A stand-in `holdback serve` of `version` on a free port, whose status with the secret reports `traffic`. The
+    /// secret file it would have written is in the child's state folder.
+    async fn stand_in(version: &'static str, traffic: Value) -> u16 {
+        let status = move |headers: axum::http::HeaderMap| {
+            let traffic = traffic.clone();
+            async move {
+                axum::Json(if headers.contains_key(crate::server::SECRET_HEADER) {
+                    json!({"version": version, "detector": "distilled", "active_values": 0, "retired_values": 0, "traffic": traffic})
+                } else {
+                    json!({"version": version, "detector": "distilled"})
+                })
+            }
+        };
+        let app = axum::Router::new().route("/_holdback/status", axum::routing::get(status));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        crate::vault::write_private(&crate::server::secret_file(&crate::state_dir(), port), b"synthetic-secret-for-a-stand-in").unwrap();
+        port
+    }
+
+    /// A program that is not holdback on a free port: it takes each connection and closes it.
+    fn foreign_program() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                drop(conn);
+            }
+        });
+        port
+    }
+
+    fn route_opencode(env: &Env, port: u16) {
+        assert_eq!(init_opencode(env, port, false).unwrap().status, "added");
+    }
+
+    fn state_and_next(report: &Value) -> (&str, &str) {
+        (report["state"].as_str().unwrap(), report["next"].as_str().unwrap())
+    }
+
+    /// Each of the six setup states gets its own next step from doctor; serve names an occupied port.
+    #[test]
+    fn doctor_names_one_next_step_for_each_setup_state() {
+        for name in ["success", "missing_key", "occupied_port", "stale_binary", "missing_model", "custom_gateway"] {
+            run_setup_child(&format!("setup::tests::child_state_{name}"));
+        }
+    }
+
+    /// Ready: the pinned model verified, this version of holdback on the port, a client routed to it. Traffic is a
+    /// separate fact: a listening proxy with no request is ready but has observed nothing.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_success() {
+        let (home, env) = child_env();
+        link_model(&home);
+        for (traffic, observed) in [(json!({"redacted_requests": 2, "hook_events": 1}), true), (json!({"redacted_requests": 0, "hook_events": 0}), false)] {
+            let port = stand_in(VERSION, traffic).await;
+            route_opencode(&env, port);
+            let r = run_doctor(&env, port).await.unwrap();
+            assert_eq!(r["ok"], true, "{r:#}");
+            let rd = &r["readiness"];
+            assert_eq!(rd["model"], json!({"ready": true, "detector": "distilled"}));
+            assert_eq!(rd["proxy"], json!({"listening": true, "holdback": true, "version": VERSION, "current": true}));
+            assert_eq!(rd["client"]["configured"], true);
+            assert_eq!(rd["client"]["routed"], json!(["opencode"]));
+            assert_eq!(rd["traffic"]["observed"], observed);
+            let (state, next) = state_and_next(&r);
+            assert_eq!(state, "ready");
+            if observed {
+                assert!(next.contains("`holdback status`"), "{next}");
+            } else {
+                assert!(next.starts_with("Start a new session in opencode"), "{next}");
+            }
+            let text = format_doctor_report(&r);
+            for line in ["model ready        yes (distilled detector)", "proxy listening    yes (holdback", "client configured  yes (opencode, proxy)", "traffic observed   "] {
+                assert!(text.contains(line), "{line}\n{text}");
+            }
+            assert!(text.ends_with(&format!("next: {next}")), "{text}");
+            std::fs::remove_dir_all(&env.opencode_dir).unwrap();
+        }
+    }
+
+    /// Codex routed through a running proxy without its key: doctor says the proxy runs, that Codex needs the key,
+    /// and that a ChatGPT sign-in gets review only, which protects no request. Init leaves Codex alone without it.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_missing_key() {
+        let (_, mut env) = child_env();
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        let config = env.codex_dir.join("config.toml");
+        std::fs::write(&config, "model = \"gpt-5\"\n").unwrap();
+        let p = init_codex(&env, free_port(), false).unwrap();
+        assert_eq!(p.status, "manual");
+        assert!(p.notes[0].contains(&codex_needs_key(CODEX_KEY_ENV)), "{:?}", p.notes);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"gpt-5\"\n");
+        let r = run_doctor(&env, free_port()).await.unwrap();
+        assert!(r["checks"].as_array().unwrap().iter().any(|c| c["name"] == "harness codex" && c["fix"].as_str().unwrap().contains("holdback watch")), "{r:#}");
+
+        let port = stand_in(VERSION, json!({"redacted_requests": 0, "hook_events": 0})).await;
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        assert_eq!(init_codex(&env, port, false).unwrap().status, "added");
+        env.set_vars.clear();
+        let r = run_doctor(&env, port).await.unwrap();
+        let (state, next) = state_and_next(&r);
+        assert_eq!(state, "missing_key");
+        assert!(next.starts_with("Proxy running. Codex needs an API key for proxy mode: set OPENAI_API_KEY"), "{next}");
+        assert!(next.contains("`holdback init --undo --harness codex`") && next.contains("use `holdback watch` to review a session"), "{next}");
+        assert!(next.contains("does not protect requests"), "{next}");
+        assert_eq!(r["readiness"]["client"]["routed"], json!(["codex"]));
+    }
+
+    /// Another program on the port: serve stops before it loads the model, names the port, the program's finder and
+    /// a free port; doctor reports the port as listening but not holdback. A holdback already there is named as such.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_occupied_port() {
+        let (home, env) = child_env();
+        let port = foreign_program();
+        let err = crate::serve(port, false).await.unwrap_err().to_string();
+        assert!(err.starts_with(&format!("port {port} is in use by another program")), "{err}");
+        assert!(err.contains(&format!("lsof -nP -iTCP:{port} -sTCP:LISTEN")) && err.contains("`holdback serve --port ") && err.contains("`holdback init --port "), "{err}");
+        assert!(!home.join(".cache").exists(), "serve began to load the model");
+
+        route_opencode(&env, port);
+        let r = run_doctor(&env, port).await.unwrap();
+        assert_eq!(r["ok"], false);
+        let (state, next) = state_and_next(&r);
+        assert_eq!(state, "port_in_use");
+        assert!(next.starts_with(&format!("port {port} is in use by another program")), "{next}");
+        assert_eq!(r["readiness"]["proxy"], json!({"listening": true, "holdback": false, "version": null, "current": false}));
+        assert_eq!(r["readiness"]["traffic"]["observed"], Value::Null);
+
+        let running = stand_in(VERSION, json!({"redacted_requests": 0, "hook_events": 0})).await;
+        let err = crate::serve(running, false).await.unwrap_err().to_string();
+        assert!(err.starts_with(&format!("holdback {VERSION} is already running on port {running}")), "{err}");
+    }
+
+    /// A running proxy of another version than this binary: restart it, by the service when one is installed.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_stale_binary() {
+        let (_, env) = child_env();
+        let port = stand_in("0.6.2", json!(null)).await;
+        route_opencode(&env, port);
+        let r = run_doctor(&env, port).await.unwrap();
+        let (state, next) = state_and_next(&r);
+        assert_eq!(state, "stale_binary");
+        assert!(next.contains(&format!("holdback serve on port {port} runs 0.6.2, this binary is {VERSION}")) && next.ends_with(&format!("`holdback serve --port {port}`")), "{next}");
+        assert_eq!(r["readiness"]["proxy"]["current"], false);
+
+        crate::service::install(port, false).await.unwrap();
+        let r = run_doctor(&env, port).await.unwrap();
+        assert!(state_and_next(&r).1.ends_with(&format!("`holdback service install --port {port}`")), "{r:#}");
+        crate::service::uninstall(port, false).await.unwrap();
+    }
+
+    /// No model in the cache, a client configured and no proxy: say how the first start fetches it and that
+    /// HF_ENDPOINT picks a mirror. Doctor downloads nothing.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_missing_model() {
+        let (home, env) = child_env();
+        let port = free_port();
+        route_opencode(&env, port);
+        let r = run_doctor(&env, port).await.unwrap();
+        let (state, next) = state_and_next(&r);
+        assert_eq!(state, "missing_model");
+        assert!(next.starts_with("The distilled detector is not downloaded yet, and the proxy for opencode needs it: "), "{next}");
+        assert!(next.contains(&format!("`holdback serve --port {port}` downloads it once (about 115 MB)")) && next.contains("HF_ENDPOINT"), "{next}");
+        assert_eq!(r["readiness"]["model"]["ready"], false);
+        assert!(!home.join(".cache").exists(), "doctor wrote to the model cache");
+    }
+
+    /// The user's own gateways stay as they are, holdback is not configured over them, and doctor says how to opt in.
+    /// Output names a gateway by its origin, without credentials, path or query.
+    #[tokio::test]
+    #[ignore = "run by doctor_names_one_next_step_for_each_setup_state"]
+    async fn child_state_custom_gateway() {
+        let (_, mut env) = child_env();
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        let port = free_port();
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        std::fs::create_dir_all(&env.dsh_dir).unwrap();
+        let codex = "model_provider = \"corp\"\n\n[model_providers.corp]\nbase_url = \"https://gw.example.test/v1?token=synthetic\"\n";
+        let dsh = "- id: llm-deepseek\n  config:\n    baseURL: \"https://user:synthetic-pass@gw.example.test/anthropic\"\n";
+        std::fs::write(env.codex_dir.join("config.toml"), codex).unwrap();
+        std::fs::write(env.dsh_dir.join("cordis.patch.yml"), dsh).unwrap();
+        let opts = InitOptions { harnesses: vec!["codex".into(), "dsh".into()], port, proxy: false, install_service: true, dry_run: false, as_json: true, undo: false };
+        let report = run_init(&env, &opts).await.unwrap();
+        assert!(report["harnesses"].as_array().unwrap().iter().all(|h| h["status"] == "manual"), "{report:#}");
+        assert_eq!(report["service"], Value::Null);
+        assert_eq!(std::fs::read_to_string(env.codex_dir.join("config.toml")).unwrap(), codex);
+        assert_eq!(std::fs::read_to_string(env.dsh_dir.join("cordis.patch.yml")).unwrap(), dsh);
+
+        let r = run_doctor(&env, port).await.unwrap();
+        let (state, next) = state_and_next(&r);
+        assert_eq!(state, "custom_gateway");
+        assert!(next.contains("codex: model_provider \"corp\" https://gw.example.test") && next.contains("dsh: llm-deepseek baseURL https://gw.example.test"), "{next}");
+        assert!(next.contains("HOLDBACK_UPSTREAMS=\"gateway=<your gateway URL>\" holdback service install"), "{next}");
+        assert!(next.contains(&format!("http://127.0.0.1:{port}/gateway")), "{next}");
+        let all = r.to_string() + &report.to_string();
+        assert!(!all.contains("synthetic-pass") && !all.contains("token=synthetic"), "a gateway's credentials reached the output");
+    }
+
+    /// Every file under `root` except the model cache, with its bytes and permissions.
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, (Vec<u8>, u32)> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if path.ends_with(".cache") {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else {
+                    #[cfg(unix)]
+                    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+                    #[cfg(not(unix))]
+                    let mode = 0;
+                    out.insert(path.strip_prefix(root).unwrap().to_path_buf(), (std::fs::read(&path).unwrap(), mode));
+                }
+            }
+        }
+        out
+    }
+
+    fn write_mode(path: &Path, text: &str, mode: u32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+
+    /// Preview, apply twice, doctor and undo, against dummy files of all four clients: a preview leaves every file
+    /// byte-identical, a second apply changes nothing, doctor sees the routed clients and the stopped proxy, and undo
+    /// restores each file's bytes and permissions. A credential, a user's own URL and later unrelated edits survive.
+    #[test]
+    fn init_preview_apply_twice_doctor_and_undo_are_safe() {
+        run_setup_child("setup::tests::child_init_cycle");
+    }
+
+    #[tokio::test]
+    #[ignore = "run by init_preview_apply_twice_doctor_and_undo_are_safe"]
+    async fn child_init_cycle() {
+        let (home, mut env) = child_env();
+        link_model(&home);
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        let port = free_port();
+        let claude = env.claude_dir.join("settings.json");
+        let codex = env.codex_dir.join("config.toml");
+        let auth = env.codex_dir.join("auth.json");
+        let opencode = env.opencode_dir.join("opencode.json");
+        let dsh = env.dsh_dir.join("cordis.patch.yml");
+        let claude_text = serde_json::to_string_pretty(&json!({"model": "opus", "env": {"ANTHROPIC_AUTH_TOKEN": "synthetic-token-not-real"}})).unwrap() + "\n";
+        let codex_text = "# user comment\nmodel = \"gpt-5\"\n\n[mcp_servers.demo]\ncommand = \"demo\"\n";
+        let opencode_text = serde_json::to_string_pretty(&json!({
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {"openai": {"settings": {"baseURL": "https://corp-gateway.example.test/v1"}}}
+        }))
+        .unwrap()
+            + "\n";
+        let dsh_text = "# my patches\n- insert:\n    - id: mcp-vidx\n      name: demo-client\n";
+        write_mode(&claude, &claude_text, 0o600);
+        write_mode(&codex, codex_text, 0o600);
+        write_mode(&auth, "{\"OPENAI_API_KEY\": \"synthetic-not-a-key\"}\n", 0o600);
+        write_mode(&opencode, &opencode_text, 0o640);
+        write_mode(&dsh, dsh_text, 0o644);
+        let original = snapshot(&home);
+        let opts = |dry_run: bool, undo: bool| InitOptions {
+            harnesses: if undo { vec![] } else { ["claude", "codex", "opencode", "dsh"].map(String::from).to_vec() },
+            port,
+            proxy: true,
+            install_service: true,
+            dry_run,
+            as_json: true,
+            undo,
+        };
+        let statuses = |r: &Value| r["harnesses"].as_array().unwrap().iter().map(|h| h["status"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // preview
+        let r = run_init(&env, &opts(true, false)).await.unwrap();
+        assert_eq!(statuses(&r), ["would add"; 4]);
+        assert_eq!(r["service"]["status"], "would install");
+        assert_eq!(snapshot(&home), original, "a preview changed a file");
+        let limits = r["limits"].as_array().unwrap();
+        assert_eq!(limits.len(), 4, "{limits:?}");
+
+        // apply twice
+        let r = run_init(&env, &opts(false, false)).await.unwrap();
+        assert_eq!(statuses(&r), ["added"; 4]);
+        assert_eq!(r["service"]["status"], "installed");
+        let applied = snapshot(&home);
+        let r = run_init(&env, &opts(false, false)).await.unwrap();
+        // without the claude command, init cannot see the plugin and leaves that step to the user
+        assert_eq!(statuses(&r), ["manual", "already", "already", "already"]);
+        assert_eq!(r["service"]["status"], "already");
+        assert_eq!(snapshot(&home), applied, "a second apply changed a file");
+        for (file, mode) in [(&claude, 0o600), (&codex, 0o600), (&opencode, 0o640), (&dsh, 0o644)] {
+            assert_eq!(applied[file.strip_prefix(&home).unwrap()].1, mode, "{}", file.display());
+        }
+        assert_eq!(read_value(&claude)["env"]["ANTHROPIC_AUTH_TOKEN"], "synthetic-token-not-real");
+        assert_eq!(read_value(&opencode)["providers"]["openai"]["settings"]["baseURL"], "https://corp-gateway.example.test/v1");
+
+        // doctor, with no proxy running
+        let d = run_doctor(&env, port).await.unwrap();
+        assert_eq!(state_and_next(&d).0, "proxy_down", "{d:#}");
+        assert_eq!(d["readiness"]["client"]["routed"], json!(["claude", "codex", "opencode", "dsh"]));
+        assert_eq!(d["readiness"]["client"]["hook_mode"], json!(["claude"]));
+        assert_eq!(d["readiness"]["client"]["custom_gateway"], json!(["opencode: openai baseURL https://corp-gateway.example.test"]));
+        assert_eq!((&d["readiness"]["proxy"]["listening"], &d["readiness"]["traffic"]["observed"]), (&json!(false), &Value::Null));
+
+        // undo: a preview first, then the real one
+        let r = run_init(&env, &opts(true, true)).await.unwrap();
+        assert_eq!(statuses(&r), ["would remove"; 4]);
+        assert_eq!(snapshot(&home), applied, "an undo preview changed a file");
+        let r = run_init(&env, &opts(false, true)).await.unwrap();
+        assert_eq!(statuses(&r), ["removed"; 4]);
+        assert_eq!(r["service"]["status"], "removed");
+        let undone = snapshot(&home);
+        for (path, before) in &original {
+            assert_eq!(undone.get(path), Some(before), "{} is not restored", path.display());
+        }
+        // what is left are the backups init and undo made, each owner-only or as the file was
+        for (path, (_, mode)) in undone.iter().filter(|(p, _)| !original.contains_key(*p)) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.contains(".before-holdback-") || path.starts_with("Library") || path.starts_with(".config/systemd"), "{}", path.display());
+            if let Some((source, _)) = name.split_once(".before-holdback-") {
+                let file = path.with_file_name(source);
+                assert_eq!(*mode, original[&file].1, "{}", path.display());
+            }
+        }
+        for file in [&claude, &codex, &opencode, &dsh] {
+            let rel = file.strip_prefix(&home).unwrap();
+            let kept = undone.iter().any(|(p, (b, _))| p.parent() == rel.parent() && p.to_string_lossy().contains(".before-holdback-") && *b == original[rel].0);
+            assert!(kept, "no backup of the original {}", rel.display());
+        }
+
+        // apply, then edits of the user's own, then undo: the edits stay
+        run_init(&env, &opts(false, false)).await.unwrap();
+        let mut cfg = read_value(&opencode);
+        cfg["theme"] = json!("dark");
+        std::fs::write(&opencode, serde_json::to_string_pretty(&cfg).unwrap() + "\n").unwrap();
+        let mut text = std::fs::read_to_string(&codex).unwrap();
+        text.push_str("\n[profiles.fast]\nmodel = \"o3\"\n");
+        std::fs::write(&codex, text).unwrap();
+        let mut settings = read_value(&claude);
+        settings["model"] = json!("sonnet");
+        std::fs::write(&claude, serde_json::to_string_pretty(&settings).unwrap() + "\n").unwrap();
+        let r = run_init(&env, &opts(false, true)).await.unwrap();
+        assert_eq!(statuses(&r), ["removed"; 4]);
+        let mut want = serde_json::from_str::<Value>(&opencode_text).unwrap();
+        want["theme"] = json!("dark");
+        assert_eq!(read_value(&opencode), want);
+        let toml: toml::Table = toml::from_str(&std::fs::read_to_string(&codex).unwrap()).unwrap();
+        assert_eq!(toml["profiles"]["fast"]["model"].as_str(), Some("o3"));
+        assert_eq!(toml["model"].as_str(), Some("gpt-5"));
+        assert!(toml.get("model_provider").is_none() && toml["mcp_servers"]["demo"]["command"].as_str() == Some("demo"));
+        assert!(!toml.get("model_providers").is_some_and(|m| m.get("holdback").is_some()));
+        assert_eq!(read_value(&claude), json!({"model": "sonnet", "env": {"ANTHROPIC_AUTH_TOKEN": "synthetic-token-not-real"}}));
+        assert_eq!(std::fs::read(&auth).unwrap(), original[auth.strip_prefix(&home).unwrap()].0);
+        assert_eq!(std::fs::read_to_string(&dsh).unwrap(), dsh_text);
+    }
+
+    /// Two writes to one file in the same second keep two backups, so the copy of the user's original survives.
+    #[test]
+    fn backups_of_one_second_keep_the_first() {
+        let (root, _) = temp_env("backups");
+        let path = root.join("settings.json");
+        std::fs::write(&path, "original\n").unwrap();
+        safe_write(&path, "first\n", 0o644).unwrap();
+        safe_write(&path, "second\n", 0o644).unwrap();
+        let mut backups: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".before-holdback-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        backups.sort();
+        assert_eq!(backups, ["first\n", "original\n"]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn origin_drops_credentials_path_and_query() {
+        assert_eq!(origin("https://user:synthetic-pass@gw.example.test:8443/v1?token=x"), "https://gw.example.test:8443");
+        assert_eq!(origin("gw.example.test/anthropic"), "gw.example.test");
     }
 }
