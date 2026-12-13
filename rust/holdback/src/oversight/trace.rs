@@ -107,7 +107,7 @@ pub struct UnreadableSession {
 }
 
 impl UnreadableSession {
-    fn new(code: &'static str, detail: String) -> anyhow::Error {
+    fn error(code: &'static str, detail: String) -> anyhow::Error {
         anyhow::Error::new(Self { code, detail })
     }
 
@@ -150,7 +150,7 @@ impl JsonlRecords {
     fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| {
             let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
-            UnreadableSession::new("missing_transcript", format!("transcript {} {what}", path.display()))
+            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", path.display()))
         })?;
         Ok(Self { reader: BufReader::new(file), buf: Vec::new(), malformed: 0, read_failed: false })
     }
@@ -1224,7 +1224,9 @@ pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Resul
     let custom = &config.custom_runners;
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix("opencode://") {
-        let db = default_opencode_db().context("cannot locate ~/.local/share/opencode/opencode.db")?;
+        let db = default_opencode_db().ok_or_else(|| {
+            UnreadableSession::error("missing_database", "OpenCode database ~/.local/share/opencode/opencode.db does not exist".into())
+        })?;
         return parse_opencode_session(&db, rest, custom);
     }
     if let Some((db_str, sid)) = s.rsplit_once('#')
@@ -1276,8 +1278,8 @@ struct OpencodeMessage {
     parts: Vec<OpencodePart>,
 }
 
+/// A `session_part` row. Its data is a whole content block, type included; `call_id` mirrors a tool block's id.
 struct OpencodePart {
-    ptype: Option<String>,
     call_id: Option<String>,
     data: Option<Value>,
 }
@@ -1318,7 +1320,7 @@ impl OpencodeIssues {
 
 /// Run a query on an OpenCode database; a failure means the session cannot be read.
 fn opencode_query(db: &Path, sql: &str) -> Result<Vec<Value>> {
-    sqlite_json(db, sql).map_err(|e| UnreadableSession::new("unreadable_database", format!("cannot read OpenCode database {}: {e}", db.display())))
+    sqlite_json(db, sql).map_err(|e| UnreadableSession::error("unreadable_database", format!("cannot read OpenCode database {}: {e}", db.display())))
 }
 
 /// Read an OpenCode session from its SQLite database. OpenCode 2.x keeps each assistant content block as a row
@@ -1330,7 +1332,7 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
         anyhow::bail!("invalid OpenCode session id {session_id:?}");
     }
     if !db.is_file() {
-        return Err(UnreadableSession::new("missing_database", format!("OpenCode database {} does not exist", db.display())));
+        return Err(UnreadableSession::error("missing_database", format!("OpenCode database {} does not exist", db.display())));
     }
     let meta = opencode_query(
         db,
@@ -1342,7 +1344,7 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
     )?;
     let meta = meta.first().cloned().unwrap_or(Value::Null);
     if meta.get("found").and_then(Value::as_i64) != Some(1) {
-        return Err(UnreadableSession::new("session_not_found", format!("OpenCode session {session_id} is not in {}", db.display())));
+        return Err(UnreadableSession::error("session_not_found", format!("OpenCode session {session_id} is not in {}", db.display())));
     }
     let cwd = meta.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
     let sql = if meta.get("has_parts").and_then(Value::as_i64) == Some(1) {
@@ -1351,7 +1353,7 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
             "SELECT 'm' AS k, m.seq AS seq, m.id AS mid, m.type AS type, NULL AS ord, NULL AS call_id, m.data AS data \
                FROM session_message m WHERE m.session_id = '{session_id}' \
              UNION ALL \
-             SELECT 'p', m.seq, p.message_id, p.type, p.ordinal, p.call_id, p.data \
+             SELECT 'p', m.seq, p.message_id, NULL, p.ordinal, p.call_id, p.data \
                FROM session_part p LEFT JOIN session_message m ON m.id = p.message_id AND m.session_id = p.session_id \
                WHERE p.session_id = '{session_id}' \
              ORDER BY seq, mid, k, ord;"
@@ -1379,7 +1381,7 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
         let mid = text("mid");
         match messages.last_mut() {
             Some((Some(owner), msg)) if row.get("seq").is_some_and(|s| !s.is_null()) && mid.as_ref() == Some(owner) => {
-                msg.parts.push(OpencodePart { ptype: text("type"), call_id: text("call_id"), data });
+                msg.parts.push(OpencodePart { call_id: text("call_id"), data });
             }
             _ => issues.orphan_parts += 1,
         }
@@ -1512,11 +1514,6 @@ fn opencode_content(msg: OpencodeMessage, issues: &mut OpencodeIssues) -> Vec<Va
             issues.malformed_parts += 1;
             continue;
         };
-        if let Some(pt) = &p.ptype
-            && data.get("type").and_then(Value::as_str).is_some_and(|dt| dt != pt)
-        {
-            issues.conflicting_calls += 1;
-        }
         if let Some(cid) = p.call_id.filter(|c| !c.is_empty())
             && let Some(obj) = data.as_object_mut()
         {
