@@ -319,7 +319,6 @@ pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
     if text.len() < 256 && !text.contains(";base64,") {
         return vec![];
     }
-    let rules = rule_spans(text);
     let mut ranges: Vec<(usize, usize)> = vec![];
     for m in MEDIA_DATA_URI.find_iter(text).flatten() {
         if m.end() - m.start() >= 64 {
@@ -333,6 +332,10 @@ pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
             }
         }
     }
+    if ranges.is_empty() {
+        return ranges;
+    }
+    let rules = rule_spans(text);
     ranges.retain(|&(s, e)| !rules.iter().any(|r| r.start < e && s < r.end));
     ranges.sort();
     let mut merged: Vec<(usize, usize)> = vec![];
