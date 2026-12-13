@@ -512,6 +512,7 @@ def edit(sabotage: str | None) -> int:
                 body = raw.decode("utf-8")
                 require(PASSWORD not in body, "an unrelated reply revealed the password")
                 text, calls = read_reply(raw)
+                require(len(calls) == 1, "the unrelated reply lost its tool call")
                 require(stub.placeholder in text and all(c["old_string"] == stub.placeholder for c in calls), "the placeholder did not stay as text")
                 shown += 1
             # a request that holds the placeholder only as copied text
@@ -589,7 +590,7 @@ def edit(sabotage: str | None) -> int:
     ok = all(r["ok"] for r in results) and len(results) == 8
     total = round((time.monotonic() - t_start) * 1000)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%dT%H%M%S")
+    stamp = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"  # runs within one second keep their own files
     out = OUT_DIR / f"{stamp}.json"
     out.write_text(json.dumps({"fixture": "edit", "protocol": "anthropic-messages", "break": sabotage, "ok": ok, "total_ms": total,
                                "stub_requests": stub.count(), "stub_problems": len(stub.problems), "checks": results}, indent=2) + "\n")
