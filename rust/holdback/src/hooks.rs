@@ -293,8 +293,10 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
 pub enum Unanswered {
     /// The configured keep/replace policy cannot be read.
     Lists,
-    /// It is not running and could not be started, or it failed.
+    /// It is not running and could not be started.
     NotRunning,
+    /// It answered with an error instead of a decision.
+    Failed,
     /// It refused the hook's secret: it runs with another `HOLDBACK_STATE_DIR`.
     Refused,
     /// A `holdback hook` older than the running `holdback serve` sent the event without a secret, as releases before
@@ -319,6 +321,7 @@ pub fn unavailable(event: &Value, why: Unanswered) -> Value {
     let ((cause, withheld), fix) = match why {
         Unanswered::Lists => (local("could not read lists.json"), "Fix its contents or permissions".to_string()),
         Unanswered::NotRunning => (local("is not running"), "Run `holdback serve` to see why".to_string()),
+        Unanswered::Failed => (local("failed to check it"), "Run `holdback status` and read the output of `holdback serve` to see why".to_string()),
         Unanswered::Refused => (
             local("refused this hook's secret"),
             "It runs with another HOLDBACK_STATE_DIR than this session: set the same one in Claude Code's settings env, or restart holdback serve".to_string(),
@@ -703,8 +706,8 @@ pub(crate) mod tests {
         let pre = json!({"hook_event_name": "PreToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": format!("mail {EMAIL} < notes.txt")}});
         let post = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": "cat notes.txt"},
             "tool_response": {"stdout": format!("Reach {PERSON} at {EMAIL}"), "stderr": "", "interrupted": false}});
-        let reasons: [fn() -> Unanswered; 6] =
-            [|| Unanswered::Lists, || Unanswered::NotRunning, || Unanswered::Refused, || Unanswered::Older, || Unanswered::Late, || Unanswered::OlderServer];
+        let reasons: [fn() -> Unanswered; 7] =
+            [|| Unanswered::Lists, || Unanswered::NotRunning, || Unanswered::Refused, || Unanswered::Older, || Unanswered::Late, || Unanswered::OlderServer, || Unanswered::Failed];
         for (i, why) in reasons.iter().enumerate() {
             let denied = unavailable(&pre, why());
             assert!(denies(&denied) && denied["hookSpecificOutput"].get("updatedInput").is_none(), "reason {i}: {denied}");

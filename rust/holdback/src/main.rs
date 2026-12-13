@@ -477,7 +477,7 @@ async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) ->
     let answer = tokio::time::timeout(deadline, ask_hook(port, raw)).await.unwrap_or(Err(hooks::Unanswered::Late));
     answer.unwrap_or_else(|why| {
         // An invalid policy can prevent the server from starting at all.
-        let why = if matches!(why, hooks::Unanswered::NotRunning | hooks::Unanswered::Late) && vault::read_lists(&lists_file()).is_err() {
+        let why = if matches!(why, hooks::Unanswered::NotRunning | hooks::Unanswered::Late | hooks::Unanswered::Failed) && vault::read_lists(&lists_file()).is_err() {
             hooks::Unanswered::Lists
         } else {
             why
@@ -498,7 +498,8 @@ async fn ask_hook(port: u16, raw: &str) -> Result<String, hooks::Unanswered> {
             // a holdback serve from before 0.7.0 answers without the mark, and restores by its older rules
             Ok(r) if r.status().is_success() && !r.headers().contains_key(server::HOOK_HEADER) => Err(hooks::Unanswered::OlderServer),
             Ok(r) if r.status().is_success() => r.text().await.map_err(|_| hooks::Unanswered::NotRunning),
-            _ => Err(hooks::Unanswered::NotRunning),
+            Ok(_) => Err(hooks::Unanswered::Failed),
+            Err(_) => Err(hooks::Unanswered::NotRunning),
         }
     };
     let answer = ask().await;
@@ -872,7 +873,7 @@ mod tests {
     #[ignore = "run by a_refused_or_failed_hook_answer_fails_closed"]
     async fn child_a_refused_or_failed_hook_answer() {
         in_child();
-        for (code, reason) in [(401, "refused this hook's secret"), (500, "is not running")] {
+        for (code, reason) in [(401, "refused this hook's secret"), (500, "failed to check it")] {
             let status = axum::http::StatusCode::from_u16(code).unwrap();
             let app = axum::Router::new()
                 .route("/_holdback/status", axum::routing::get(|| async { axum::Json(json!({"version": setup::VERSION, "detector": "distilled"})) }))
