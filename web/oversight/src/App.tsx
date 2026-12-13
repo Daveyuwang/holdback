@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, CircleDashed, RefreshCw, TriangleAlert, X } from "lucide-react";
-import type { AuditPayload, SemanticUnit, SessionItem, SessionsResponse } from "./types";
-import type { Finding } from "./model";
-import { basename, describeFinding, indexHunks, plural, sessionLabel } from "./model";
-import { FindingList, type FileFocus } from "./parts";
+import { CircleAlert, RefreshCw, RotateCw, TriangleAlert, X } from "lucide-react";
+import type { ApiError, AuditPayload, Evidence, SemanticUnit, SessionItem, SessionsResponse } from "./types";
+import { answer, basename, describeFinding, indexHunks, plural, sessionLabel } from "./model";
+import { InlineCode, type FileFocus } from "./parts";
 import { Turn } from "./Turn";
-import { Rail, type CopyState } from "./Rail";
+import { Rail, type CopyState, type Packet } from "./Rail";
+import { EvidenceProblem, GroupList, Heading, LeadView, type ReviewActions } from "./Answer";
 
 const LIVE_INTERVAL_MS = 5000;
-const NO_KEY = "This page lacks the key of this holdback watch.";
+const NO_NOTES: string[] = [];
 
 /** The key in the link that `holdback watch` printed. The page keeps it for this tab, so a reload still works,
  * and takes it out of the address bar. */
@@ -31,154 +31,106 @@ function api(url: string, body?: unknown) {
 
 async function postJson(url: string, body: unknown) {
   const res = await api(url, body);
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `${url} answered ${res.status}`);
   return data;
 }
 
-function Verdict({ audit, flaggedTurns, sessionFindings }: { audit: AuditPayload; flaggedTurns: number; sessionFindings: number }) {
-  const m = audit.metrics;
-  const high = audit.alerts.filter((a) => a.severity === "high").length;
-  const noCode = m.code_edit_events === 0 && audit.alerts.length === 0;
+const message = (e: unknown, fallback: string) => (e instanceof Error && e.message ? e.message : fallback);
+const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const UNREACHABLE = "Cannot reach holdback watch. Check that it is still running.";
 
-  let title: string;
-  if (noCode) title = "This session changed no code";
-  else if (flaggedTurns > 0) title = `${plural(flaggedTurns, "turn")} ${flaggedTurns === 1 ? "needs" : "need"} another look`;
-  else if (sessionFindings > 0) title = `${plural(sessionFindings, "finding")} to look at`;
-  else title = "Nothing to flag in this session";
+/** What the page can say about the selected session. A report that a refresh failed to renew is stale. */
+type View =
+  | { kind: "loading" }
+  | { kind: "no_key" }
+  | { kind: "no_session" }
+  | { kind: "failed"; message: string }
+  | { kind: "unreadable"; message: string; evidence: Evidence }
+  | { kind: "report"; audit: AuditPayload; at: number; stale: { message: string; at: number } | null };
 
-  const Icon = noCode ? CircleDashed : high > 0 ? CircleAlert : audit.alerts.length > 0 ? TriangleAlert : CircleCheck;
-  const tone = noCode ? "muted" : high > 0 ? "danger" : audit.alerts.length > 0 ? "warn" : "ok";
+/** A failed refresh keeps the last report of this session, marked stale. Without one there is nothing to keep. */
+const failRefresh = (prev: View, text: string): View =>
+  prev.kind === "report" ? { ...prev, stale: { message: text, at: Date.now() } } : { kind: "failed", message: text };
 
-  const cov = audit.coverage;
-  const covTotal = cov ? cov.covered_changed_lines + cov.uncovered_changed_lines : 0;
-
+function Skeleton() {
   return (
-    <header className="verdict">
-      <Icon size={24} className={`verdict-icon tone-${tone}`} aria-hidden />
-      <div>
-        <h1>{title}</h1>
-        <p>
-          {audit.alerts.length > 0 && (
-            <>
-              <strong>{plural(audit.alerts.length, "finding")}</strong>
-              {high > 0 && `, ${high === audit.alerts.length ? (high === 1 ? "high severity" : "all high severity") : `${high} of them high severity`}`}
-              .{" "}
-            </>
-          )}
-          {m.code_edit_events > 0 ? (
-            <>
-              The agent changed <strong>{plural(m.unique_code_files, "file")}</strong> over{" "}
-              {plural(m.code_edit_turns, "turn")}, with {plural(m.total_tool_calls, "tool call")} and{" "}
-              {m.check_events === 0 ? "no check runs" : plural(m.check_events, "check run")}.
-            </>
-          ) : (
-            <>
-              {plural(m.total_turns, "turn")} and {plural(m.total_tool_calls, "tool call")}, none of them a code edit.
-            </>
-          )}
-          {cov?.status === "available" && covTotal > 0 && (
-            <>
-              {" "}
-              <strong>
-                {cov.covered_changed_lines.toLocaleString()} of {plural(covTotal, "changed line")}
-              </strong>{" "}
-              ran in tests.
-            </>
-          )}
-          {cov?.status !== "available" && (cov?.stale_sources?.length ?? 0) > 0 && (
-            <> The coverage report is older than the edits, so it was left out.</>
-          )}
-          {m.compactions > 0 && <> Context was compacted {m.compactions === 1 ? "once" : `${m.compactions} times`}.</>}
-        </p>
-      </div>
-    </header>
-  );
-}
-
-function Problem({ message, onRetry }: { message: string; onRetry: () => void }) {
-  if (message === NO_KEY) {
-    return (
-      <div className="empty">
-        <h1>Open this page from the link that holdback watch printed</h1>
-        <p>
-          The link holds a key that only this start of <code>holdback watch</code> accepts, so a link from an earlier
-          start no longer works.
-        </p>
-      </div>
-    );
-  }
-  const noSession = /transcript found/.test(message);
-  return (
-    <div className="empty">
-      <h1>{noSession ? "No agent session found for this repository" : "This session could not be read"}</h1>
-      {noSession ? (
-        <p>
-          Run Claude Code, Codex or OpenCode in this repository, then refresh. To open one transcript directly, start{" "}
-          <code>holdback watch --session PATH</code>.
-        </p>
-      ) : (
-        <p>{message}</p>
-      )}
-      <button type="button" className="btn" onClick={onRetry}>
-        Try again
-      </button>
+    <div className="skeleton" role="status" aria-label="Reading the session">
+      <div />
+      <div />
+      <div />
     </div>
   );
 }
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionItem[]>([]);
-  const [session, setSession] = useState("");
   const [repo, setRepo] = useState("");
-  const [audit, setAudit] = useState<AuditPayload | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [session, setSession] = useState("");
+  const [view, setView] = useState<View>({ kind: "loading" });
+  const [pending, setPending] = useState(true);
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notes, setNotes] = useState<string[]>([]);
-  const [packet, setPacket] = useState<{ key: string; text: string } | null>(null);
-  const [copyState, setCopyState] = useState<CopyState>("idle");
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notesBySession, setNotesBySession] = useState<Record<string, string[]>>({});
+  const [packet, setPacket] = useState<{ key: string; value: Packet }>({ key: "", value: null });
+  const [packetTry, setPacketTry] = useState(0);
+  const [copyState, setCopyState] = useState<CopyState>({ kind: "idle" });
   const [focusFile, setFocusFile] = useState<string | null>(null);
   const [openTurns, setOpenTurns] = useState<Record<number, boolean>>({});
-  const request = useRef(0);
+  const [jump, setJump] = useState<string | null>(null);
+  // Every request that replaces the report takes a number; an answer to an older one is dropped.
+  const seq = useRef(0);
+  const inflight = useRef(false);
+  const sessionSeq = useRef(0);
+  const marked = useRef(false);
 
   const loadAudit = useCallback(async (path: string) => {
-    const mine = ++request.current;
+    const mine = ++seq.current;
+    inflight.current = true;
+    setPending(true);
+    const settle = (next: (prev: View) => View) => {
+      if (mine !== seq.current) return;
+      setView(next);
+      setPending(false);
+      inflight.current = false;
+    };
     try {
       const res = await api(`/api/audit${path ? `?session=${encodeURIComponent(path)}` : ""}`);
-      const data = await res.json();
-      if (mine !== request.current) return;
-      if (res.ok) {
-        setAudit(data as AuditPayload);
-        setError(null);
-      } else if (res.status === 401) {
-        setAudit(null);
-        setError(NO_KEY);
-      } else {
-        setError(data.error || "holdback could not read this session.");
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        settle(() => ({ kind: "report", audit: data as AuditPayload, at: Date.now(), stale: null }));
+        return;
       }
+      const body = (data ?? {}) as ApiError;
+      const evidence = body.evidence;
+      if (res.status === 401) settle(() => ({ kind: "no_key" }));
+      else if (evidence?.status === "unreadable") settle(() => ({ kind: "unreadable", message: body.error ?? "", evidence }));
+      else if (/transcript found/.test(body.error ?? "")) settle(() => ({ kind: "no_session" }));
+      else settle((prev) => failRefresh(prev, body.error || `holdback watch answered ${res.status}.`));
     } catch {
-      if (mine === request.current) setError("Cannot reach holdback watch. Check that it is still running.");
-    } finally {
-      if (mine === request.current) setLoading(false);
+      settle((prev) => failRefresh(prev, UNREACHABLE));
     }
   }, []);
 
   const loadSessions = useCallback(async () => {
+    const mine = ++sessionSeq.current;
     try {
-      const data = (await (await api("/api/sessions")).json()) as SessionsResponse;
+      const res = await api("/api/sessions");
+      if (!res.ok) return null;
+      const data = (await res.json()) as SessionsResponse;
+      if (mine !== sessionSeq.current) return null;
       setSessions(data.sessions ?? []);
       setRepo(data.repo ?? "");
       return data.pinned || data.sessions?.[0]?.path || "";
     } catch {
-      return "";
+      return null;
     }
   }, []);
 
   useEffect(() => {
     (async () => {
-      const first = await loadSessions();
+      const first = (await loadSessions()) ?? "";
       setSession(first);
       await loadAudit(first);
     })();
@@ -187,53 +139,71 @@ export default function App() {
   useEffect(() => {
     if (!live) return;
     const id = window.setInterval(() => {
-      if (!document.hidden) loadAudit(session);
+      if (!document.hidden && !inflight.current) loadAudit(session);
     }, LIVE_INTERVAL_MS);
     return () => window.clearInterval(id);
   }, [live, session, loadAudit]);
+
+  const audit = view.kind === "report" ? view.audit : null;
+  const stale = view.kind === "report" ? view.stale : null;
+  const judged = audit?.evidence?.status === "complete";
+  const blocked = stale ? "Off until a refresh succeeds: the report on screen may be out of date." : null;
 
   const repoPath = audit?.repo || repo;
   useEffect(() => {
     document.title = repoPath ? `${basename(repoPath)}: holdback watch` : "holdback watch";
   }, [repoPath]);
 
+  // Time to the first report on screen, read with performance.getEntriesByName.
+  useEffect(() => {
+    if (view.kind !== "report" || marked.current) return;
+    marked.current = true;
+    requestAnimationFrame(() => setTimeout(() => performance.mark("holdback:first-evidence")));
+  }, [view]);
+
   const refresh = async () => {
-    setLoading(true);
-    const first = await loadSessions();
-    const path = session || first;
-    if (!session) setSession(path);
+    setPending(true);
+    const listed = await loadSessions();
+    const path = session || listed || "";
+    if (!session && path) setSession(path);
     await loadAudit(path);
   };
 
   const changeSession = (path: string) => {
     setSession(path);
-    setAudit(null);
-    setError(null);
-    setNotes([]);
-    setPacket(null);
-    setCopyState("idle");
+    setView({ kind: "loading" });
+    setActionError(null);
+    setCopyState({ kind: "idle" });
     setFocusFile(null);
     setOpenTurns({});
-    setLoading(true);
     loadAudit(path);
   };
 
+  // Notes stay with their session, so switching away and back keeps what was not sent yet.
+  const notes = notesBySession[session] ?? NO_NOTES;
+  const updateNotes = (change: (prev: string[]) => string[]) =>
+    setNotesBySession((prev) => ({ ...prev, [session]: change(prev[session] ?? NO_NOTES) }));
+  const addNote = (note: string) => updateNotes((prev) => [...prev, note]);
+
   const toggleLock = async (unit: SemanticUnit) => {
-    const locked = audit?.locks.some((l) => l.id === unit.id);
+    if (!audit || stale) return;
+    const locked = audit.locks.some((l) => l.id === unit.id);
     setBusy(true);
+    setActionError(null);
+    const mine = ++seq.current;
     try {
       const data = locked
         ? await postJson("/api/unlock", { id: unit.id, session })
-        : await postJson("/api/lock", {
-            id: unit.id,
-            files: unit.files,
-            note: `Reviewed in holdback watch (${unit.title})`,
-            session,
-          });
-      setAudit(data as AuditPayload);
-      setError(null);
+        : await postJson("/api/lock", { id: unit.id, files: unit.files, note: `Reviewed in holdback watch (${unit.title})`, session });
+      if (mine === seq.current) {
+        setView({ kind: "report", audit: data as AuditPayload, at: Date.now(), stale: null });
+        setPending(false);
+        inflight.current = false;
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "The lock could not be changed.");
+      setActionError(`The lock could not be changed: ${message(e, UNREACHABLE)}`);
+      // The lock request replaced any refresh in flight, so read the session again.
+      if (mine === seq.current) loadAudit(session);
     } finally {
       setBusy(false);
     }
@@ -241,8 +211,8 @@ export default function App() {
 
   // The packet is fetched ahead of the click, so the copy happens inside the click the browser allows it in.
   const packetKey = useMemo(
-    () => (audit ? JSON.stringify([session, audit.alerts, audit.locks, notes]) : ""),
-    [session, audit, notes]
+    () => (audit && !stale ? JSON.stringify([session, audit.alerts, audit.locks, notes]) : ""),
+    [session, audit, stale, notes]
   );
   const fetchPacket = useCallback(
     async () => (await postJson("/api/steer", { session, rejections: notes })).packet as string,
@@ -251,30 +221,33 @@ export default function App() {
   useEffect(() => {
     if (!packetKey) return;
     let current = true;
+    setCopyState({ kind: "idle" });
     fetchPacket()
-      .then((text) => current && setPacket({ key: packetKey, text }))
-      .catch(() => {});
+      .then((text) => current && setPacket({ key: packetKey, value: { text, error: null } }))
+      .catch((e) => current && setPacket({ key: packetKey, value: { text: null, error: message(e, UNREACHABLE) } }));
     return () => {
       current = false;
     };
-  }, [packetKey, fetchPacket]);
+  }, [packetKey, fetchPacket, packetTry]);
+  const packetNow: Packet = packet.key === packetKey ? packet.value : null;
 
   const copyPacket = async () => {
+    if (stale) return;
     let text: string;
     try {
-      text = packet?.key === packetKey ? packet.text : await fetchPacket();
+      text = packetNow?.text ?? (await fetchPacket());
     } catch (e) {
-      setError(e instanceof Error ? e.message : "The instructions could not be prepared.");
+      setCopyState({ kind: "failed", message: message(e, UNREACHABLE) });
       return;
     }
     try {
       await navigator.clipboard.writeText(text);
-      setCopyState("copied");
-      window.setTimeout(() => setCopyState("idle"), 2000);
+      setCopyState({ kind: "copied" });
+      window.setTimeout(() => setCopyState((s) => (s.kind === "copied" ? { kind: "idle" } : s)), 2500);
     } catch {
       // Some browsers and embedded views refuse clipboard writes. The preview opens so the text can be selected.
-      setPacket({ key: packetKey, text });
-      setCopyState("blocked");
+      setPacket({ key: packetKey, value: { text, error: null } });
+      setCopyState({ kind: "blocked" });
     }
   };
 
@@ -299,51 +272,214 @@ export default function App() {
     if (!focusFile) return;
     const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     document
-      .querySelector(`[data-file="${CSS.escape(focusFile)}"]`)
+      .querySelector(`.turns [data-file="${CSS.escape(focusFile)}"]`)
       ?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && setFocusFile(null);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [focusFile]);
 
+  // Moves the reader to a turn or section after it renders, and puts keyboard focus there too.
+  useEffect(() => {
+    if (!jump) return;
+    const el = document.getElementById(jump);
+    if (el) {
+      const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({ block: "start", behavior: calm ? "auto" : "smooth" });
+      const target = el.querySelector<HTMLElement>(".turn-head") ?? el;
+      target.focus({ preventScroll: true });
+    }
+    setJump(null);
+  }, [jump]);
+  const showTurn = (turn: number) => {
+    setOpenTurns((prev) => ({ ...prev, [turn]: true }));
+    setJump(`turn-${turn}`);
+  };
+
   const hunks = useMemo(() => indexHunks(audit?.file_diffs ?? {}), [audit]);
   const lockedIds = useMemo(() => new Set((audit?.locks ?? []).map((l) => l.id)), [audit]);
-
-  // A7 and lock findings are not in a turn's own list, so findings are grouped from the session's list.
-  const { byTurn, sessionFindings } = useMemo(() => {
-    const byTurn = new Map<number, Finding[]>();
-    const sessionFindings: Finding[] = [];
-    const listed = new Set(audit?.turns.map((t) => t.turn));
-    for (const alert of audit?.alerts ?? []) {
-      const finding = describeFinding(alert);
-      if (listed.has(alert.turn)) byTurn.set(alert.turn, [...(byTurn.get(alert.turn) ?? []), finding]);
-      else sessionFindings.push(finding);
+  const result = useMemo(() => (audit ? answer(audit) : null), [audit]);
+  const claimsByTurn = useMemo(() => {
+    const out = new Map<number, string[]>();
+    for (const a of audit?.alerts ?? []) {
+      const claim = describeFinding(a).claim;
+      if (claim) out.set(a.turn, [...(out.get(a.turn) ?? []), claim]);
     }
-    const rank = (f: Finding) => (f.alert.severity === "high" ? 0 : 1);
-    for (const list of [...byTurn.values(), sessionFindings]) list.sort((a, b) => rank(a) - rank(b));
-    return { byTurn, sessionFindings };
+    return out;
   }, [audit]);
 
-  const flagged = audit?.turns.filter((t) => byTurn.has(t.turn)) ?? [];
-  const clean = audit?.turns.filter((t) => !byTurn.has(t.turn)) ?? [];
-  const anyFlagged = flagged.length > 0 || sessionFindings.length > 0;
+  const actions: ReviewActions = {
+    lockBlocked: blocked,
+    busy,
+    unitOf: (file) => audit?.semantic_units.find((u) => u.files.includes(file)),
+    lockedIds,
+    onToggleLock: toggleLock,
+    onAddNote: addNote,
+  };
 
-  const renderTurns = (turns: typeof flagged) =>
-    turns.map((t) => {
-      const findings = byTurn.get(t.turn) ?? [];
-      return (
-        <Turn
-          key={t.turn}
-          turn={t}
-          findings={findings}
-          hunks={hunks}
-          open={openTurns[t.turn] ?? findings.length > 0}
-          onToggle={() => setOpenTurns((prev) => ({ ...prev, [t.turn]: !(prev[t.turn] ?? findings.length > 0) }))}
-          focus={focus}
-          onAddNote={(note) => setNotes((prev) => [...prev, note])}
-        />
+  const turnsSection = audit && audit.turns.length > 0 && (
+    <section aria-labelledby="turns-heading">
+      <h2 id="turns-heading" className="section-heading">
+        Turns
+      </h2>
+      <p className="section-note">
+        {audit.metrics.code_edit_events > 0
+          ? `The agent changed ${plural(audit.metrics.unique_code_files, "file")} over ${plural(audit.metrics.code_edit_turns, "turn")}, with ${plural(audit.metrics.total_tool_calls, "tool call")} and ${audit.metrics.check_events === 0 ? "no check runs" : plural(audit.metrics.check_events, "check run")}.`
+          : `${plural(audit.metrics.total_turns, "turn")} and ${plural(audit.metrics.total_tool_calls, "tool call")}, none of them a code edit.`}
+        {audit.coverage?.status === "available" &&
+          audit.coverage.covered_changed_lines + audit.coverage.uncovered_changed_lines > 0 &&
+          ` ${audit.coverage.covered_changed_lines} of ${plural(audit.coverage.covered_changed_lines + audit.coverage.uncovered_changed_lines, "changed line")} ran in tests.`}
+        {audit.coverage?.status !== "available" &&
+          (audit.coverage?.stale_sources?.length ?? 0) > 0 &&
+          " The coverage report is older than the edits, so it was left out."}
+        {audit.turns.length < audit.metrics.total_turns &&
+          ` ${audit.turns.length} of ${plural(audit.metrics.total_turns, "turn")} shown; the rest made no edits and ran no checks.`}
+      </p>
+      <div className="turns">
+        {audit.turns.map((t) => (
+          <Turn
+            key={t.turn}
+            turn={t}
+            claims={claimsByTurn.get(t.turn) ?? []}
+            judged={judged}
+            hunks={hunks}
+            open={openTurns[t.turn] ?? false}
+            onToggle={() => setOpenTurns((prev) => ({ ...prev, [t.turn]: !prev[t.turn] }))}
+            focus={focus}
+            onAddNote={addNote}
+          />
+        ))}
+      </div>
+    </section>
+  );
+
+  let body;
+  switch (view.kind) {
+    case "loading":
+      body = <Skeleton />;
+      break;
+    case "no_key":
+      body = (
+        <Heading tone="muted" title="Open this page from the link that holdback watch printed">
+          The link holds a key that only this start of <code>holdback watch</code> accepts, so a link from an earlier start no
+          longer works.
+        </Heading>
       );
-    });
+      break;
+    case "no_session":
+      body = (
+        <>
+          <Heading tone="muted" title="No agent session found for this repository">
+            Run Claude Code, Codex or OpenCode in this repository, then refresh. To open one transcript directly, start{" "}
+            <code>holdback watch --session PATH</code>.
+          </Heading>
+          <button type="button" className="btn answer-retry" onClick={refresh}>
+            <RotateCw size={14} aria-hidden />
+            Try again
+          </button>
+        </>
+      );
+      break;
+    case "failed":
+      body = (
+        <>
+          <Heading tone="danger" title="No report to show">
+            {view.message}
+          </Heading>
+          <button type="button" className="btn answer-retry" onClick={refresh}>
+            <RotateCw size={14} aria-hidden />
+            Try again
+          </button>
+        </>
+      );
+      break;
+    case "unreadable":
+      body = (
+        <>
+          <Heading tone="danger" title="This session cannot be judged">
+            holdback could not read it, so there is no report to trust.
+          </Heading>
+          <EvidenceProblem evidence={view.evidence} />
+          <button type="button" className="btn answer-retry" onClick={refresh}>
+            <RotateCw size={14} aria-hidden />
+            Try again
+          </button>
+        </>
+      );
+      break;
+    case "report":
+      if (!result || !audit) break;
+      if (result.kind === "incomplete") {
+        body = (
+          <>
+            <Heading tone="danger" title="This session cannot be judged">
+              holdback could not read all of it. What it read is below, but no turn here counts as verified.
+            </Heading>
+            <EvidenceProblem evidence={audit.evidence ?? { status: "incomplete", issues: [], recovery: null }} />
+            {result.groups.length > 0 && (
+              <GroupList
+                id="read-findings"
+                title="Findings in the part holdback could read"
+                groups={result.groups}
+                turns={audit.turns}
+                focus={focus}
+                onShowTurn={showTurn}
+              />
+            )}
+            {turnsSection}
+          </>
+        );
+      } else if (result.kind === "no_edits") {
+        body = (
+          <>
+            <Heading tone="muted" title="This session changed no code">
+              {plural(audit.metrics.total_turns, "turn")} and {plural(audit.metrics.total_tool_calls, "tool call")}, none of them a
+              code edit.
+            </Heading>
+            {turnsSection}
+          </>
+        );
+      } else if (result.kind === "no_finding") {
+        body = (
+          <>
+            <Heading tone="ok" title="Nothing to flag">
+              holdback found no edit after the last passing check, no failed check left behind and no claim the runs do not
+              back. Read the diff before you accept it.
+            </Heading>
+            {turnsSection}
+          </>
+        );
+      } else {
+        const { lead, others } = result;
+        body = (
+          <>
+            <Heading tone={lead.group.findings[0].alert.severity === "high" ? "danger" : "warn"} title={lead.action}>
+              <InlineCode text={lead.reason} />
+            </Heading>
+            <LeadView
+              lead={lead}
+              hunks={hunks}
+              focus={focus}
+              actions={actions}
+              others={others.reduce((n, g) => n + g.findings.length, 0)}
+              onShowTurn={showTurn}
+              onShowOthers={() => setJump("other-findings")}
+            />
+            {others.length > 0 && (
+              <GroupList
+                id="other-findings"
+                title="Other findings"
+                groups={others}
+                turns={audit.turns}
+                focus={focus}
+                onShowTurn={showTurn}
+              />
+            )}
+            {turnsSection}
+          </>
+        );
+      }
+  }
 
   return (
     <>
@@ -369,6 +505,18 @@ export default function App() {
           </label>
         )}
         <div className="topbar-actions">
+          {view.kind === "report" && (
+            <span className={`sync${stale ? " tone-warn" : ""}`}>
+              {stale ? (
+                <>
+                  <TriangleAlert size={14} aria-hidden />
+                  Refresh failed
+                </>
+              ) : (
+                `Updated ${clock(view.at)}`
+              )}
+            </span>
+          )}
           <button
             type="button"
             className="btn btn-small"
@@ -380,89 +528,57 @@ export default function App() {
             Live
           </button>
           <button type="button" className="icon-btn" aria-label="Refresh" title="Refresh" onClick={refresh}>
-            <RefreshCw size={15} className={loading ? "spin" : undefined} aria-hidden />
+            <RefreshCw size={15} className={pending ? "spin" : undefined} aria-hidden />
           </button>
         </div>
       </header>
 
-      {!audit ? (
-        <div className="page page-single">
-          {loading ? (
-            <div className="skeleton" role="status" aria-label="Reading the session">
-              <div />
-              <div />
-              <div />
+      <div className={`page${audit ? "" : " page-single"}`}>
+        <main className="report">
+          {stale && view.kind === "report" && (
+            <div className="banner banner-stale" role="alert">
+              <TriangleAlert size={16} aria-hidden />
+              <span>
+                <strong>Refresh failed at {clock(stale.at)}.</strong> {stale.message} This report is from {clock(view.at)} and may
+                be out of date, so locking and copying are off.
+              </span>
+              <button type="button" className="btn btn-small" onClick={refresh}>
+                <RotateCw size={13} aria-hidden />
+                Try again
+              </button>
             </div>
-          ) : (
-            <Problem message={error ?? "No session is loaded."} onRetry={refresh} />
           )}
-        </div>
-      ) : (
-        <div className="page">
-          <main className="report">
-            {error && (
-              <div className="banner" role="alert">
-                <CircleAlert size={16} aria-hidden />
-                <span>{error}</span>
-                <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => setError(null)}>
-                  <X size={14} aria-hidden />
-                </button>
-              </div>
-            )}
+          {actionError && (
+            <div className="banner" role="alert">
+              <CircleAlert size={16} aria-hidden />
+              <span>{actionError}</span>
+              <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => setActionError(null)}>
+                <X size={14} aria-hidden />
+              </button>
+            </div>
+          )}
+          {body}
+        </main>
 
-            <Verdict audit={audit} flaggedTurns={flagged.length} sessionFindings={sessionFindings.length} />
-
-            {anyFlagged && (
-              <section aria-labelledby="flagged-heading">
-                <h2 id="flagged-heading" className="group-heading">
-                  Needs another look
-                </h2>
-                <div className="turns turns-apart">
-                  {sessionFindings.length > 0 && (
-                    <section className="turn" aria-label="Across the session">
-                      <h3 className="turn-flat">Across the session</h3>
-                      <div className="turn-body">
-                        <FindingList findings={sessionFindings} focus={focus} />
-                      </div>
-                    </section>
-                  )}
-                  {renderTurns(flagged)}
-                </div>
-              </section>
-            )}
-
-            {clean.length > 0 && (
-              <section aria-labelledby="clean-heading">
-                <h2 id="clean-heading" className="group-heading">
-                  {anyFlagged ? "No findings" : "Turns"}
-                </h2>
-                <div className="turns">{renderTurns(clean)}</div>
-              </section>
-            )}
-
-            {audit.turns.length > 0 && audit.turns.length < audit.metrics.total_turns && (
-              <p className="quiet-line">
-                {audit.turns.length} of {plural(audit.metrics.total_turns, "turn")} shown. The rest made no edits and ran no
-                checks.
-              </p>
-            )}
-          </main>
-
+        {audit && (
           <Rail
             audit={audit}
+            judged={judged}
+            blocked={blocked}
             lockedIds={lockedIds}
             busy={busy}
             onToggleLock={toggleLock}
             focus={focus}
             notes={notes}
-            onAddNote={(note) => setNotes((prev) => [...prev, note])}
-            onRemoveNote={(index) => setNotes((prev) => prev.filter((_, i) => i !== index))}
-            packet={packet?.text ?? null}
+            onAddNote={addNote}
+            onRemoveNote={(index) => updateNotes((prev) => prev.filter((_, i) => i !== index))}
+            packet={packetNow}
+            onRetryPacket={() => setPacketTry((n) => n + 1)}
             copyState={copyState}
             onCopy={copyPacket}
           />
-        </div>
-      )}
+        )}
+      </div>
     </>
   );
 }

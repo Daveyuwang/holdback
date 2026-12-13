@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, Lock, LockOpen, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, Lock, LockOpen, RotateCw, X } from "lucide-react";
 import type { AuditPayload, SemanticUnit } from "./types";
 import { plural, unitName, unitStatus } from "./model";
 import { FileLink, Status, type FileFocus } from "./parts";
 
-export type CopyState = "idle" | "copied" | "blocked";
+export type CopyState = { kind: "idle" } | { kind: "copied" } | { kind: "blocked" } | { kind: "failed"; message: string };
+
+/** The instructions for the current notes and report, or why they could not be prepared. */
+export type Packet = { text: string; error: null } | { text: null; error: string } | null;
 
 /** The steering packet lists at most this many findings. */
 const PACKET_FINDINGS = 12;
@@ -12,25 +15,29 @@ const FILES_SHOWN = 8;
 
 function SendBack({
   audit,
+  blocked,
   notes,
   onAddNote,
   onRemoveNote,
   packet,
+  onRetryPacket,
   copyState,
   onCopy,
 }: {
   audit: AuditPayload;
+  blocked: string | null;
   notes: string[];
   onAddNote: (note: string) => void;
   onRemoveNote: (index: number) => void;
-  packet: string | null;
+  packet: Packet;
+  onRetryPacket: () => void;
   copyState: CopyState;
   onCopy: () => void;
 }) {
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState(false);
   useEffect(() => {
-    if (copyState === "blocked") setPreview(true);
+    if (copyState.kind === "blocked") setPreview(true);
   }, [copyState]);
 
   const findings = Math.min(audit.alerts.filter((a) => a.severity !== "low").length, PACKET_FINDINGS);
@@ -44,13 +51,15 @@ function SendBack({
 
   return (
     <section className="rail-block" aria-labelledby="send-heading">
-      <h2 id="send-heading">Send back to the agent</h2>
+      <h2 id="send-heading">Review notes</h2>
       <p className="hint">
-        {empty
-          ? audit.semantic_units.length > 0
-            ? "Nothing to send yet. Add a note, or lock a group you have reviewed."
-            : "Nothing to send yet. Add a note to send one."
-          : `Copies ${listed} as instructions you can paste into the agent.`}
+        {blocked
+          ? blocked
+          : empty
+            ? audit.semantic_units.length > 0
+              ? "Nothing to send yet. Add a note, or lock a group you have reviewed."
+              : "Nothing to send yet. Add a note to send one."
+            : `Copy ${listed} as instructions to paste into the agent. Nothing is sent for you.`}
       </p>
 
       {notes.length > 0 && (
@@ -88,25 +97,42 @@ function SendBack({
       </form>
 
       <div className="send-actions">
-        <button type="button" className="btn btn-primary" disabled={empty} onClick={onCopy}>
-          {copyState === "copied" ? <Check size={15} aria-hidden /> : <Copy size={15} aria-hidden />}
-          <span aria-live="polite">{copyState === "copied" ? "Copied" : "Copy instructions"}</span>
+        <button type="button" className="btn btn-primary" disabled={empty || blocked !== null} onClick={onCopy}>
+          {copyState.kind === "copied" ? <Check size={15} aria-hidden /> : <Copy size={15} aria-hidden />}
+          {copyState.kind === "copied" ? "Copied" : "Copy instructions"}
         </button>
         <button type="button" className="btn-quiet" aria-expanded={preview} onClick={() => setPreview(!preview)}>
           {preview ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
           Preview
         </button>
       </div>
-      {copyState === "blocked" && (
-        <p className="copy-note" role="status">
-          The browser blocked the copy. Select the text below and copy it.
-        </p>
-      )}
-      {preview && (
-        <pre className="packet" tabIndex={0} aria-label="Instructions preview">
-          {packet ?? "Preparing the instructions"}
-        </pre>
-      )}
+      <div aria-live="polite" className="copy-feedback">
+        {copyState.kind === "copied" && <p className="tone-ok">Copied. Paste it into the agent when you are ready.</p>}
+        {copyState.kind === "blocked" && <p className="tone-warn">The browser blocked the copy. Select the text below and copy it.</p>}
+        {copyState.kind === "failed" && (
+          <p className="copy-failed">
+            <span className="tone-danger">The instructions could not be prepared: {copyState.message}</span>
+            <button type="button" className="btn btn-small" onClick={onCopy} disabled={blocked !== null}>
+              <RotateCw size={13} aria-hidden />
+              Try again
+            </button>
+          </p>
+        )}
+      </div>
+      {preview &&
+        (packet?.error ? (
+          <p className="copy-failed">
+            <span className="tone-danger">The preview could not be prepared: {packet.error}</span>
+            <button type="button" className="btn btn-small" onClick={onRetryPacket} disabled={blocked !== null}>
+              <RotateCw size={13} aria-hidden />
+              Try again
+            </button>
+          </p>
+        ) : (
+          <pre className="packet" tabIndex={0} aria-label="Instructions preview">
+            {packet?.text ?? "Preparing the instructions"}
+          </pre>
+        ))}
     </section>
   );
 }
@@ -116,6 +142,8 @@ function Unit({
   audit,
   locked,
   lockedIds,
+  judged,
+  lockBlocked,
   busy,
   onToggleLock,
   focus,
@@ -124,14 +152,17 @@ function Unit({
   audit: AuditPayload;
   locked: boolean;
   lockedIds: Set<string>;
+  judged: boolean;
+  lockBlocked: string | null;
   busy: boolean;
   onToggleLock: (unit: SemanticUnit) => void;
   focus: FileFocus;
 }) {
   const [all, setAll] = useState(false);
   const { name, scope } = unitName(unit);
-  const status = unitStatus(unit, audit.alerts, audit.turns, lockedIds);
+  const status = unitStatus(unit, audit.alerts, audit.turns, lockedIds, judged);
   const files = all ? unit.files : unit.files.slice(0, FILES_SHOWN);
+  const unmeasured = new Set(audit.coverage?.status === "available" ? (audit.coverage.missing_files ?? []) : []);
   const related = unit.related_units
     .map((id) => audit.semantic_units.find((u) => u.id === id))
     .filter((u) => u !== undefined);
@@ -144,6 +175,7 @@ function Unit({
     }
     if (churn >= 3) return `${churn} edits`;
     if (cov && cov.covered.length > 0) return `${plural(cov.covered.length, "line")} tested`;
+    if (unmeasured.has(file)) return <span title="The coverage report has no data for this file">Not measured</span>;
     return null;
   };
 
@@ -157,15 +189,18 @@ function Unit({
         <button
           type="button"
           className="btn btn-small"
-          disabled={busy}
-          title={locked ? "Stop watching this group for changes" : "Mark as reviewed and flag any later change"}
+          disabled={busy || lockBlocked !== null}
+          title={lockBlocked ?? (locked ? "Stop watching this group for changes" : "Mark as reviewed and flag any later change")}
           onClick={() => onToggleLock(unit)}
         >
           {locked ? <LockOpen size={13} aria-hidden /> : <Lock size={13} aria-hidden />}
           {locked ? "Unlock" : "Lock"}
         </button>
       </div>
-      <Status tone={status.tone} label={status.label} />
+      <span className="unit-status">
+        <Status tone={status.tone} label={status.label} />
+        {locked && status.tone !== "lock" && <Status tone="lock" label="Locked" />}
+      </span>
       <ul className="unit-files">
         {files.map((file) => (
           <li key={file}>
@@ -192,6 +227,8 @@ function Unit({
 
 export function Rail({
   audit,
+  judged,
+  blocked,
   lockedIds,
   busy,
   onToggleLock,
@@ -200,10 +237,14 @@ export function Rail({
   onAddNote,
   onRemoveNote,
   packet,
+  onRetryPacket,
   copyState,
   onCopy,
 }: {
   audit: AuditPayload;
+  judged: boolean;
+  /** Why actions that need the current report are off, such as a failed refresh. */
+  blocked: string | null;
   lockedIds: Set<string>;
   busy: boolean;
   onToggleLock: (unit: SemanticUnit) => void;
@@ -211,19 +252,22 @@ export function Rail({
   notes: string[];
   onAddNote: (note: string) => void;
   onRemoveNote: (index: number) => void;
-  packet: string | null;
+  packet: Packet;
+  onRetryPacket: () => void;
   copyState: CopyState;
   onCopy: () => void;
 }) {
   const masked = audit.metrics.outbound_masked_sightings;
   return (
-    <aside className="rail" aria-label="Review actions">
+    <aside className="rail" aria-label="Review notes and locks">
       <SendBack
         audit={audit}
+        blocked={blocked}
         notes={notes}
         onAddNote={onAddNote}
         onRemoveNote={onRemoveNote}
         packet={packet}
+        onRetryPacket={onRetryPacket}
         copyState={copyState}
         onCopy={onCopy}
       />
@@ -242,6 +286,8 @@ export function Rail({
                 audit={audit}
                 locked={lockedIds.has(unit.id)}
                 lockedIds={lockedIds}
+                judged={judged}
+                lockBlocked={blocked}
                 busy={busy}
                 onToggleLock={onToggleLock}
                 focus={focus}
@@ -252,9 +298,7 @@ export function Rail({
       )}
 
       {masked > 0 && (
-        <p className="rail-foot">
-          The privacy layer has logged {plural(masked, "replaced value")} on this machine.
-        </p>
+        <p className="rail-foot">The privacy layer has logged {plural(masked, "replaced value")} on this machine.</p>
       )}
     </aside>
   );

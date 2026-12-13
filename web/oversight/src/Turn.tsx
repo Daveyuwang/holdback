@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
-import type { TimelineStep, TurnItem } from "./types";
-import type { Finding, Hunk } from "./model";
+import type { TurnItem } from "./types";
+import type { Hunk } from "./model";
 import { checkResult, editCounts, plural, stepKey, turnStatus, untestedAfter } from "./model";
-import { FilePath, FindingList, Status, type FileFocus } from "./parts";
+import { Diff, FilePath, Status, type FileFocus } from "./parts";
 
 function Summary({ text, claims }: { text: string; claims: string[] }) {
   const lower = text.toLowerCase();
@@ -15,34 +15,6 @@ function Summary({ text, claims }: { text: string; claims: string[] }) {
       {text.slice(0, at)}
       <mark>{text.slice(at, at + claim.length)}</mark>
       {text.slice(at + claim.length)}
-    </>
-  );
-}
-
-function Diff({ hunks, step }: { hunks: Hunk[] | undefined; step: TimelineStep }) {
-  const lines = hunks?.flatMap((h) => h.lines) ?? [];
-  if (lines.length === 0) {
-    return <p className="diff-note">No diff was recorded for this edit. Check the file with git diff.</p>;
-  }
-  const counts = editCounts(step);
-  const cut = counts !== null && counts.removed + counts.added > lines.length;
-  return (
-    <>
-      <div className="diff">
-        <div className="diff-lines">
-          {lines.map((line, i) => (
-            <div key={i} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : ""}>
-              <span className="diff-sign">{line.startsWith("+") ? "+" : line.startsWith("-") ? "−" : " "}</span>
-              {line.slice(1) || " "}
-            </div>
-          ))}
-        </div>
-      </div>
-      {cut && (
-        <p className="diff-note">
-          Showing {lines.length} of {counts.removed + counts.added} changed lines.
-        </p>
-      )}
     </>
   );
 }
@@ -165,7 +137,8 @@ function NoteForm({ turn, onAdd }: { turn: number; onAdd: (note: string) => void
 
 export function Turn({
   turn,
-  findings,
+  claims,
+  judged,
   hunks,
   open,
   onToggle,
@@ -173,19 +146,20 @@ export function Turn({
   onAddNote,
 }: {
   turn: TurnItem;
-  findings: Finding[];
+  /** Phrases of the summary that a finding says the evidence does not back. */
+  claims: string[];
+  judged: boolean;
   hunks: Map<string, Hunk[]>;
   open: boolean;
   onToggle: () => void;
   focus: FileFocus;
   onAddNote: (note: string) => void;
 }) {
-  const status = turnStatus(turn);
+  const status = turnStatus(turn, judged);
   const checks = turn.checks_passed + turn.checks_failed;
-  const claims = findings.flatMap((f) => (f.claim ? [f.claim] : []));
 
   return (
-    <section className="turn" aria-label={`Turn ${turn.turn}`}>
+    <section className="turn" id={`turn-${turn.turn}`} aria-label={`Turn ${turn.turn}`}>
       <h3>
         <button type="button" className="turn-head" aria-expanded={open} onClick={onToggle}>
           {open ? <ChevronDown size={16} aria-hidden /> : <ChevronRight size={16} aria-hidden />}
@@ -215,8 +189,6 @@ export function Turn({
               </blockquote>
             </figure>
           )}
-
-          {findings.length > 0 && <FindingList findings={findings} focus={focus} />}
 
           {turn.timeline.length > 0 ? (
             <>

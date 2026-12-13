@@ -1,8 +1,9 @@
 import { CircleAlert, CircleCheck, CircleDashed, Lock, TriangleAlert } from "lucide-react";
-import type { Finding, Tone } from "./model";
-import { severityTone, splitPath } from "./model";
+import type { TimelineStep } from "./types";
+import type { Finding, Hunk, Tone } from "./model";
+import { editCounts, severityTone, splitPath } from "./model";
 
-const TONE_ICON = { danger: CircleAlert, warn: TriangleAlert, ok: CircleCheck, lock: Lock, muted: CircleDashed };
+export const TONE_ICON = { danger: CircleAlert, warn: TriangleAlert, ok: CircleCheck, lock: Lock, muted: CircleDashed };
 
 export function Status({ tone, label }: { tone: Tone; label: string }) {
   const Icon = TONE_ICON[tone];
@@ -86,5 +87,43 @@ export function FindingList({ findings, focus }: { findings: Finding[]; focus: F
         );
       })}
     </ul>
+  );
+}
+
+/** The lines one recorded edit changed. Long lines scroll inside the block, never the page. */
+export function Diff({ hunks, step, id }: { hunks: Hunk[] | undefined; step: TimelineStep; id?: string }) {
+  const lines = hunks?.flatMap((h) => h.lines) ?? [];
+  if (lines.length === 0) {
+    return (
+      <p className="diff-note" id={id}>
+        No diff was recorded for this edit. Check the file with git diff.
+      </p>
+    );
+  }
+  const counts = editCounts(step);
+  const cut = counts !== null && counts.removed + counts.added > lines.length;
+  return (
+    <>
+      <div className="diff" id={id} tabIndex={0} role="region" aria-label={`Changed lines in ${step.label}, step ${step.step}`}>
+        <div className="diff-lines">
+          {lines.map((line, i) => {
+            const sign = line[0];
+            const kind = sign === "+" ? "add" : sign === "-" ? "del" : null;
+            return (
+              <div key={i} className={kind ? `diff-${kind}` : undefined}>
+                <span className="diff-sign">{kind === "add" ? "+" : kind === "del" ? "−" : " "}</span>
+                {kind && <span className="sr-only">{kind === "add" ? "Added: " : "Removed: "}</span>}
+                {line.slice(1) || " "}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      {cut && (
+        <p className="diff-note">
+          Showing {lines.length} of {counts.removed + counts.added} changed lines.
+        </p>
+      )}
+    </>
   );
 }
