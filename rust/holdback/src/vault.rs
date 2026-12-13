@@ -248,9 +248,14 @@ impl Vault {
         if let Some(hit) = self.cache.get(text) {
             return Ok(hit.clone());
         }
-        // the rules that need only the text run beside the detector
-        let (detected, rules) = rayon::join(|| detect_prose(&mut self.detector, text), || TextRules::of(text));
-        let spans = refine_with(text, &detected?, rules);
+        // the rules that need only the text run beside the detector, which stays on this thread: on a rayon worker,
+        // `native::sgemm` gives up its own threads off macOS
+        let mut rules = None;
+        let detected = rayon::in_place_scope(|s| {
+            s.spawn(|_| rules = Some(TextRules::of(text)));
+            detect_prose(&mut self.detector, text)
+        });
+        let spans = refine_with(text, &detected?, rules.context("text rules did not run")?);
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
