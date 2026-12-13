@@ -173,6 +173,8 @@ uv run python bench/oversight_eval.py
 
 这 48 个合成用例直接对应设计目标，因此数字偏乐观。在 20 个真实历史 Claude Code 与 Codex 会话（3,081 次工具调用）上，0.5.0 版的 `holdback audit` 中位耗时 77.8 ms，压缩 97.5% 过程噪音为 25 个语义单元，共输出 13 条告警：12 条真阳性、1 条误报（精准率 92.3%，误报率 7.7%）。在未提供覆盖率且未配 `.holdback.toml` 的 4 个已知边界用例上，holdback 漏检 2/2 无测试覆盖的纯逻辑 bug（`L1`），并在 2/2 无标准输出标记的自定义包装脚本上误报 `A1_NO_CHECK_RUN`（`L2`）；在提供标准覆盖率文件（`lcov.info`、`coverage.json`、`llvm-cov.json`）或配置 `.holdback.toml` 的 6 项扩展用例上，holdback 达到 **6/6 精准命中**，通过 `A7_UNCOVERED_CHANGED_LINES` 捕获未覆盖变更行并按相同退出码可靠规则识别自定义测试脚本。详见 [审查技术报告](report-oversight.md)。
 
-在构建 `c8d6266` 上，另一次审计覆盖三个公开仓库的 21 个 agent 会话，每个客户端各 7 个。Claude Code 的 5 条告警中有 2 条属实（40%），Codex 的 4 条中有 2 条属实（50%），OpenCode 没有告警，无法计算精准率。合计 9 条告警中有 4 条属实（44.4%）。其中 3 条误报分别把静态检查、局部测试和变异对照的结果当成了全量测试的结论。[逐条判定见审查报告](report-oversight.md#field-audit-on-public-repositories)。
+在构建 `c8d6266` 上，另一次审计覆盖三个公开仓库的 21 个 agent 会话，每个客户端各 7 个。Claude Code 的 5 条告警中有 2 条属实（40%），Codex 的 4 条中有 2 条属实（50%），OpenCode 没有告警，原因是读取器没有读到它的 395 次工具调用，所以 OpenCode 实际未被测量。合计 9 条告警中有 4 条属实（44.4%）。其中 3 条误报分别把静态检查、局部测试和变异对照的结果当成了全量测试的结论。[逐条判定见审查报告](report-oversight.md#field-audit-on-public-repositories)。
 
 在 `cca7c19` 上复测同一批 21 个会话，修复告警范围判定后保留的 4 条告警均已确认为真。Claude Code 为 2/2，Codex 为 2/2，OpenCode 仍无告警。之前的 5 条误报全部消失。合成基准仍检出 36/36 个缺陷用例，对 12 个干净对照中的 3 个发出告警。[复测条件](report-oversight.md#replay-after-the-scope-fixes)。
+
+OpenCode 2.x 把工具调用存在 `session_part` 表中，0.7.0 及以前的读取器没有读这张表。1.0.0 按 OpenCode 自己的顺序读取这些记录；读不全的会话标为证据不完整，不再显示为没有问题。另有一组 22 个合成用例，把同一会话分别写成内嵌、拆分和混合三种存储格式，并加入无法读取的记录和缺失的数据库，22 个全部符合手写的预期结果，上面 48 个核心用例的结果不变。对 25 个历史 OpenCode 会话的本地重建产生了 5 条告警，尚未逐条判定。[OpenCode 更正说明](report-oversight.md#correction-for-opencode-in-100)。
