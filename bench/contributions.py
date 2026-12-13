@@ -1038,8 +1038,9 @@ def group_propagation(run: Run, deadline: float) -> dict:
             wrong = not any(s < te and ts < e for ts, te in truth)
             reps.append({"source": source, "wrong": wrong, "value_key": h(text[s:e]), "no": no})
         missed = sum(1 for ts, te in truth if not all(i in cov for i in range(ts, te)))
+        untouched = sum(1 for ts, te in truth if not any(i in cov for i in range(ts, te)))
         rec = {"group": "propagation", "id": f"{row['sequence']}/{row['text']}", "sequence": row["sequence"], "type": seq["type"],
-               "policy": row["policy"], "text": row["text"], "later": row["text"] > 0, "truth": len(truth), "missed": missed,
+               "policy": row["policy"], "text": row["text"], "later": row["text"] > 0, "truth": len(truth), "missed": missed, "untouched": untouched,
                "replacements": len(reps), "by_source": {src: sum(1 for x in reps if x["source"] == src) for src in ("list", "detection", "propagation")},
                "wrong_by_source": {src: sum(1 for x in reps if x["source"] == src and x["wrong"]) for src in ("list", "detection", "propagation")}}
         run.row(**rec)
@@ -1456,18 +1457,14 @@ COMPARISONS = [  # (name, baseline, changed): one change at a time
 
 def quality_decision(a: dict, b: dict) -> str:
     """Section 3, literally: a win improves at least one preselected outcome (labels fully covered, intact leaks,
-    needed tokens lost, outside characters replaced) without more labels left exposed (not fully covered), more
-    intact leaks or more needed tokens lost. Both directions at once is a tradeoff."""
+    needed tokens lost, outside characters replaced) and worsens none of them. Outside characters replaced are
+    collateral damage, so a gain bought with more of them is a mixed result: a tradeoff."""
     exposed = lambda x: x["partial"] + x["untouched"]
     better = [exposed(b) < exposed(a), b["leaks"] < a["leaks"], b["needed_lost"] < a["needed_lost"], b["outside_replaced"] < a["outside_replaced"]]
-    guard = [exposed(b) > exposed(a), b["leaks"] > a["leaks"], b["needed_lost"] > a["needed_lost"]]
-    if any(better) and not any(guard):
-        return "win (outside replaced rose)" if b["outside_replaced"] > a["outside_replaced"] else "win"
+    worse = [exposed(b) > exposed(a), b["leaks"] > a["leaks"], b["needed_lost"] > a["needed_lost"], b["outside_replaced"] > a["outside_replaced"]]
     if any(better):
-        return "tradeoff"
-    if any(guard) or b["outside_replaced"] > a["outside_replaced"]:
-        return "loss"
-    return "null"
+        return "tradeoff" if any(worse) else "win"
+    return "loss" if any(worse) else "null"
 
 
 def task_outcome(r: dict) -> tuple:
@@ -1560,15 +1557,21 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
         protected_ctrl = max(((sum(c["success"] for c in per.get(k, [])), k) for k in ("mask", "tags")), default=(0, "mask"))
         tags_exact = sum(c["exact_file"] for c in per.get("tags", []))
         v1_exact = sum(c["exact_file"] for c in per.get("v1", []))
-        body.append(f"Paired differences (same 12 cases): v1 {v1s}/12 vs the best control ({best_ctrl[1]}) {best_ctrl[0]}/12; "
+        tied = [k for k in ("raw", "mask", "tags") if sum(c["success"] for c in per.get(k, [])) == best_ctrl[0]]
+        ctrl_name = f"the best control ({best_ctrl[1]})" if len(tied) == 1 else f"every control ({', '.join(tied)})"
+        body.append(f"Paired differences (same 12 cases): v1 {v1s}/12 vs {ctrl_name} {best_ctrl[0]}/12; "
                     f"restoration alone (tags without restoration vs v1, same placeholders): exact file {tags_exact}/12 vs {v1_exact}/12; "
                     f"v1 vs v0.7.0: {v1s}/12 vs {sum(c['success'] for c in per.get('v070', []))}/12. Small sample: 12 frozen cases.\n")
+        body.append("By construction: the scripted reader copies the line it receives into `old_string`, so a condition that "
+                    "replaces the value and does not restore it (mask, tags) cannot match the file, and raw always exposes the value. "
+                    "The control counts therefore follow from the design; what this group measures is whether each proxy kept "
+                    "every planted value off the stub and restored it exactly across the split stream.\n")
         raw_exposed = 12 - sum(c["secret_absent_at_stub"] for c in per.get("raw", []))
         v1_leak = 12 - sum(c["secret_absent_at_stub"] for c in per.get("v1", []))
         if per.get("v1") and v1s > protected_ctrl[0] and v1_leak == 0:
             v070s = sum(c["success"] for c in per.get("v070", []))
             same = f"; v0.7.0 also completed {v070s} of 12, so this is the mechanism (unique placeholders plus restoration), not a change in this release" if per.get("v070") and v070s >= v1s else ""
-            findings.append(((v1s - protected_ctrl[0]) / 12, f"full v1 completed {v1s} of 12 frozen synthetic edits with no planted secret at the stub, against {protected_ctrl[0]} of 12 for the best protected control ({protected_ctrl[1]}, the same placeholders without restoration) and {12 - raw_exposed} of 12 secret-free raw sends{same}"))
+            findings.append(((v1s - protected_ctrl[0]) / 12, f"full v1 completed {v1s} of 12 frozen synthetic edits with no planted secret at the stub, against {protected_ctrl[0]} of 12 for the protected controls (a fixed mask, and the same placeholders without restoration) and {12 - raw_exposed} of 12 secret-free raw sends{same}. The control counts hold by construction, because the scripted reader copies what it receives; the measured part is that v1 kept every planted value off the stub and restored it exactly"))
             costs.append("Placeholders with restoration (edit): the proxy's added delay in section d; no refusals and no extra upstream requests were observed.")
 
     # ---- b. detection
@@ -1660,6 +1663,11 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
         body.append("| --- | --- | --- | --- |")
         for t in ps["off"]["by_type"]:
             body.append(f"| {t} | " + " | ".join(f"{ps[p]['by_type'][t]['later_missed']}/{ps[p]['by_type'][t]['later_truth']}, wrong {ps[p]['by_type'][t]['wrong_occurrences']}" for p in ("off", "twice", "all")) + " |")
+        tr = [r for r in prop["rows"] if r["type"] == "true_repeat" and r["later"] and r["policy"] == "off"]
+        body.append(f"\nWithout the known-value pass, the detector left {sum(r['untouched'] for r in tr)} of {sum(r['truth'] for r in tr)} later true-repeat mentions untouched "
+                    f"and {sum(r['missed'] - r['untouched'] for r in tr)} partly covered"
+                    + ("; the known-value pass only adds whole values that overlap no detected span, so a partly covered mention stays partly covered, "
+                       "and these sequences never exercise a mention the detector misses entirely." if tr and not sum(r["untouched"] for r in tr) else "."))
         body.append(f"\nPlaceholder identity stable within each sequence: {ps['placeholder_identity_stable']}.\n")
         off, on = ps["off"], ps["twice"]
         for pol in ("twice", "all"):
@@ -1694,7 +1702,7 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
             if a.get("median_ms") is not None and b.get("median_ms") and d["v1"]["mismatched_outputs"] == 0 and d["v070"]["mismatched_outputs"] == 0 and b["median_ms"] > 0:
                 rel = (b["median_ms"] - a["median_ms"]) / b["median_ms"]
                 if rel >= 0.2 and b["median_ms"] - a["median_ms"] >= 1:
-                    findings.append((rel, f"v1 added a median {a['median_ms']:.1f} ms to completion on {w.replace('_', ' ')} against {b['median_ms']:.1f} ms for v0.7.0 over HTTP (n={a.get('n')}, outputs matched; a version comparison, not attributed to one cache)"))
+                    findings.append((rel, f"v1 added a median {a['median_ms']:.1f} ms to completion on {w.replace('_', ' ')} against {b['median_ms']:.1f} ms for v0.7.0 over HTTP (n={a.get('n')}, client-visible replies matched, redacted requests not compared; a version comparison, not attributed to one cache)"))
         http = latr.get("http", {})
         mem = http.get("memory_mb") or {}
         costs.append(f"Speed (latency): proxy footprint after the HTTP workload v1 {mem.get('v1')} MB, v0.7.0 {mem.get('v070')} MB; the window cache's own memory was not isolated.")
@@ -1710,15 +1718,16 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
                 if not x:
                     continue
                 intended = (cond == "no_window_cache" and w == "one_line_edit_13kb") or (cond == "no_history_reuse" and w == "exact_history_resend")
-                work = x["windows_without"] > x["windows_with"] if cond == "no_window_cache" else True
+                # the window count is the only measured work; history reuse has no counter, so it cannot be attributed
+                work = x["windows_without"] > x["windows_with"] if cond == "no_window_cache" else None
                 rel = x["relative_saving_of_median"]
-                attributed = intended and x["identical_outputs"] == x["pairs"] and x["pairs"] > 0 and work and rel is not None and rel >= 0.2
-                label = "yes" if attributed else ("no" if intended else "not its workload")
+                attributed = intended and x["identical_outputs"] == x["pairs"] and x["pairs"] > 0 and bool(work) and rel is not None and rel >= 0.2
+                label = "yes" if attributed else ("no: work reduction not measured" if intended and work is None else "no" if intended else "not its workload")
                 body.append(f"| {w} | {fmt(d['full'].get('median_ms'))} ms | {cond} | {x['identical_outputs']}/{x['pairs']} | {fmt(x['condition'].get('median_ms'))} ms | "
                             f"{fmt(x['paired_saving_by_cache'].get('median_ms'))} ms | {fmt(x['paired_saving_by_cache'].get('p95_ms'))} | {fmt(rel)} | {x['windows_with']} / {x['windows_without']} | {label} |")
                 if attributed:
                     findings.append((rel, f"the {cond.replace('no_', '').replace('_', ' ')} saved a paired median {x['paired_median_saving_ms']} ms ({rel:.0%}) per request on {w.replace('_', ' ')} with identical outputs (in-process)"))
-        body.append("\nHistory reuse is counted as work saved by construction: every resent history string is served from the history cache instead of being redacted again; the span cache in front of the detector still answers when it is off.\n")
+        body.append("\nHistory reuse is not attributed: section 3 needs a measured reduction in work, and the harness counts classified windows only, which are 0 with and without it because the span cache in front of the detector still answers. Its paired saving above is shown for reference.\n")
     if not ls:
         body.append(f"Not available: {latr.get('status', 'not run')}.\n")
 
@@ -1742,15 +1751,21 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
         body.append(f"Core sessions where removing event order changed the verdict: {len(diffs)}" + (f" ({', '.join(d[0] for d in diffs[:8])})." if diffs else ".") + "\n")
         full_tp = sum(1 for r in core if r["method"] == "full_audit" and r["is_defect"] and r["flagged"])
         full_fp = sum(1 for r in core if r["method"] == "full_audit" and not r["is_defect"] and r["flagged"])
-        best_b = max((sum(1 for r in core if r["method"] == m and r["is_defect"] and r["flagged"]), m) for m in ("self_report", "static_diff", "naive_regex"))
-        best_fp = sum(1 for r in core if r["method"] == best_b[1] and not r["is_defect"] and r["flagged"])
+        fp_of = lambda m: sum(1 for r in core if r["method"] == m and not r["is_defect"] and r["flagged"])
+        best_b = max(((sum(1 for r in core if r["method"] == m and r["is_defect"] and r["flagged"]), m) for m in ("self_report", "static_diff", "naive_regex")),
+                     key=lambda x: (x[0], -fp_of(x[1])))
+        best_fp = fp_of(best_b[1])
+        fo_unknown = sum(1 for r in core if r["method"] == "order_free" and r["unknown"])
         fo_tp = sum(1 for r in core if r["method"] == "order_free" and r["is_defect"] and r["flagged"])
         fo_fp = sum(1 for r in core if r["method"] == "order_free" and not r["is_defect"] and r["flagged"])
         dec = lambda tp, fp, tp0, fp0: "win" if tp > tp0 and fp <= fp0 else "tradeoff" if tp > tp0 else "loss" if tp < tp0 or fp > fp0 else ("win" if fp < fp0 else "null")
         body.append(f"- Full audit vs the best baseline by detection ({best_b[1]}): {dec(full_tp, full_fp, best_b[0], best_fp)} (detected {best_b[0]} → {full_tp} of 36, false alerts {best_fp} → {full_fp} of 12).")
-        body.append(f"- Full audit vs the order-free ledger: {dec(full_tp, full_fp, fo_tp, fo_fp)} (detected {fo_tp} → {full_tp} of 36, false alerts {fo_fp} → {full_fp} of 12).\n")
+        if fo_unknown:
+            body.append(f"- Full audit vs the order-free ledger: unavailable ({fo_unknown} order-free verdicts unknown).\n")
+        else:
+            body.append(f"- Full audit vs the order-free ledger: {dec(full_tp, full_fp, fo_tp, fo_fp)} (detected {fo_tp} → {full_tp} of 36, false alerts {fo_fp} → {full_fp} of 12).\n")
         costs.append(f"Full audit (review): {full_fp} of 12 clean core sessions flagged, against {best_fp} for {best_b[1]}.")
-        if full_tp > fo_tp and full_fp <= fo_fp:
+        if full_tp > fo_tp and full_fp <= fo_fp and not fo_unknown:
             findings.append(((full_tp - fo_tp) / 36, f"event order mattered for review: the full ledger detected {full_tp} of 36 defective core sessions and the order-free variant {fo_tp}, with {full_fp} and {fo_fp} of 12 false alerts"))
         if full_tp > best_b[0] and full_fp <= best_fp:
             findings.append(((full_tp - best_b[0]) / 36, f"the full audit detected {full_tp} of 36 defective core sessions with {full_fp} of 12 false alerts, against {best_b[0]} of 36 and {best_fp} of 12 for the best baseline ({best_b[1]})"))
@@ -1783,9 +1798,9 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
         body.append("\nExisting OpenCode layout group (22 cases), oversight_eval.py's hand-written expectations, which include the evidence block v0.7.0 does not write: " + ", ".join(f"{k} {v['match']}/{v['n']}" if isinstance(v, dict) else f"{k}: {v}" for k, v in lay.items()) + ". Rows: `group=review_layout`.\n")
         fo = [r for r in pairs if r["method"] == "order_free"]
         fu = [r for r in pairs if r["method"] == "full_audit"]
-        if fo and fu and sum(r["verdict_correct"] for r in fu) > sum(r["verdict_correct"] for r in fo):
+        if fo and fu and all(r["report"] for r in fo) and sum(r["verdict_correct"] for r in fu) > sum(r["verdict_correct"] for r in fo):
             findings.append(((sum(r["verdict_correct"] for r in fu) - sum(r["verdict_correct"] for r in fo)) / len(fu),
-                             f"event order decided the stale-check verdict: the full ledger judged {sum(r['verdict_correct'] for r in fu)} of {len(fu)} paired order sessions correctly and the order-free variant {sum(r['verdict_correct'] for r in fo)}"))
+                             f"event order decided the stale-check verdict: the full ledger judged {sum(r['verdict_correct'] for r in fu)} of {len(fu)} paired order sessions correctly and the order-free variant {sum(r['verdict_correct'] for r in fo)} (by construction an order-blind reader can be right on at most one session of each pair; the measured part is the full ledger's count)"))
     if not core and not pairs:
         body.append(f"Not available: {rev.get('status', 'not run')}.\n")
 
