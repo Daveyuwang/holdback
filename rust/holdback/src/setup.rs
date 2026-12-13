@@ -1158,7 +1158,7 @@ fn undo_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     if let Some(u) = hb.and_then(toml::Value::as_table).and_then(|h| h.get("base_url")).and_then(toml::Value::as_str)
         && !holdback_url(u, "/openai/v1", port)
     {
-        p.notes.push(format!("kept [model_providers.holdback] in {}: it points to {u}, not to holdback", path.display()));
+        p.notes.push(format!("kept [model_providers.holdback] in {}: it points to {}, not to holdback", path.display(), origin(u)));
         return Ok(p);
     }
     let mut new_text = text.clone();
