@@ -1,5 +1,7 @@
 //! holdback: keep personal data and secrets out of requests to cloud models.
 mod checked_json;
+#[cfg(test)]
+mod contract;
 mod detect;
 mod hooks;
 mod models;
