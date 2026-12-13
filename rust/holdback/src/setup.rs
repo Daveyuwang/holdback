@@ -1523,9 +1523,6 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                 let base_url = claude_env.get("ANTHROPIC_BASE_URL").and_then(Value::as_str).filter(|u| !u.is_empty());
                 let routed = base_url.is_some_and(|u| parse_holdback_url(u).is_some_and(|(pt, _)| pt == port));
                 let routed_wrong_port = base_url.and_then(parse_holdback_url).filter(|(pt, _)| *pt != port);
-                if hooks_env {
-                    clients.hooked.push("claude");
-                }
                 if routed {
                     clients.routed.push("claude");
                 }
@@ -1539,6 +1536,10 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                         format!("{} exists, but the `claude` command is not on PATH, so its plugin cannot be checked", env.claude_dir.display()),
                         "",
                     ));
+                    // the plugin cannot be checked, so the settings are taken at their word
+                    if hooks_env {
+                        clients.hooked.push("claude");
+                    }
                     continue;
                 };
                 let installed = claude_plugins(bin);
@@ -1546,6 +1547,10 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                     .iter()
                     .filter(|p| p["enabled"] == true && (p["scope"] == "user" || p["projectPath"].as_str().is_some_and(|d| Path::new(d) == env.cwd)))
                     .collect();
+                // HOLDBACK_HOOKS=1 does nothing without the plugin that reads it
+                if hooks_env && !active.is_empty() {
+                    clients.hooked.push("claude");
+                }
                 let check = match active.first() {
                     None if installed.is_empty() && !hooks_env && !routed => Check::new("harness claude", None, "installed, holdback not configured", "holdback init --harness claude"),
                     None if installed.is_empty() => Check::new(
@@ -3102,5 +3107,25 @@ mod tests {
         assert_eq!(next_step(&facts(&ready)), ("ready", "Start a new session in claude; its first hook event starts the proxy.".to_string()));
         assert_eq!(next_step(&facts(&missing)).0, "missing_model");
         assert_eq!(spoken(&["codex", "opencode", "dsh"], "or"), "codex, opencode or dsh");
+    }
+
+    /// HOLDBACK_HOOKS=1 counts as hook mode only when the plugin that reads it is enabled here.
+    #[cfg(unix)]
+    #[test]
+    fn hook_mode_needs_the_plugin() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, mut env) = temp_env("hooked");
+        std::fs::create_dir_all(&env.claude_dir).unwrap();
+        let bin = root.join("claude");
+        let settings = serde_json::Map::from_iter([("HOLDBACK_HOOKS".to_string(), json!("1"))]);
+        for (listed, hooked) in [("[]", false), (r#"[{"id":"holdback@holdback","enabled":true,"scope":"user","version":"9.0.0"}]"#, true)] {
+            std::fs::write(&bin, format!("#!/bin/sh\necho '{listed}'\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            env.claude_bin = Some(bin.clone());
+            let (checks, clients) = inspect_harnesses(&env, 18787, &settings);
+            assert_eq!(clients.hooked == ["claude"], hooked, "{listed}: {clients:?}");
+            assert_eq!(checks.iter().find(|c| c.name == "harness claude").unwrap().ok, Some(hooked), "{listed}");
+        }
+        std::fs::remove_dir_all(root).ok();
     }
 }
