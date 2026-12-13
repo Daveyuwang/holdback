@@ -521,6 +521,8 @@ pub fn build_report_with_options(
                 .iter()
                 .chain(failing_checks.iter().copied())
                 .filter(|e| e.step < first && same_check(e, f))
+                // A pass that settled the earlier failure before this one makes this one a new failure.
+                .filter(|e| !passing_checks.iter().any(|p| p.step < f.step && resolves(p, e)))
                 .map(|e| e.step)
                 .min()
         };
@@ -1162,6 +1164,18 @@ mod evidence_tests {
         // Passing before the edit and failing after it names the edited file.
         let broke = one_turn(&root, vec![edit(&root, 2)], vec![check(1, "pytest", "pytest", false, false), check(3, "pytest", "pytest", false, true)], claim);
         let report = report_for(&broke, &root);
+        let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE").unwrap();
+        assert!(!a2.summary.contains("already failed") && a2.files == ["src/discount.py"], "{a2:?}");
+
+        // An earlier failure that a later run settled is not known any more: failing again after a second edit
+        // names the edited file.
+        let refailed = one_turn(
+            &root,
+            vec![edit(&root, 2), edit(&root, 4)],
+            vec![check(1, "pytest", "pytest", false, true), check(3, "pytest", "pytest", false, false), check(5, "pytest", "pytest", false, true)],
+            claim,
+        );
+        let report = report_for(&refailed, &root);
         let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE").unwrap();
         assert!(!a2.summary.contains("already failed") && a2.files == ["src/discount.py"], "{a2:?}");
 
