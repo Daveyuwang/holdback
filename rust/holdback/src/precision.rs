@@ -313,6 +313,18 @@ const TYPE_WORDS: &[&str] = &[
     "object", "None",
 ];
 
+/// A variable that a template, a shell or a format string fills in: `${DB_PASSWORD}`, `$TOKEN`, `{secret}`,
+/// `{{ api_key }}`. A default after it, as in `${DB_PASSWORD:-...}`, is a value and does not match.
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\$\{|\$|\{\{|\{)[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]*\}{0,2}$"));
+
+/// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value.
+fn reference(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].len() - text[..start].trim_end_matches(['$', '{', ' ']).len();
+    let after = text[end..].len() - text[end..].trim_start_matches(['}', ' ']).len();
+    let token = text[start - before.min(3)..end + after.min(2)].trim();
+    REFERENCE.is_match(token).unwrap_or(false) && token.matches('{').count() == token.matches('}').count()
+}
+
 /// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
 /// in no context, and a word that would be replaced all over the code once it is a known value.
 fn type_name(value: &str) -> bool {
@@ -339,7 +351,7 @@ fn rule_spans(text: &str) -> Vec<Span> {
     for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET].into_iter().chain(CLI_SECRET.iter()) {
         for c in rx.captures_iter(text).flatten() {
             let m = value_of(&c);
-            if !type_name(m.as_str()) {
+            if !type_name(m.as_str()) && !reference(text, m.start(), m.end()) {
                 out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
             }
         }
@@ -675,9 +687,10 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         if matches!(sp.label.as_str(), "private_person" | "private_address") && option.is_some() {
             continue;
         }
-        // a type is not a secret: `str` in `db_password: str`
+        // a type or a variable is not a secret: `str` in `db_password: str`, `secret` in `api_key: {secret}`
         let token = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if sp.label == "secret" && type_name(value) && !token(text[..sp.start].chars().next_back()) && !token(text[sp.end..].chars().next()) {
+        let whole = !token(text[..sp.start].chars().next_back()) && !token(text[sp.end..].chars().next());
+        if sp.label == "secret" && whole && (type_name(value) || reference(text, sp.start, sp.end)) {
             continue;
         }
         // a short cluster of flags is not a secret: `fsS` in `curl -fsS`; `-pS3cret` may still hold a password
@@ -1096,6 +1109,11 @@ mod tests {
             "interface Config {\n  apiKey: ‹string›;\n  password: ‹string›;\n}",
             "class Settings(BaseModel):\n    secret_key: ‹SecretStr›\n    db_password: ‹str›\n",
             "api_key_type: ‹String›\napi_key: «StringFake77»\n",
+            // a variable beside a value
+            "environment:\n  DB_PASSWORD: ‹${DB_PASSWORD}›\n  API_TOKEN: ‹$API_TOKEN›\n  DB_PORT: ‹5432›\n",
+            "password: ${DB_PASSWORD:-«fake-default-pw»}",
+            "let line = format!(\"api_key: {‹secret›}\");\nlet header = format!(\"token: {{ ‹token› }}\");",
+            "api_key: «Zq7Lm2xFake»\n",
             // offsets after CJK text and emoji, quotes and punctuation
             "✅ 已通知 «odalys.fenwright@example.test»，端口 ‹5432› 已开放",
             "🔐 DATABASE_URL=\"postgres://svc:«Fake-Pw-77x»@‹db.example.test›:‹5432›/app\"",

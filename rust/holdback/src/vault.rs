@@ -1698,17 +1698,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A field declared with a type is not a secret, so the type never becomes a known value that would be replaced
-    /// all over the code. A short secret assigned to such a field in two texts still spreads to a third where the
-    /// detector finds nothing.
+    /// A field declared with a type, or filled from a variable, holds no secret, so the type or the variable never
+    /// becomes a known value that would be replaced all over the code. A short secret assigned to such a field in two
+    /// texts still spreads to a third where the detector finds nothing.
     #[test]
-    fn a_type_never_spreads_and_a_repeated_secret_does() {
+    fn a_type_or_variable_never_spreads_and_a_repeated_secret_does() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
-        for text in ["struct Config {\n    api_key: String,\n    token: Option<String>,\n}", "interface Config {\n  apiKey: string;\n}", "struct Login {\n    password: String,\n}"] {
+        for text in ["struct Config {\n    api_key: String,\n    token: Option<String>,\n}", "interface Config {\n  apiKey: string;\n}", "struct Login {\n    password: String,\n}",
+            "let line = format!(\"api_key: {secret}\");", "environment:\n  DB_PASSWORD: ${DB_PASSWORD}\n  API_TOKEN: $API_TOKEN\n"] {
             let (_, found) = sources(&mut vault, text, "code", None, &mut HashSet::new());
             assert_eq!(found, vec![], "{text}");
         }
-        let code = "fn key(&self) -> Option<String> { self.api_key.clone() }";
+        let code = "fn key(&self, secret: &str) -> Option<String> { self.api_key.clone() } // reads $API_TOKEN";
         assert_eq!(sources(&mut vault, code, "code", None, &mut HashSet::new()).0, code);
 
         let secret = "Zq7Lm2x";
