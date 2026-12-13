@@ -82,10 +82,7 @@ pub(crate) fn safe_write(path: &Path, content: &str, default_mode: u32) -> Resul
     }
     let existed = target.exists();
     if existed {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
-        let backup = path.with_file_name(format!("{name}.before-holdback-{ts}"));
-        std::fs::copy(&target, &backup)?;
+        backup(path, &target)?;
     }
     let tmp_name = format!(
         ".{}.holdback-tmp-{}",
@@ -93,7 +90,13 @@ pub(crate) fn safe_write(path: &Path, content: &str, default_mode: u32) -> Resul
         std::process::id()
     );
     let tmp = target.with_file_name(tmp_name);
-    std::fs::write(&tmp, content)?;
+    // owner-only until it has the target's permissions, since a client file can hold a key
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&tmp)?, content.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -108,6 +111,31 @@ pub(crate) fn safe_write(path: &Path, content: &str, default_mode: u32) -> Resul
     let _ = default_mode;
     std::fs::rename(&tmp, &target)?;
     Ok(true)
+}
+
+/// Copies `target`, the file behind `path`, to `<path>.before-holdback-<seconds>` beside `path`, with its
+/// permissions. A second write in the same second gets its own name, so the first copy, which may be the only one
+/// of the user's original, stays.
+fn backup(path: &Path, target: &Path) -> Result<PathBuf> {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    for n in 0..100 {
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let backup = path.with_file_name(format!("{name}.before-holdback-{ts}{suffix}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&backup) {
+            Ok(_) => {
+                std::fs::copy(target, &backup)?;
+                return Ok(backup);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("could not find a free backup name for {}", path.display())
 }
 
 fn resolve_symlink_target(path: &Path) -> PathBuf {
@@ -236,6 +264,45 @@ fn parse_holdback_url(url: &str) -> Option<(u16, &str)> {
 fn is_holdback_suffix(url: &str, suffix: &str) -> Option<u16> {
     let (port, tail) = parse_holdback_url(url)?;
     (tail == suffix.trim_end_matches('/')).then_some(port)
+}
+
+/// The scheme and host of a URL the user set, without credentials, path or query: enough to name it in output.
+fn origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    if scheme.is_empty() { host.to_string() } else { format!("{scheme}://{host}") }
+}
+
+/// How to put holdback in front of a gateway of the user's own, which init leaves alone.
+fn opt_in(port: u16) -> String {
+    format!(
+        "to put holdback in front of it, start the proxy with it as an upstream (`HOLDBACK_UPSTREAMS=\"gateway=<your gateway URL>\" holdback service install --port {port}`) and point the client at http://127.0.0.1:{port}/gateway"
+    )
+}
+
+/// What a Codex user without an API key can do. Review reads a finished transcript; it protects no request.
+const REVIEW_ONLY: &str = "With ChatGPT sign-in, use `holdback watch` to review a session; review reads the transcript afterwards and does not protect requests.";
+
+/// Why Codex cannot go through holdback without `key`, and what is left.
+pub fn codex_needs_key(key: &str) -> String {
+    format!("Codex needs an API key for proxy mode: set {key}. {REVIEW_ONLY}")
+}
+
+/// What holdback does not cover for the clients in `harnesses`, shown where the user chooses a setup.
+pub fn limits(harnesses: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    if harnesses.contains(&"claude") {
+        out.push("Claude Code hook mode, the only mode in the desktop app, does not cover typed prompts or failed tool results; in a terminal, `holdback run claude` uses proxy mode.".to_string());
+    }
+    if harnesses.contains(&"codex") {
+        out.push("Codex with ChatGPT sign-in supports session review only (`holdback watch`); proxy mode needs an API key.".to_string());
+    }
+    if harnesses.contains(&"dsh") {
+        out.push("dsh goes through holdback with an API key (deepseek-official) only; a deepseek-account sign-in does not.".to_string());
+    }
+    out.push("Images and PDFs pass through unchanged; holdback replaces values in text only.".to_string());
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -392,7 +459,7 @@ fn init_claude(env: &Env, port: u16, proxy: bool, dry_run: bool) -> Result<Harne
                 p.notes.push(format!("kept existing holdback ANTHROPIC_BASE_URL ({cur})"));
             }
             Some(cur) => {
-                p.notes.push(format!("kept existing custom ANTHROPIC_BASE_URL ({cur}); route it via HOLDBACK_UPSTREAMS if you want proxy mode on top of it"));
+                p.notes.push(format!("kept your ANTHROPIC_BASE_URL ({}), so terminal sessions do not go through holdback; {}", origin(cur), opt_in(port)));
             }
         }
     } else if env_map
@@ -552,7 +619,7 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     {
         p.status = "manual".into();
         p.notes.push(format!(
-            "{} sets model_provider = \"{other}\"; holdback left it unchanged. To route \"{other}\" through holdback, add it to HOLDBACK_UPSTREAMS and run `holdback run codex --upstream <name>`",
+            "{} sets model_provider = \"{other}\"; holdback left it unchanged, so Codex does not go through holdback. To route \"{other}\" through holdback, add it to HOLDBACK_UPSTREAMS and run `holdback run codex --upstream <name>`",
             path.display()
         ));
         return Ok(p);
@@ -563,7 +630,8 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     if existing_provider != Some("holdback") && !env.set_vars.contains(CODEX_KEY_ENV) {
         p.status = "manual".into();
         p.notes.push(format!(
-            "{CODEX_KEY_ENV} is not set, so Codex keeps its own sign-in and does not go through holdback (a ChatGPT sign-in cannot use a custom model provider). With an API key, set {CODEX_KEY_ENV} and run `holdback init --harness codex` again, or start one session with `holdback run codex`"
+            "{CODEX_KEY_ENV} is not set, so init left Codex on its own sign-in, which does not go through holdback (a ChatGPT sign-in cannot use a custom model provider). {} Then run `holdback init --harness codex` again, or start one session with `holdback run codex`.",
+            codex_needs_key(CODEX_KEY_ENV)
         ));
         return Ok(p);
     }
@@ -595,8 +663,9 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
         } else {
             p.status = "manual".into();
             p.notes.push(format!(
-                "[model_providers.holdback] in {} already sets a custom base_url ({cur_url}); left unchanged",
-                path.display()
+                "[model_providers.holdback] in {} already sets a custom base_url ({}); left unchanged",
+                path.display(),
+                origin(cur_url)
             ));
             return Ok(p);
         }
@@ -776,7 +845,7 @@ fn init_opencode(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
                 p.notes.push(format!("kept existing holdback baseURL for {prov} ({existing})"));
             }
             Some(existing) => {
-                p.notes.push(format!("kept existing custom baseURL for {prov} ({existing}); route it via HOLDBACK_UPSTREAMS if you want holdback in front of it"));
+                p.notes.push(format!("kept your baseURL for {prov} ({}), which does not go through holdback; {}", origin(existing), opt_in(port)));
             }
         }
     }
@@ -913,8 +982,10 @@ fn init_dsh(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
             Some(cur) => {
                 p.status = "manual".into();
                 p.notes.push(format!(
-                    "id: llm-deepseek in {} already sets a custom baseURL ({cur}); left unchanged",
-                    path.display()
+                    "id: llm-deepseek in {} already sets your baseURL ({}); left unchanged, so dsh does not go through holdback; {}",
+                    path.display(),
+                    origin(cur),
+                    opt_in(port)
                 ));
                 return Ok(p);
             }
@@ -1290,13 +1361,20 @@ pub async fn run_init(env: &Env, opts: &InitOptions) -> Result<Value> {
         None
     };
 
+    let chosen: Vec<&str> = names.iter().map(String::as_str).collect();
+    let next = if opts.dry_run {
+        "nothing was changed; run the same command without --dry-run to apply it"
+    } else {
+        "run `holdback doctor` to verify the setup; restart harnesses that read config per session"
+    };
     Ok(json!({
         "version": VERSION,
         "port": opts.port,
         "dry_run": opts.dry_run,
         "harnesses": plans.iter().map(|p| p.to_json(opts.dry_run)).collect::<Vec<_>>(),
         "service": service,
-        "next": "run `holdback doctor` to verify the setup; restart harnesses that read config per session",
+        "limits": limits(&chosen),
+        "next": next,
     }))
 }
 
@@ -1341,7 +1419,7 @@ async fn run_undo(env: &Env, opts: &InitOptions, names: &[String]) -> Result<Val
         "undo": true,
         "harnesses": plans.iter().map(|p| p.to_json(opts.dry_run)).collect::<Vec<_>>(),
         "service": service,
-        "next": "restart harnesses that read config per session; `holdback doctor` shows anything left",
+        "next": if opts.dry_run { "nothing was changed; run the same command without --dry-run to apply it" } else { "restart harnesses that read config per session; `holdback doctor` shows anything left" },
     }))
 }
 
@@ -1378,6 +1456,11 @@ fn format_init_report(r: &Value) -> String {
             lines.push(format!("    {n}"));
         }
     }
+    let limits: Vec<&str> = r["limits"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !limits.is_empty() {
+        lines.push("limits:".into());
+        lines.extend(limits.iter().map(|l| format!("    {l}")));
+    }
     if let Some(next) = r["next"].as_str() {
         lines.push(next.into());
     }
@@ -1413,209 +1496,164 @@ impl Check {
     }
 }
 
-/// Check every detected harness's config and return `(checks, proxy_required_by_any)`.
-fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, Value>) -> (Vec<Check>, bool) {
+/// What the harness configs say about the proxy on one port.
+#[derive(Debug, Default)]
+struct Clients {
+    /// Harnesses whose requests go to the proxy on this port.
+    routed: Vec<&'static str>,
+    /// Harnesses in Claude Code hook mode.
+    hooked: Vec<&'static str>,
+    /// A routed harness whose API key variable is unset: the harness and the variable.
+    missing_key: Option<(&'static str, String)>,
+    /// Gateways of the user's own that holdback is not in front of, as "harness: setting origin".
+    custom: Vec<String>,
+}
+
+/// Check every detected harness's config and say which ones use the proxy on `port`.
+fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, Value>) -> (Vec<Check>, Clients) {
     let mut checks = vec![];
-    let mut proxy_required = false;
+    let mut clients = Clients::default();
 
     for harness in env.detected() {
         match harness {
             "claude" => {
-                if let Some(bin) = &env.claude_bin {
-                    let installed = claude_plugins(bin);
-                    let active: Vec<&Value> = installed
-                        .iter()
-                        .filter(|p| {
-                            p["enabled"] == true
-                                && (p["scope"] == "user"
-                                    || p["projectPath"].as_str().is_some_and(|d| Path::new(d) == env.cwd))
-                        })
-                        .collect();
-                    let hooks_env = claude_env.get("HOLDBACK_HOOKS").and_then(Value::as_str) == Some("1");
-                    let base_url = claude_env.get("ANTHROPIC_BASE_URL").and_then(Value::as_str);
-                    let routed = base_url.is_some_and(|u| parse_holdback_url(u).is_some_and(|(pt, _)| pt == port));
-                    let routed_wrong_port = base_url.and_then(parse_holdback_url).filter(|(pt, _)| *pt != port);
-                    if routed {
-                        proxy_required = true;
-                    }
-
-                    match active.first() {
-                        None if installed.is_empty() && !hooks_env && !routed => {
-                            checks.push(Check::new(
-                                "harness claude",
-                                None,
-                                "installed, holdback not configured",
-                                "holdback init --harness claude",
-                            ));
-                        }
-                        None if installed.is_empty() => {
-                            checks.push(Check::new(
-                                "harness claude",
-                                Some(false),
-                                "Claude Code settings reference holdback, but the plugin is not installed",
-                                "holdback init --harness claude",
-                            ));
-                        }
-                        None => {
-                            checks.push(Check::new(
-                                "harness claude",
-                                None,
-                                "the Claude Code plugin is installed for other folders, not for this one",
-                                "holdback init --harness claude",
-                            ));
-                        }
-                        Some(p) if older(p["version"].as_str().unwrap_or("0"), MIN_PLUGIN) => {
-                            checks.push(Check::new(
-                                "harness claude",
-                                Some(false),
-                                format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}", p["version"]),
-                                "claude plugin marketplace update holdback && claude plugin update holdback@holdback",
-                            ));
-                        }
-                        Some(p) => {
-                            let ver = p["version"].as_str().unwrap_or("?");
-                            let scope = p["scope"].as_str().unwrap_or("?");
-                            if let Some((other_port, _)) = routed_wrong_port {
-                                checks.push(Check::new(
-                                    "harness claude",
-                                    Some(false),
-                                    format!("plugin {ver} ({scope} scope), but ANTHROPIC_BASE_URL points to port {other_port} instead of {port}"),
-                                    format!("holdback init --harness claude --proxy --port {port}"),
-                                ));
-                            } else if !hooks_env && !routed {
-                                checks.push(Check::new(
-                                    "harness claude",
-                                    Some(false),
-                                    format!("plugin {ver} ({scope} scope) is installed, but neither HOLDBACK_HOOKS=1 nor proxy mode is switched on"),
-                                    "holdback init --harness claude",
-                                ));
-                            } else {
-                                let mode = match (hooks_env, routed) {
-                                    (true, true) => "hook mode (desktop) and proxy mode (terminal)",
-                                    (true, false) => "hook mode (desktop and terminal; `holdback run claude` uses proxy mode)",
-                                    (false, true) => "proxy mode (terminal only; desktop app needs HOLDBACK_HOOKS=1)",
-                                    (false, false) => unreachable!(),
-                                };
-                                checks.push(Check::new(
-                                    "harness claude",
-                                    Some(true),
-                                    format!("plugin {ver} ({scope} scope), {mode}"),
-                                    "",
-                                ));
-                            }
-                        }
-                    }
-                } else {
+                let hooks_env = claude_env.get("HOLDBACK_HOOKS").and_then(Value::as_str) == Some("1");
+                let base_url = claude_env.get("ANTHROPIC_BASE_URL").and_then(Value::as_str).filter(|u| !u.is_empty());
+                let routed = base_url.is_some_and(|u| parse_holdback_url(u).is_some_and(|(pt, _)| pt == port));
+                let routed_wrong_port = base_url.and_then(parse_holdback_url).filter(|(pt, _)| *pt != port);
+                if hooks_env {
+                    clients.hooked.push("claude");
+                }
+                if routed {
+                    clients.routed.push("claude");
+                }
+                if let Some(u) = base_url.filter(|u| parse_holdback_url(u).is_none()) {
+                    clients.custom.push(format!("claude: ANTHROPIC_BASE_URL {}", origin(u)));
+                }
+                let Some(bin) = &env.claude_bin else {
                     checks.push(Check::new(
                         "harness claude",
                         None,
-                        format!("{} exists, but the `claude` command is not on PATH", env.claude_dir.display()),
+                        format!("{} exists, but the `claude` command is not on PATH, so its plugin cannot be checked", env.claude_dir.display()),
                         "",
-                    ));
-                }
-            }
-            "codex" => {
-                let path = env.codex_dir.join("config.toml");
-                if !path.exists() {
-                    checks.push(Check::new(
-                        "harness codex",
-                        None,
-                        "installed, holdback not configured",
-                        format!("holdback init --harness codex --port {port}"),
-                    ));
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&path).unwrap_or_default();
-                let Ok(tbl) = toml::from_str::<toml::Table>(&raw) else {
-                    checks.push(Check::new(
-                        "harness codex",
-                        Some(false),
-                        format!("{} is not valid TOML", path.display()),
-                        format!("fix TOML syntax in {}", path.display()),
                     ));
                     continue;
                 };
+                let installed = claude_plugins(bin);
+                let active: Vec<&Value> = installed
+                    .iter()
+                    .filter(|p| p["enabled"] == true && (p["scope"] == "user" || p["projectPath"].as_str().is_some_and(|d| Path::new(d) == env.cwd)))
+                    .collect();
+                let check = match active.first() {
+                    None if installed.is_empty() && !hooks_env && !routed => Check::new("harness claude", None, "installed, holdback not configured", "holdback init --harness claude"),
+                    None if installed.is_empty() => Check::new(
+                        "harness claude",
+                        Some(false),
+                        "Claude Code settings reference holdback, but the plugin is not installed",
+                        "holdback init --harness claude",
+                    ),
+                    None => Check::new("harness claude", None, "the Claude Code plugin is installed for other folders, not for this one", "holdback init --harness claude"),
+                    Some(p) if older(p["version"].as_str().unwrap_or("0"), MIN_PLUGIN) => Check::new(
+                        "harness claude",
+                        Some(false),
+                        format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}", p["version"]),
+                        "claude plugin marketplace update holdback && claude plugin update holdback@holdback",
+                    ),
+                    Some(p) => {
+                        let ver = p["version"].as_str().unwrap_or("?");
+                        let scope = p["scope"].as_str().unwrap_or("?");
+                        if let Some((other_port, _)) = routed_wrong_port {
+                            Check::new(
+                                "harness claude",
+                                Some(false),
+                                format!("plugin {ver} ({scope} scope), but ANTHROPIC_BASE_URL points to port {other_port} instead of {port}"),
+                                format!("holdback init --harness claude --proxy --port {port}"),
+                            )
+                        } else if !hooks_env && !routed {
+                            Check::new(
+                                "harness claude",
+                                Some(false),
+                                format!("plugin {ver} ({scope} scope) is installed, but neither HOLDBACK_HOOKS=1 nor proxy mode is switched on"),
+                                "holdback init --harness claude",
+                            )
+                        } else {
+                            let mode = match (hooks_env, routed) {
+                                (true, true) => "hook mode (desktop) and proxy mode (terminal)",
+                                (true, false) => "hook mode (desktop and terminal; `holdback run claude` uses proxy mode)",
+                                _ => "proxy mode (terminal only; desktop app needs HOLDBACK_HOOKS=1)",
+                            };
+                            Check::new("harness claude", Some(true), format!("plugin {ver} ({scope} scope), {mode}"), "")
+                        }
+                    }
+                };
+                checks.push(check);
+            }
+            "codex" => {
+                let path = env.codex_dir.join("config.toml");
+                let raw = std::fs::read_to_string(&path).unwrap_or_default();
+                let Ok(tbl) = toml::from_str::<toml::Table>(&raw) else {
+                    checks.push(Check::new("harness codex", Some(false), format!("{} is not valid TOML", path.display()), format!("fix TOML syntax in {}", path.display())));
+                    continue;
+                };
                 let prov = tbl.get("model_provider").and_then(toml::Value::as_str);
-                let hb = tbl
-                    .get("model_providers")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|m| m.get("holdback"))
-                    .and_then(toml::Value::as_table);
+                let providers = tbl.get("model_providers").and_then(toml::Value::as_table);
+                let hb = providers.and_then(|m| m.get("holdback")).and_then(toml::Value::as_table);
                 let hb_url = hb.and_then(|h| h.get("base_url")).and_then(toml::Value::as_str);
                 let key = hb.and_then(|h| h.get("env_key")).and_then(toml::Value::as_str).unwrap_or(CODEX_KEY_ENV);
-                match (prov, hb_url) {
+                let not_configured = || {
+                    if env.set_vars.contains(CODEX_KEY_ENV) {
+                        Check::new("harness codex", None, "installed, holdback not configured", format!("holdback init --harness codex --port {port}"))
+                    } else {
+                        Check::new("harness codex", None, format!("installed, not routed through holdback: {CODEX_KEY_ENV} is not set"), codex_needs_key(CODEX_KEY_ENV))
+                    }
+                };
+                let check = match (prov, hb_url) {
                     (Some("holdback"), Some(u)) if parse_holdback_url(u).is_some_and(|(pt, _)| pt == port) => {
-                        proxy_required = true;
-                        checks.push(if env.set_vars.contains(key) {
+                        clients.routed.push("codex");
+                        if env.set_vars.contains(key) {
                             Check::new("harness codex", Some(true), format!("model_provider = \"holdback\" -> {u}"), "")
                         } else {
+                            clients.missing_key = Some(("codex", key.to_string()));
                             Check::new(
                                 "harness codex",
                                 Some(false),
                                 format!("model_provider = \"holdback\" -> {u}, but {key} is not set, so Codex refuses to start a session"),
                                 format!("set {key}, or switch Codex back with `holdback init --undo --harness codex`"),
                             )
-                        });
+                        }
                     }
-                    (Some("holdback"), Some(u)) => {
-                        checks.push(Check::new(
-                            "harness codex",
-                            Some(false),
-                            format!("model_provider = \"holdback\" points to {u}, not port {port}"),
-                            format!("holdback init --harness codex --port {port}"),
-                        ));
-                    }
-                    (Some("holdback"), None) => {
-                        checks.push(Check::new(
-                            "harness codex",
-                            Some(false),
-                            "model_provider = \"holdback\" is set, but [model_providers.holdback].base_url is missing",
-                            format!("holdback init --harness codex --port {port}"),
-                        ));
-                    }
+                    (Some("holdback"), Some(u)) => Check::new(
+                        "harness codex",
+                        Some(false),
+                        format!("model_provider = \"holdback\" points to {}, not port {port}", origin(u)),
+                        format!("holdback init --harness codex --port {port}"),
+                    ),
+                    (Some("holdback"), None) => Check::new(
+                        "harness codex",
+                        Some(false),
+                        "model_provider = \"holdback\" is set, but [model_providers.holdback].base_url is missing",
+                        format!("holdback init --harness codex --port {port}"),
+                    ),
                     (Some(other), _) if other != "openai" => {
-                        checks.push(Check::new(
-                            "harness codex",
-                            None,
-                            format!("uses custom model_provider = \"{other}\" (not routed through holdback)"),
-                            "use `holdback run codex --upstream <name>` or add [model_providers.holdback]",
-                        ));
+                        let url = providers.and_then(|m| m.get(other)).and_then(|p| p.get("base_url")).and_then(toml::Value::as_str);
+                        clients.custom.push(format!("codex: model_provider \"{other}\"{}", url.map(|u| format!(" {}", origin(u))).unwrap_or_default()));
+                        Check::new("harness codex", None, format!("uses your model_provider = \"{other}\", which does not go through holdback"), opt_in(port))
                     }
-                    _ => {
-                        checks.push(Check::new(
-                            "harness codex",
-                            None,
-                            "installed, holdback not configured",
-                            format!("holdback init --harness codex --port {port}"),
-                        ));
-                    }
-                }
+                    _ => not_configured(),
+                };
+                checks.push(check);
             }
             "opencode" => {
                 let path = env.opencode_dir.join("opencode.json");
                 let jsonc = env.opencode_dir.join("opencode.jsonc");
                 if !path.exists() {
-                    let detail = if jsonc.exists() {
-                        format!("uses {} (manual config required)", jsonc.display())
-                    } else {
-                        "installed, holdback not configured".into()
-                    };
-                    checks.push(Check::new(
-                        "harness opencode",
-                        None,
-                        detail,
-                        format!("holdback init --harness opencode --port {port}"),
-                    ));
+                    let detail = if jsonc.exists() { format!("uses {} (manual config required)", jsonc.display()) } else { "installed, holdback not configured".into() };
+                    checks.push(Check::new("harness opencode", None, detail, format!("holdback init --harness opencode --port {port}")));
                     continue;
                 }
                 let raw = std::fs::read_to_string(&path).unwrap_or_default();
                 let Ok(cfg) = serde_json::from_str::<Value>(&raw) else {
-                    checks.push(Check::new(
-                        "harness opencode",
-                        Some(false),
-                        format!("{} is not valid JSON", path.display()),
-                        format!("fix JSON syntax in {}", path.display()),
-                    ));
+                    checks.push(Check::new("harness opencode", Some(false), format!("{} is not valid JSON", path.display()), format!("fix JSON syntax in {}", path.display())));
                     continue;
                 };
                 let v1 = cfg.get("provider").is_some_and(Value::is_object) && cfg.get("providers").is_none();
@@ -1623,14 +1661,11 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                 let mut ok_provs = vec![];
                 let mut wrong_port = vec![];
                 for &(prov, _) in OPENCODE_PROVIDERS {
-                    if let Some(u) = cfg[root_k][prov][sub_k]["baseURL"].as_str()
-                        && let Some((pt, _)) = parse_holdback_url(u)
-                    {
-                        if pt == port {
-                            ok_provs.push(prov);
-                        } else {
-                            wrong_port.push(format!("{prov}:{pt}"));
-                        }
+                    let Some(u) = cfg[root_k][prov][sub_k]["baseURL"].as_str().filter(|u| !u.is_empty()) else { continue };
+                    match parse_holdback_url(u) {
+                        Some((pt, _)) if pt == port => ok_provs.push(prov),
+                        Some((pt, _)) => wrong_port.push(format!("{prov}:{pt}")),
+                        None => clients.custom.push(format!("opencode: {prov} baseURL {}", origin(u))),
                     }
                 }
                 if !wrong_port.is_empty() {
@@ -1641,60 +1676,33 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                         format!("holdback init --harness opencode --port {port}"),
                     ));
                 } else if !ok_provs.is_empty() {
-                    proxy_required = true;
-                    checks.push(Check::new(
-                        "harness opencode",
-                        Some(true),
-                        format!("proxy mode configured for {}", ok_provs.join(", ")),
-                        "",
-                    ));
+                    clients.routed.push("opencode");
+                    checks.push(Check::new("harness opencode", Some(true), format!("proxy mode configured for {}", ok_provs.join(", ")), ""));
                 } else {
-                    checks.push(Check::new(
-                        "harness opencode",
-                        None,
-                        "installed, holdback not configured",
-                        format!("holdback init --harness opencode --port {port}"),
-                    ));
+                    checks.push(Check::new("harness opencode", None, "installed, holdback not configured", format!("holdback init --harness opencode --port {port}")));
                 }
             }
             "dsh" => {
                 let path = env.dsh_dir.join("cordis.patch.yml");
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                match dsh_deepseek_block(&text).and_then(|(a, b)| dsh_parse_base_url(&text[a..b])) {
+                let check = match dsh_deepseek_block(&text).and_then(|(a, b)| dsh_parse_base_url(&text[a..b])) {
                     Some(u) if parse_holdback_url(&u).is_some_and(|(pt, _)| pt == port) => {
-                        proxy_required = true;
-                        checks.push(Check::new(
-                            "harness dsh",
-                            Some(true),
-                            format!("llm-deepseek -> {u} (deepseek-official API key)"),
-                            "",
-                        ));
+                        clients.routed.push("dsh");
+                        Check::new("harness dsh", Some(true), format!("llm-deepseek -> {u} (deepseek-official API key)"), "")
                     }
-                    Some(u) if parse_holdback_url(&u).is_some() => {
-                        checks.push(Check::new(
-                            "harness dsh",
-                            Some(false),
-                            format!("llm-deepseek baseURL points to {u}, not port {port}"),
-                            format!("holdback init --harness dsh --port {port}"),
-                        ));
-                    }
+                    Some(u) if parse_holdback_url(&u).is_some() => Check::new(
+                        "harness dsh",
+                        Some(false),
+                        format!("llm-deepseek baseURL points to {u}, not port {port}"),
+                        format!("holdback init --harness dsh --port {port}"),
+                    ),
                     Some(u) => {
-                        checks.push(Check::new(
-                            "harness dsh",
-                            None,
-                            format!("llm-deepseek uses custom baseURL ({u}); not routed through holdback"),
-                            "use `holdback run dsh` or point llm-deepseek at holdback",
-                        ));
+                        clients.custom.push(format!("dsh: llm-deepseek baseURL {}", origin(&u)));
+                        Check::new("harness dsh", None, format!("llm-deepseek uses your baseURL ({}), which does not go through holdback", origin(&u)), opt_in(port))
                     }
-                    None => {
-                        checks.push(Check::new(
-                            "harness dsh",
-                            None,
-                            "installed, holdback not configured",
-                            format!("holdback init --harness dsh --port {port}"),
-                        ));
-                    }
-                }
+                    None => Check::new("harness dsh", None, "installed, holdback not configured", format!("holdback init --harness dsh --port {port}")),
+                };
+                checks.push(check);
             }
             "antigravity" => {
                 checks.push(Check::new(
@@ -1708,7 +1716,7 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
         }
     }
 
-    (checks, proxy_required)
+    (checks, clients)
 }
 
 /// Claude Code's settings env: user, then project, then local, each over the one before.
@@ -1726,7 +1734,7 @@ fn claude_settings_env(env: &Env) -> serde_json::Map<String, Value> {
 
 /// Whether a configured harness still sends its requests to the proxy on `port`.
 pub fn harnesses_need_proxy(port: u16) -> bool {
-    Env::from_system().is_ok_and(|env| inspect_harnesses(&env, port, &claude_settings_env(&env)).1)
+    Env::from_system().is_ok_and(|env| !inspect_harnesses(&env, port, &claude_settings_env(&env)).1.routed.is_empty())
 }
 
 pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
@@ -1735,26 +1743,219 @@ pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        for c in report["checks"].as_array().into_iter().flatten() {
-            let mark = match c["ok"] {
-                Value::Bool(true) => "ok",
-                Value::Bool(false) => "FIX",
-                _ => "note",
-            };
-            let detail = c["detail"].as_str().unwrap_or("");
-            let fix = c["fix"].as_str().unwrap_or("");
-            let name = c["name"].as_str().unwrap_or("");
-            if fix.is_empty() || c["ok"] == true {
-                println!("{mark:4} {name}: {detail}");
-            } else {
-                println!("{mark:4} {name}: {detail} ({fix})");
-            }
-        }
+        println!("{}", format_doctor_report(&report));
     }
     if report["ok"] != true {
-        bail!("some lines above need fixing");
+        bail!("doctor found something to fix; next: {}", report["next"].as_str().unwrap_or("see the lines above"));
     }
     Ok(())
+}
+
+fn format_doctor_report(r: &Value) -> String {
+    let mut lines = vec![];
+    for c in r["checks"].as_array().into_iter().flatten() {
+        let mark = match c["ok"] {
+            Value::Bool(true) => "ok",
+            Value::Bool(false) => "FIX",
+            _ => "note",
+        };
+        let (name, detail, fix) = (c["name"].as_str().unwrap_or(""), c["detail"].as_str().unwrap_or(""), c["fix"].as_str().unwrap_or(""));
+        if fix.is_empty() || c["ok"] == true {
+            lines.push(format!("{mark:4} {name}: {detail}"));
+        } else {
+            lines.push(format!("{mark:4} {name}: {detail} ({fix})"));
+        }
+    }
+    let rd = &r["readiness"];
+    let yes = |b: &Value| match b {
+        Value::Bool(true) => "yes",
+        Value::Bool(false) => "no",
+        _ => "unknown",
+    };
+    let model = match rd["model"]["detector"].as_str() {
+        Some(name) => format!("{} ({name} detector)", yes(&rd["model"]["ready"])),
+        None => yes(&rd["model"]["ready"]).to_string(),
+    };
+    let proxy = &rd["proxy"];
+    let proxy = match (proxy["listening"].as_bool(), proxy["version"].as_str()) {
+        (Some(true), Some(v)) => format!("yes (holdback {v} on port {})", r["port"]),
+        (Some(true), None) => format!("yes, but not holdback (port {})", r["port"]),
+        _ => format!("no (port {})", r["port"]),
+    };
+    let names = |key: &str| rd["client"][key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let configured: Vec<String> = names("routed").iter().map(|h| format!("{h}, proxy")).chain(names("hook_mode").iter().map(|h| format!("{h}, hook mode"))).collect();
+    let client = if configured.is_empty() { "no".to_string() } else { format!("yes ({})", configured.join("; ")) };
+    let t = &rd["traffic"];
+    let traffic = match t["observed"] {
+        Value::Bool(_) => format!("{} ({} requests redacted, {} hook events since the proxy started)", yes(&t["observed"]), t["redacted_requests"], t["hook_events"]),
+        _ => "unknown (no running holdback of this version reported it)".to_string(),
+    };
+    lines.push(String::new());
+    lines.push(format!("model ready        {model}"));
+    lines.push(format!("proxy listening    {proxy}"));
+    lines.push(format!("client configured  {client}"));
+    lines.push(format!("traffic observed   {traffic}"));
+    let limits: Vec<&str> = r["limits"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !limits.is_empty() {
+        lines.push("limits:".into());
+        lines.extend(limits.iter().map(|l| format!("    {l}")));
+    }
+    lines.push(format!("next: {}", r["next"].as_str().unwrap_or("")));
+    lines.join("\n")
+}
+
+/// The model the proxy would run: whether it is ready, without downloading anything, and how to fetch it when it is
+/// not downloaded yet.
+struct ModelState {
+    check: Check,
+    name: Option<&'static str>,
+    ready: bool,
+    fetch: Option<String>,
+}
+
+fn model_state(var: impl Fn(&str) -> Option<String>, port: u16) -> ModelState {
+    let model = match crate::models::named(&var("HOLDBACK_DETECTOR").unwrap_or_default()) {
+        Ok(model) => model,
+        Err(e) => {
+            let check = Check::new("detector", Some(false), e.to_string(), "set HOLDBACK_DETECTOR=distilled or privacy-filter");
+            return ModelState { check, name: None, ready: false, fetch: None };
+        }
+    };
+    let state = |check, ready, fetch| ModelState { check, name: Some(model.name), ready, fetch };
+    let cache = model.cache_dir();
+    let fetch = format!(
+        "`holdback serve --port {port}` downloads it once ({}) to {}; set HF_ENDPOINT to download from a Hugging Face mirror",
+        model.size,
+        cache.display()
+    );
+    match var(model.dir_var) {
+        Some(dir) => match model.absent(Path::new(&dir)) {
+            absent if !absent.is_empty() => state(
+                Check::new(
+                    "detector",
+                    Some(false),
+                    format!("{} is {dir}, missing {}", model.dir_var, absent.join(", ")),
+                    format!("point {} at a complete copy, or unset it to use the download", model.dir_var),
+                ),
+                false,
+                None,
+            ),
+            _ if model.pinned(Path::new(&dir)) => {
+                state(Check::new("detector", Some(true), format!("the {} detector is in {dir} (from {}), pinned files verified", model.name, model.dir_var), ""), true, None)
+            }
+            _ => state(
+                Check::new(
+                    "detector",
+                    None,
+                    format!("{} is {dir}, which holds another version of the {} detector than this holdback pins", model.dir_var, model.name),
+                    format!("unset {} to use the pinned model", model.dir_var),
+                ),
+                true,
+                None,
+            ),
+        },
+        None if model.cached() && model.pinned(&cache) => {
+            state(Check::new("detector", Some(true), format!("the {} detector is in {}, pinned files verified", model.name, cache.display()), ""), true, None)
+        }
+        None if model.cached() => state(
+            Check::new(
+                "detector",
+                Some(false),
+                format!("the files in {} do not match the SHA-256 sums this holdback pins", cache.display()),
+                format!("delete {} and download it again: {fetch}", cache.display()),
+            ),
+            false,
+            None,
+        ),
+        None => state(Check::new("detector", None, format!("the {} detector is not downloaded yet", model.name), fetch.clone()), false, Some(fetch)),
+    }
+}
+
+/// What answers on the proxy's port.
+enum Proxy {
+    Down,
+    /// Another program, or one that does not answer as holdback: what holds the port and what to do.
+    Foreign(String),
+    /// A holdback serve of this version or another.
+    Holdback(String),
+}
+
+/// The facts behind the one next step that doctor names.
+struct Facts<'a> {
+    port: u16,
+    model: &'a ModelState,
+    proxy: &'a Proxy,
+    service_installed: bool,
+    clients: &'a Clients,
+    /// The fix of the first other line that needs one.
+    first_fix: Option<&'a str>,
+    /// Requests redacted and hook events answered since the proxy started, from its status with the secret.
+    traffic: Option<u64>,
+}
+
+/// The setup's state and one safe next command or action, the first that applies of: port in use, stale binary,
+/// missing model, missing key, proxy down, another fix, custom gateway, nothing configured, ready.
+fn next_step(f: &Facts) -> (&'static str, String) {
+    let port = f.port;
+    let c = f.clients;
+    let configured: Vec<&str> = c.routed.iter().chain(c.hooked.iter()).copied().fold(vec![], |mut v, h| {
+        if !v.contains(&h) {
+            v.push(h);
+        }
+        v
+    });
+    let listening = matches!(f.proxy, Proxy::Holdback(v) if v == VERSION);
+    if let Proxy::Foreign(why) = f.proxy {
+        return ("port_in_use", why.clone());
+    }
+    if let Proxy::Holdback(v) = f.proxy
+        && v != VERSION
+    {
+        let next = if older(VERSION, v) {
+            format!("holdback serve on port {port} runs {v}, newer than this binary ({VERSION}): update this holdback, or run the newer one's `holdback doctor`")
+        } else if f.service_installed {
+            format!("holdback serve on port {port} runs {v}, this binary is {VERSION}: restart the background service with this binary: `holdback service install --port {port}`")
+        } else {
+            format!("holdback serve on port {port} runs {v}, this binary is {VERSION}: stop it (`kill $(lsof -tiTCP:{port} -sTCP:LISTEN)`), then start this one: `holdback serve --port {port}`")
+        };
+        return ("stale_binary", next);
+    }
+    if matches!(f.proxy, Proxy::Down)
+        && !configured.is_empty()
+        && let Some(fetch) = &f.model.fetch
+    {
+        return ("missing_model", format!("The {} detector is not downloaded yet, and {} need it: {fetch}.", f.model.name.unwrap_or("selected"), configured.join(", ")));
+    }
+    if let Some((harness, key)) = &c.missing_key {
+        let running = if listening { "Proxy running. " } else { "" };
+        return (
+            "missing_key",
+            format!("{running}{} needs an API key for proxy mode: set {key}, or switch it back with `holdback init --undo --harness {harness}`. {REVIEW_ONLY}", if *harness == "codex" { "Codex" } else { harness }),
+        );
+    }
+    if matches!(f.proxy, Proxy::Down) && !c.routed.is_empty() {
+        let start = if f.service_installed {
+            format!("`holdback service install --port {port}` starts the background service again")
+        } else {
+            format!("start it with `holdback serve --port {port}` and keep it open, or with `holdback service install --port {port}` to start it at login")
+        };
+        return ("proxy_down", format!("{} send requests to port {port}, where no proxy runs, so they fail closed: {start}", c.routed.join(", ")));
+    }
+    if let Some(fix) = f.first_fix {
+        return ("needs_fix", fix.to_string());
+    }
+    if configured.is_empty() {
+        if !c.custom.is_empty() {
+            return ("custom_gateway", format!("holdback kept your own gateway ({}) and is not in front of it; {}", c.custom.join("; "), opt_in(port)));
+        }
+        return ("not_configured", "No client sends its requests through holdback yet. Preview the changes with `holdback init --dry-run`, then run `holdback init`".into());
+    }
+    let next = match f.traffic {
+        Some(0) => format!("Start a new session in {}; `holdback status` then counts its requests. A session that was already open keeps its old settings.", configured.join(" or ")),
+        Some(_) => "`holdback status` shows what was replaced; `holdback review --masked` lists the values by shape".into(),
+        None => format!("Start a new session in {}; its first request or hook event starts the proxy if it is not running.", configured.join(" or ")),
+    };
+    ("ready", next)
 }
 
 pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
@@ -1762,66 +1963,18 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
     let exe = std::env::current_exe()?;
     checks.push(Check::new("binary", Some(true), format!("holdback {VERSION} at {}", exe.display()), ""));
 
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("holdback").is_file()));
+    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("holdback").is_file()));
     checks.push(if on_path {
         Check::new("path", Some(true), "the holdback command is on PATH", "")
     } else {
-        Check::new(
-            "path",
-            Some(false),
-            "the holdback command is not on PATH",
-            format!("add {} to PATH in your shell profile", exe.parent().unwrap().display()),
-        )
+        Check::new("path", Some(false), "the holdback command is not on PATH", format!("add {} to PATH in your shell profile", exe.parent().unwrap().display()))
     });
 
     // Claude Code settings env over this shell's env.
     let claude_env = claude_settings_env(env);
-    let var = |k: &str| {
-        claude_env
-            .get(k)
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| std::env::var(k).ok())
-            .filter(|v| !v.is_empty())
-    };
-    match crate::models::named(&var("HOLDBACK_DETECTOR").unwrap_or_default()) {
-        Err(e) => checks.push(Check::new("detector", Some(false), e.to_string(), "set HOLDBACK_DETECTOR=distilled or privacy-filter")),
-        Ok(model) => match var(model.dir_var) {
-            Some(dir) => match model.absent(Path::new(&dir)) {
-                absent if !absent.is_empty() => checks.push(Check::new(
-                    "detector",
-                    Some(false),
-                    format!("{} is {dir}, missing {}", model.dir_var, absent.join(", ")),
-                    format!("point {} at a complete copy, or unset it to use the download", model.dir_var),
-                )),
-                _ if model.pinned(Path::new(&dir)) => checks.push(Check::new(
-                    "detector",
-                    Some(true),
-                    format!("the {} detector is in {dir} (from {})", model.name, model.dir_var),
-                    "",
-                )),
-                _ => checks.push(Check::new(
-                    "detector",
-                    None,
-                    format!("{} is {dir}, which holds another version of the {} detector than this holdback pins", model.dir_var, model.name),
-                    format!("unset {} to use the pinned model", model.dir_var),
-                )),
-            },
-            None if model.cached() => checks.push(Check::new(
-                "detector",
-                Some(true),
-                format!("the {} detector is in {}", model.name, model.cache_dir().display()),
-                "",
-            )),
-            None => checks.push(Check::new(
-                "detector",
-                None,
-                format!("first start downloads the {} detector ({}) to {}", model.name, model.size, model.cache_dir().display()),
-                "",
-            )),
-        },
-    }
+    let var = |k: &str| claude_env.get(k).and_then(Value::as_str).map(String::from).or_else(|| std::env::var(k).ok()).filter(|v| !v.is_empty());
+    let model = model_state(var, port);
+    checks.push(model.check.clone());
     if var("HOLDBACK_DETECTOR").is_none() && var(crate::models::PRIVACY_FILTER.dir_var).is_some() {
         checks.push(Check::new(
             "detector override",
@@ -1831,46 +1984,44 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
         ));
     }
 
-    let (harness_checks, proxy_required) = inspect_harnesses(env, port, &claude_env);
+    let (harness_checks, clients) = inspect_harnesses(env, port, &claude_env);
+    let proxy_required = !clients.routed.is_empty();
+    let svc = crate::service::status(port).await;
 
     let status = crate::ask(port, "status").await;
-    match &status {
-        Some(st) if st["version"] == VERSION => checks.push(Check::new(
+    let proxy = match &status {
+        Some(st) => Proxy::Holdback(st["version"].as_str().unwrap_or("older than 0.1.0").to_string()),
+        None if crate::listening(port).await => Proxy::Foreign(crate::port_taken(port).await),
+        None => Proxy::Down,
+    };
+    match &proxy {
+        Proxy::Holdback(v) if v == VERSION => checks.push(Check::new(
             "proxy",
             Some(true),
-            format!(
-                "running on port {port} with the {} detector",
-                st["detector"].as_str().unwrap_or("?")
-            ),
+            format!("running on port {port} with the {} detector", status.as_ref().and_then(|st| st["detector"].as_str()).unwrap_or("?")),
             "",
         )),
-        Some(st) => checks.push(Check::new(
+        Proxy::Holdback(v) => checks.push(Check::new(
             "proxy",
             Some(false),
-            format!(
-                "running on port {port} as version {}, this binary is {VERSION}",
-                st["version"].as_str().unwrap_or("older than 0.1.0")
-            ),
-            "stop it with `pkill -f \"holdback serve\"` (or `holdback service install`) so the new version starts",
+            format!("running on port {port} as version {v}, this binary is {VERSION}"),
+            if svc.installed { format!("holdback service install --port {port}") } else { format!("kill $(lsof -tiTCP:{port} -sTCP:LISTEN); holdback serve --port {port}") },
         )),
-        None if proxy_required => checks.push(Check::new(
+        Proxy::Foreign(why) => checks.push(Check::new("proxy", Some(false), format!("port {port} is in use by a program that does not answer as holdback"), why.clone())),
+        Proxy::Down if proxy_required => checks.push(Check::new(
             "proxy",
             Some(false),
             format!("no proxy on port {port}, but one or more configured harnesses route through it and will fail closed"),
             format!("holdback service install --port {port}   (or: holdback serve --port {port})"),
         )),
-        None => checks.push(Check::new(
-            "proxy",
-            None,
-            format!("no local proxy on port {port}; a session or `holdback run` starts it"),
-            "",
-        )),
+        Proxy::Down => checks.push(Check::new("proxy", None, format!("no local proxy on port {port}; a session or `holdback run` starts it"), "")),
     }
 
     // Whether the server takes this holdback's secret, from the status with the secret, which also holds the counts
-    // that the vault line shows. A server of another version is left alone: the line above says to restart it.
+    // that the vault and traffic lines show. A server of another version is left alone: the line above says to
+    // restart it.
     let mut counts = None;
-    if status.as_ref().is_some_and(|st| st["version"] == VERSION) {
+    if matches!(&proxy, Proxy::Holdback(v) if v == VERSION) {
         match crate::send(port, "status", None).await {
             Some((r, Some(file))) if r.status().is_success() => {
                 counts = r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -1883,8 +2034,8 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
             None => {}
         }
     }
+    let traffic = counts.as_ref().and_then(|st| Some((st["traffic"]["redacted_requests"].as_u64()?, st["traffic"]["hook_events"].as_u64()?)));
 
-    let svc = crate::service::status(port).await;
     if svc.installed || proxy_required {
         let svc_ok = if svc.active && svc.notes.is_empty() {
             Some(true)
@@ -1893,28 +2044,15 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
         } else {
             None
         };
-        let detail = if svc.notes.is_empty() {
-            format!("{} ({})", svc.status, svc.platform)
-        } else {
-            format!("{} ({}): {}", svc.status, svc.platform, svc.notes.join("; "))
-        };
-        let fix = if svc_ok == Some(true) {
-            String::new()
-        } else {
-            format!("holdback service install --port {port}")
-        };
+        let detail = if svc.notes.is_empty() { format!("{} ({})", svc.status, svc.platform) } else { format!("{} ({}): {}", svc.status, svc.platform, svc.notes.join("; ")) };
+        let fix = if svc_ok == Some(true) { String::new() } else { format!("holdback service install --port {port}") };
         checks.push(Check::new("service", svc_ok, detail, fix));
     }
 
     // Every holdback that can answer for this machine, against the version of the running server: a hook older
     // than the server has its tool calls denied.
     let server = status.as_ref().and_then(|st| st["version"].as_str());
-    let found = installed_binaries(
-        std::env::var_os("PATH").as_deref(),
-        &hook_fallbacks(&home_dir()),
-        env.detected().contains(&"claude"),
-        crate::service::installed(port).and_then(|s| s.exe),
-    );
+    let found = installed_binaries(std::env::var_os("PATH").as_deref(), &hook_fallbacks(&home_dir()), env.detected().contains(&"claude"), crate::service::installed(port).and_then(|s| s.exe));
     checks.extend(binary_checks(found, server.unwrap_or(VERSION), server.map(|_| port)).await);
 
     checks.extend(harness_checks);
@@ -1923,19 +2061,39 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
     checks.extend(vault_checks(&saved(crate::store_file()), &saved(crate::lists_file()), counts.as_ref()));
 
     let ok = checks.iter().all(|c| c.ok != Some(false));
-    let next_actions: Vec<String> = checks
-        .iter()
-        .filter(|c| c.ok != Some(true) && !c.fix.is_empty())
-        .map(|c| c.fix.clone())
-        .collect();
+    let next_actions: Vec<String> = checks.iter().filter(|c| c.ok != Some(true) && !c.fix.is_empty()).map(|c| c.fix.clone()).collect();
+    let (state, next) = next_step(&Facts {
+        port,
+        model: &model,
+        proxy: &proxy,
+        service_installed: svc.installed,
+        clients: &clients,
+        first_fix: checks.iter().find(|c| c.ok == Some(false) && !c.fix.is_empty()).map(|c| c.fix.as_str()),
+        traffic: traffic.map(|(r, h)| r + h),
+    });
+    let (version, listening) = match &proxy {
+        Proxy::Holdback(v) => (Some(v.as_str()), true),
+        Proxy::Foreign(_) => (None, true),
+        Proxy::Down => (None, false),
+    };
+    let readiness = json!({
+        "model": {"ready": model.ready, "detector": model.name},
+        "proxy": {"listening": listening, "holdback": version.is_some(), "version": version, "current": version == Some(VERSION)},
+        "client": {"configured": !clients.routed.is_empty() || !clients.hooked.is_empty(), "routed": clients.routed, "hook_mode": clients.hooked, "custom_gateway": clients.custom},
+        "traffic": {"observed": traffic.map(|(r, h)| r + h > 0), "redacted_requests": traffic.map(|t| t.0), "hook_events": traffic.map(|t| t.1)},
+    });
 
     Ok(json!({
         "ok": ok,
         "version": VERSION,
         "binary": exe.display().to_string(),
         "port": port,
+        "state": state,
+        "next": next,
+        "readiness": readiness,
         "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
         "next_actions": next_actions,
+        "limits": limits(&env.detected()),
     }))
 }
 
@@ -2234,8 +2392,8 @@ mod tests {
         env.set_vars.insert(CODEX_KEY_ENV.into());
         assert_eq!(init_codex(&env, 18787, false).unwrap().status, "added");
         env.set_vars.clear();
-        let (checks, proxy_required) = inspect_harnesses(&env, 18787, &serde_json::Map::new());
-        assert!(proxy_required);
+        let (checks, clients) = inspect_harnesses(&env, 18787, &serde_json::Map::new());
+        assert!(!clients.routed.is_empty());
         assert!(checks.iter().any(|c| c.name == "harness codex" && c.ok == Some(false) && c.detail.contains(CODEX_KEY_ENV)));
 
         std::fs::remove_dir_all(root).ok();
@@ -2442,8 +2600,8 @@ mod tests {
 
         // Configure dsh to point to dead port 19999 -> inspect_harnesses must require proxy
         let _ = init_dsh(&env, 19999, false).unwrap();
-        let (checks, proxy_required) = inspect_harnesses(&env, 19999, &serde_json::Map::new());
-        assert!(proxy_required);
+        let (checks, clients) = inspect_harnesses(&env, 19999, &serde_json::Map::new());
+        assert!(!clients.routed.is_empty());
         assert!(checks.iter().any(|c| c.name == "harness dsh" && c.ok == Some(true)));
         assert!(checks.iter().any(|c| c.name == "harness antigravity" && c.ok.is_none()));
 
