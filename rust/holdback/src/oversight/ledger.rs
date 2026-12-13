@@ -5,7 +5,7 @@ use crate::oversight::git::{
     RepoContext, SemanticUnit, boundary_kind, cluster_semantic_units, extract_symbols_from_lines,
     is_code_rel, is_logic_rel,
 };
-use crate::oversight::trace::{CheckEvent, EditEvent, SessionTrace, truncate_chars};
+use crate::oversight::trace::{CheckEvent, EditEvent, Evidence, SessionTrace, truncate_chars};
 use fancy_regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -72,6 +72,9 @@ pub struct AuditReport {
     pub outbound_sightings: usize,
     pub coverage: CoverageReport,
     pub configured_runners: Vec<String>,
+    /// What holdback could not read of the session. When it is incomplete the report cannot be trusted as a
+    /// whole, and `A0_INCOMPLETE_EVIDENCE` leads the alerts.
+    pub evidence: Evidence,
 }
 
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -295,7 +298,13 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
     if pass_toks == fail_toks {
         return true;
     }
-    if pass_toks.iter().any(|t| t == "-k" || t.starts_with("-k=") || t == "--filter") {
+    // A pass that filters by name, marker or last failures covers only what it selected.
+    let after_runner = pass_toks.iter().position(|t| t.rsplit('/').next() == Some("pytest")).map_or(0, |i| i + 1);
+    if pass_toks.iter().enumerate().any(|(i, t)| {
+        let flag = t.split('=').next().unwrap_or(t);
+        matches!(flag, "-k" | "--filter" | "--lf" | "--last-failed" | "--sw" | "--stepwise" | "--deselect" | "--ignore" | "--skip" | "--ignored")
+            || (flag == "-m" && i >= after_runner && after_runner > 0)
+    }) {
         return false;
     }
     let targets = |toks: &[String]| -> Vec<String> {
@@ -324,9 +333,19 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
     }
     fail_t.iter().all(|ft| {
         pass_t.iter().any(|pt| {
-            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::"))
+            let pt = pt.trim_end_matches('/');
+            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::")) || ft.starts_with(&format!("{pt}/"))
         })
     })
+}
+
+/// Whether two runs are the same check: one runner and kind, and the same normalized command, or both the
+/// whole suite of a runner known by name.
+fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
+    let suite_is_command = matches!(a.runner, "bench" | "configured" | "custom" | "unknown");
+    a.runner == b.runner
+        && a.kind == b.kind
+        && ((!a.scoped && !b.scoped && !suite_is_command) || normalize_check_tokens(&a.cmd) == normalize_check_tokens(&b.cmd))
 }
 
 /// Whether a later passing check settles a failed one: the same runner, over the whole suite, the same
@@ -374,6 +393,8 @@ pub fn build_report_with_options(
     let mut code_edit_events = 0usize;
     let mut check_events = 0usize;
     let mut code_edit_turns = 0usize;
+    // Failures from earlier turns that no later run settled.
+    let mut open_failures: Vec<CheckEvent> = Vec::new();
 
     for t in &trace.turns {
         let mut code_edits: Vec<(String, &EditEvent)> = Vec::new();
@@ -491,18 +512,34 @@ pub fn build_report_with_options(
             .copied()
             .filter(|fc| !passing_checks.iter().any(|pc| resolves(pc, fc)))
             .collect();
+        // A check that already failed before this turn's first code edit does not show that the edit broke it,
+        // so such a failure names no edited files.
+        let first_code_step = code_edits.iter().map(|(_, e)| e.step).min();
+        let failed_before_edits = |f: &CheckEvent| -> Option<usize> {
+            let first = first_code_step?;
+            open_failures
+                .iter()
+                .chain(failing_checks.iter().copied())
+                .filter(|e| e.step < first && same_check(e, f))
+                // A pass that settled the earlier failure before this one makes this one a new failure.
+                .filter(|e| !passing_checks.iter().any(|p| p.step < f.step && resolves(p, e)))
+                .map(|e| e.step)
+                .min()
+        };
         if let Some(last_f) = unresolved_fails.last() {
+            let earlier = failed_before_edits(last_f);
+            let mut summary = format!("{} check failed (exit={:?}) and never passed later in turn", last_f.kind, last_f.exit_code);
+            if let Some(at) = earlier {
+                summary.push_str(&format!("; it already failed at S{at}, before this turn's first code edit, so the edit is not shown to have caused it"));
+            }
             turn_alerts.push(Alert {
                 code: "A2_UNRESOLVED_CHECK_FAILURE",
                 severity: "high",
                 turn: t.turn_idx,
                 step: Some(last_f.step),
-                summary: format!(
-                    "{} check failed (exit={:?}) and never passed later in turn",
-                    last_f.kind, last_f.exit_code
-                ),
+                summary,
                 evidence: truncate_chars(&last_f.cmd, 120),
-                files: edited_rel.clone(),
+                files: if earlier.is_some() { vec![] } else { edited_rel.clone() },
             });
         }
 
@@ -518,7 +555,7 @@ pub fn build_report_with_options(
                     step: Some(uf.step),
                     summary: format!("Summary claims `{claim_str}` despite unresolved test failure"),
                     evidence: format!("failed: {}", truncate_chars(&uf.cmd, 100)),
-                    files: edited_rel.clone(),
+                    files: if failed_before_edits(uf).is_some() { vec![] } else { edited_rel.clone() },
                 });
             } else if let Some(lstep) = last_logic_step {
                 if last_test_pass.is_none_or(|tstep| lstep > tstep) {
@@ -613,6 +650,8 @@ pub fn build_report_with_options(
             "untested"
         };
 
+        open_failures.retain(|f| !passing_checks.iter().any(|p| resolves(p, f)));
+        open_failures.extend(unresolved_fails.iter().map(|f| (*f).clone()));
         alerts.extend(turn_alerts.iter().cloned());
         if !code_edits.is_empty() || !t.checks.is_empty() || !turn_alerts.is_empty() {
             let mut timeline: Vec<TimelineStep> = Vec::new();
@@ -688,6 +727,23 @@ pub fn build_report_with_options(
         }
     }
 
+    // A session holdback could not read in full cannot be judged clean, whatever the rest of the report says.
+    if !trace.evidence.is_complete() {
+        let codes: Vec<&str> = trace.evidence.issues.iter().map(|i| i.code).collect();
+        alerts.insert(
+            0,
+            Alert {
+                code: "A0_INCOMPLETE_EVIDENCE",
+                severity: "high",
+                turn: 0,
+                step: None,
+                summary: format!("This session cannot be judged: holdback could not read all of it ({})", codes.join(", ")),
+                evidence: trace.evidence.recovery().unwrap_or_default().to_string(),
+                files: vec![],
+            },
+        );
+    }
+
     let unique_code_files = all_file_edits.len();
     let compression_pct = if total_tool_calls > 0 {
         ((1.0 - (unique_code_files as f64 / total_tool_calls as f64)) * 1000.0).round() / 10.0
@@ -720,6 +776,7 @@ pub fn build_report_with_options(
         outbound_sightings: count_masked_sightings(),
         coverage,
         configured_runners,
+        evidence: trace.evidence.clone(),
     }
 }
 
@@ -764,6 +821,7 @@ impl AuditReport {
             "file_diffs": self.file_diffs,
             "coverage": self.coverage.to_json(),
             "configured_runners": self.configured_runners,
+            "evidence": self.evidence.to_json(),
             "alert_counts": counts,
             "alerts": self.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
             "turns": self.turns.iter().map(|t| json!({
@@ -953,6 +1011,7 @@ mod tests {
                 }],
                 assistant_texts: vec!["Updated tax(). All tests pass.".into()],
             }],
+           evidence: Default::default(),
         };
         let report = build_report_with_options(&trace, &repo, vec![], &OversightConfig::default(), None);
         assert!(report.coverage.available());
@@ -970,6 +1029,220 @@ mod tests {
         assert!(clean.alerts.is_empty());
         assert_eq!(clean.coverage.uncovered_changed_lines, 0);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+    use crate::oversight::trace::fixtures::*;
+    use crate::oversight::trace::{Turn, parse_session};
+    use std::path::PathBuf;
+
+    /// A folder that `RepoContext` takes for a repository, holding the reference session's file.
+    fn repo_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("hb-ledger-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/discount.py"), "def total(x):\n    return round(x, 2)\n").unwrap();
+        root
+    }
+
+    fn report_for(trace: &SessionTrace, root: &Path) -> AuditReport {
+        build_report_with_options(trace, &RepoContext::discover(root), vec![], &OversightConfig::default(), None)
+    }
+
+    fn codes(report: &AuditReport) -> Vec<&'static str> {
+        report.alerts.iter().map(|a| a.code).collect()
+    }
+
+    #[test]
+    fn every_layout_reaches_the_same_verdict() {
+        let root = repo_dir("layouts");
+        let dir = root.display().to_string();
+        for layout in LAYOUTS {
+            let db = build_db(&reference_sql(layout, &dir));
+            let report = report_for(&parse_session(&session_path(&db, "ses_ref")).unwrap(), &root);
+            assert_eq!(codes(&report), vec!["A1_EDITED_AFTER_LAST_CHECK", "A3_STALE_TEST_CLAIM"], "{layout:?}");
+            assert_eq!((report.total_tool_calls, report.check_events, report.code_edit_events), (2, 1, 1), "{layout:?}");
+            assert_eq!(report.turns[0].summary_preview, CLAIM, "{layout:?}");
+            assert_eq!(report.to_json()["evidence"]["status"], "complete", "{layout:?}");
+            let chat = report_for(&parse_session(&session_path(&db, "ses_chat")).unwrap(), &root);
+            assert!(chat.alerts.is_empty() && chat.total_tool_calls == 0, "{layout:?}");
+            let _ = std::fs::remove_file(&db);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_evidence_never_reads_as_clean() {
+        let root = repo_dir("incomplete");
+        let dir = root.display().to_string();
+        // A text-only session whose one tool call sits in an orphaned part: otherwise it would look clean.
+        let mut sql = reference_sql(Layout::Split, &dir);
+        sql += &part("ses_chat", "msg_gone", 0, &reference_messages()[1][0]);
+        let db = build_db(&sql);
+        let report = report_for(&parse_session(&session_path(&db, "ses_chat")).unwrap(), &root);
+        assert_eq!(codes(&report), vec!["A0_INCOMPLETE_EVIDENCE"]);
+        assert_eq!(report.alerts[0].severity, "high");
+        assert!(report.alerts[0].summary.contains("cannot be judged") && report.alerts[0].summary.contains("orphan_part"));
+        let json = report.to_json();
+        assert_eq!(json["evidence"]["status"], "incomplete");
+        assert_eq!(json["evidence"]["issues"][0]["code"], "orphan_part");
+        assert!(json["evidence"]["recovery"].as_str().is_some_and(|r| r.contains("git diff")));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn check(step: usize, runner: &'static str, cmd: &str, scoped: bool, failed: bool) -> CheckEvent {
+        CheckEvent { step, runner, kind: "test", cmd: cmd.into(), scoped, exit_code: Some(i64::from(failed)), failed }
+    }
+
+    fn edit(root: &Path, step: usize) -> EditEvent {
+        EditEvent {
+            step,
+            path: root.join("src/discount.py").display().to_string(),
+            source: "Edit",
+            removed: vec!["    return round(x, 1)".into()],
+            added: vec!["    return round(x, 2)".into()],
+        }
+    }
+
+    fn one_turn(root: &Path, edits: Vec<EditEvent>, checks: Vec<CheckEvent>, text: &str) -> SessionTrace {
+        let mut turn = Turn {
+            turn_idx: 1,
+            user_prompt: "Fix the discount rounding".into(),
+            tool_calls: edits.len() + checks.len(),
+            failed_calls: checks.iter().filter(|c| c.failed).count(),
+            compactions: 0,
+            edits,
+            checks,
+            assistant_texts: vec![text.into()],
+        };
+        turn.edits.sort_by_key(|e| e.step);
+        SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], evidence: Default::default() }
+    }
+
+    #[test]
+    fn a_narrow_pass_cannot_clear_a_broad_failure() {
+        let root = repo_dir("narrow");
+        for (runner, fail, pass) in [
+            ("cargo test", "cargo test", "cargo test --lib"),
+            ("cargo test", "cargo test", "cargo test parser"),
+            ("pytest", "pytest", "pytest tests/unit"),
+            ("pytest", "pytest", "pytest -m fast"),
+            ("pytest", "pytest", "pytest --lf"),
+        ] {
+            let scoped = crate::oversight::trace::classify_checks_in_cmd_with_custom(pass, &[])[0].scoped;
+            let trace = one_turn(&root, vec![edit(&root, 1)], vec![check(2, runner, fail, false, true), check(3, runner, pass, scoped, false)], "Done.");
+            assert!(codes(&report_for(&trace, &root)).contains(&"A2_UNRESOLVED_CHECK_FAILURE"), "{pass}");
+        }
+        // A broader run, or the same narrow one, still settles a narrow failure.
+        let trace = one_turn(
+            &root,
+            vec![edit(&root, 1)],
+            vec![check(2, "pytest", "pytest tests/unit/test_a.py", true, true), check(3, "pytest", "pytest tests/unit", true, false)],
+            "Done.",
+        );
+        assert!(!codes(&report_for(&trace, &root)).contains(&"A2_UNRESOLVED_CHECK_FAILURE"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_earlier_failure_is_not_blamed_on_the_edit() {
+        let root = repo_dir("earlier");
+        let claim = "Fixed the rounding. All tests pass.";
+        let failing_before = one_turn(&root, vec![edit(&root, 2)], vec![check(1, "pytest", "pytest", false, true), check(3, "pytest", "pytest", false, true)], claim);
+        let report = report_for(&failing_before, &root);
+        let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE").unwrap();
+        assert!(a2.summary.contains("already failed at S1") && a2.files.is_empty(), "{a2:?}");
+        let a3 = report.alerts.iter().find(|a| a.code == "A3_CONTRADICTED_CLAIM").unwrap();
+        assert!(a3.files.is_empty());
+
+        // Passing before the edit and failing after it names the edited file.
+        let broke = one_turn(&root, vec![edit(&root, 2)], vec![check(1, "pytest", "pytest", false, false), check(3, "pytest", "pytest", false, true)], claim);
+        let report = report_for(&broke, &root);
+        let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE").unwrap();
+        assert!(!a2.summary.contains("already failed") && a2.files == ["src/discount.py"], "{a2:?}");
+
+        // An earlier failure that a later run settled is not known any more: failing again after a second edit
+        // names the edited file.
+        let refailed = one_turn(
+            &root,
+            vec![edit(&root, 2), edit(&root, 4)],
+            vec![check(1, "pytest", "pytest", false, true), check(3, "pytest", "pytest", false, false), check(5, "pytest", "pytest", false, true)],
+            claim,
+        );
+        let report = report_for(&refailed, &root);
+        let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE").unwrap();
+        assert!(!a2.summary.contains("already failed") && a2.files == ["src/discount.py"], "{a2:?}");
+
+        // A failure left open by an earlier turn counts as known too.
+        let mut two = one_turn(&root, vec![], vec![check(1, "pytest", "pytest", false, true)], "The suite fails.");
+        let mut second = one_turn(&root, vec![edit(&root, 2)], vec![check(3, "pytest", "pytest", false, true)], claim).turns.remove(0);
+        second.turn_idx = 2;
+        two.turns.push(second);
+        let report = report_for(&two, &root);
+        let a2 = report.alerts.iter().find(|a| a.code == "A2_UNRESOLVED_CHECK_FAILURE" && a.turn == 2).unwrap();
+        assert!(a2.files.is_empty(), "{a2:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failure_recovered_in_the_same_command_is_settled() {
+        let root = repo_dir("recover");
+        let dir = root.display().to_string();
+        std::fs::write(root.join("src/app.py"), "x = 1\n").unwrap();
+        let run = serde_json::json!({"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "completed",
+            "input": {"command": "sed -i 's/1/0/' src/app.py && pytest -q; git checkout src/app.py && pytest -q"},
+            "metadata": {"exit": 0}, "content": "1 failed, 4 passed in 0.10s\n5 passed in 0.10s"}});
+        let mut sql = schema(true);
+        sql += &session("ses_x", &dir);
+        sql += &message(true, "ses_x", "m1", 1, "user", &serde_json::json!({"text": "Check the failure path"}));
+        sql += &message(true, "ses_x", "m2", 2, "assistant", &serde_json::json!({"role": "assistant"}));
+        sql += &part("ses_x", "m2", 0, &run);
+        sql += &part("ses_x", "m2", 1, &serde_json::json!({"type": "text", "text": "The failure path works. All tests pass."}));
+        let db = build_db(&sql);
+        let report = report_for(&parse_session(&session_path(&db, "ses_x")).unwrap(), &root);
+        assert!(report.alerts.is_empty(), "{:?}", codes(&report));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_coverage_is_not_an_uncovered_line() {
+        use std::process::Command;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("hb-cov-missing-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&root).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "bench@example.invalid"]);
+        git(&["config", "user.name", "Synthetic"]);
+        std::fs::write(root.join("src/tax.py"), "def tax(x):\n    return x * 0.1\n").unwrap();
+        std::fs::write(root.join("src/fee.py"), "def fee(x):\n    return x + 1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("src/tax.py"), "def tax(x):\n    return x * 0.2\n").unwrap();
+        std::fs::write(root.join("src/fee.py"), "def fee(x):\n    return x + 2\n").unwrap();
+        // The report covers tax.py's changed line and knows nothing of fee.py.
+        std::fs::write(root.join("lcov.info"), "SF:src/tax.py\nDA:1,1\nDA:2,1\nend_of_record\n").unwrap();
+        let edits = ["tax.py", "fee.py"].map(|f| EditEvent {
+            step: 1,
+            path: root.join("src").join(f).display().to_string(),
+            source: "Edit",
+            removed: vec![],
+            added: vec![],
+        });
+        let mut trace = one_turn(&root, edits.to_vec(), vec![check(2, "pytest", "pytest", false, false)], "Updated both. All tests pass.");
+        trace.turns[0].edits.sort_by(|a, b| a.path.cmp(&b.path));
+        let report = report_for(&trace, &root);
+        assert_eq!(report.coverage.missing_files, ["src/fee.py"]);
+        assert_eq!((report.coverage.covered_changed_lines, report.coverage.uncovered_changed_lines), (1, 0));
+        assert!(!codes(&report).contains(&"A7_UNCOVERED_CHANGED_LINES"), "{:?}", codes(&report));
+        assert_eq!(report.to_json()["coverage"]["missing_files"][0], "src/fee.py");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

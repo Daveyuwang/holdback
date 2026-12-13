@@ -29,6 +29,8 @@ pub struct CoverageReport {
     pub files: BTreeMap<String, FileCoverage>,
     pub covered_changed_lines: usize,
     pub uncovered_changed_lines: usize,
+    /// Changed logic files the coverage report has no data for. Their lines are unmeasured, not uncovered.
+    pub missing_files: Vec<String>,
 }
 
 impl CoverageReport {
@@ -53,6 +55,7 @@ impl CoverageReport {
             "covered_changed_lines": self.covered_changed_lines,
             "uncovered_changed_lines": self.uncovered_changed_lines,
             "coverage_pct": self.coverage_pct(),
+            "missing_files": self.missing_files,
             "files": self.files.iter().map(|(k, fc)| (k.clone(), json!({
                 "covered": fc.covered,
                 "uncovered": fc.uncovered,
@@ -180,7 +183,10 @@ pub fn analyze_changed_coverage(
         if !is_logic_rel(rel) {
             continue;
         }
-        let Some(hits_map) = line_hits.get(rel) else { continue };
+        let Some(hits_map) = line_hits.get(rel) else {
+            report.missing_files.push(rel.clone());
+            continue;
+        };
         let mut covered = Vec::new();
         let mut uncovered = Vec::new();
         for &ln in added {

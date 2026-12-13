@@ -49,6 +49,156 @@ pub struct SessionTrace {
     pub harness: &'static str,
     pub cwd: String,
     pub turns: Vec<Turn>,
+    /// What holdback could not read. A review of a session with any issue cannot be trusted as complete.
+    pub evidence: Evidence,
+}
+
+/// The records of a session holdback could not read, or could not read unambiguously.
+#[derive(Debug, Clone, Default)]
+pub struct Evidence {
+    pub issues: Vec<EvidenceIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceIssue {
+    /// A stable name, such as `orphan_part`.
+    pub code: &'static str,
+    /// Counts and positions only, never the text of a record.
+    pub detail: String,
+}
+
+/// What to do when a session cannot be judged.
+pub const INCOMPLETE_RECOVERY: &str = "Do not rely on this review: run the project's checks on the current code and read `git diff` before accepting the change.";
+
+impl Evidence {
+    pub fn is_complete(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// `complete` or `incomplete`. A session holdback cannot read at all is an error, `UnreadableSession`.
+    pub fn status(&self) -> &'static str {
+        if self.is_complete() { "complete" } else { "incomplete" }
+    }
+
+    pub fn recovery(&self) -> Option<&'static str> {
+        (!self.is_complete()).then_some(INCOMPLETE_RECOVERY)
+    }
+
+    fn flag(&mut self, code: &'static str, detail: String) {
+        self.issues.push(EvidenceIssue { code, detail });
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "status": self.status(),
+            "issues": self.issues.iter().map(|i| serde_json::json!({"code": i.code, "detail": i.detail})).collect::<Vec<_>>(),
+            "recovery": self.recovery(),
+        })
+    }
+}
+
+/// A session holdback cannot read at all: a missing transcript or database, an unknown session, or a
+/// database sqlite3 cannot open. The audit then fails instead of showing a report.
+#[derive(Debug)]
+pub struct UnreadableSession {
+    pub code: &'static str,
+    /// Paths, ids and counts only, never the text of a record.
+    pub detail: String,
+}
+
+impl UnreadableSession {
+    fn error(code: &'static str, detail: String) -> anyhow::Error {
+        anyhow::Error::new(Self { code, detail })
+    }
+
+    pub fn recovery(&self) -> &'static str {
+        match self.code {
+            "missing_database" => "Pass --session DB#SESSION_ID with an existing OpenCode database, or pick a session that `holdback watch` lists.",
+            "session_not_found" => "Pick a session that `holdback watch` lists, or check the session id after `#`.",
+            "missing_transcript" => "Pass --session with an existing transcript, or pick a session that `holdback watch` lists.",
+            _ => "Check that sqlite3 is installed and the database opens, then run `holdback audit` again. Until then, run the project's checks and read `git diff` yourself.",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "status": "unreadable",
+            "issues": [{"code": self.code, "detail": self.detail}],
+            "recovery": self.recovery(),
+        })
+    }
+}
+
+impl std::fmt::Display for UnreadableSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; this session cannot be judged. {}", self.detail, self.recovery())
+    }
+}
+
+impl std::error::Error for UnreadableSession {}
+
+/// The records of a JSONL transcript in order. A line that is not JSON is counted, except a last line without
+/// its newline, which the agent may still be writing.
+struct JsonlRecords {
+    reader: BufReader<File>,
+    buf: Vec<u8>,
+    malformed: usize,
+    read_failed: bool,
+}
+
+impl JsonlRecords {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|e| {
+            let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
+            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", path.display()))
+        })?;
+        Ok(Self { reader: BufReader::new(file), buf: Vec::new(), malformed: 0, read_failed: false })
+    }
+
+    fn finish(self, evidence: &mut Evidence) {
+        if self.malformed > 0 {
+            evidence.flag("malformed_record", format!("{} transcript line(s) are not valid JSON", self.malformed));
+        }
+        if self.read_failed {
+            evidence.flag("read_error", "reading the transcript stopped with an I/O error".into());
+        }
+    }
+}
+
+impl Iterator for JsonlRecords {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Value> {
+        loop {
+            self.buf.clear();
+            match self.reader.read_until(b'\n', &mut self.buf) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    let ended = self.buf.ends_with(b"\n");
+                    let line = self.buf.trim_ascii();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_slice::<Value>(line) {
+                        Ok(v) => return Some(v),
+                        Err(_) if ended => self.malformed += 1,
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {
+                    self.read_failed = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Issues every harness shares: a session from which no turn was read cannot show that nothing happened.
+fn check_turns_read(turns: &[Turn], evidence: &mut Evidence) {
+    if turns.is_empty() {
+        evidence.flag("empty_session", "no user prompt or agent message was read from this session".into());
+    }
 }
 
 struct CheckRule {
@@ -126,6 +276,8 @@ pub struct CheckHit {
     /// Whether the command's exit status is the runner's own. It is not when the runner's output is piped on,
     /// it runs in the background, or a later `;`, newline or `||` can replace its status.
     pub exit_reliable: bool,
+    /// The index of its simple command among the command's segments, as `split_shell` cuts them.
+    pub seg: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -298,7 +450,6 @@ pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) ->
         }
     }
     let mut found = Vec::new();
-    let mut seen: HashSet<(&'static str, String)> = HashSet::new();
     for (idx, seg) in segs.iter().enumerate() {
         let start = seg.text.len() - seg.text.trim_start_matches(|c: char| c.is_whitespace() || c == '(').len();
         let text = seg.text[start..].trim_end();
@@ -355,17 +506,16 @@ pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) ->
                     || s_unittest.is_match(text).unwrap_or(false)
                     || s_cargo.is_match(text).unwrap_or(false)
                     || s_js.is_match(text).unwrap_or(false)
-                    || s_go.is_match(text).unwrap_or(false));
-            let seg_short = truncate_chars(text, 180);
-            if seen.insert((rule.kind, seg_short.clone())) {
-                found.push(CheckHit {
-                    kind: rule.kind,
-                    runner: rule.runner,
-                    scoped,
-                    cmd: seg_short,
-                    exit_reliable,
-                });
-            }
+                    || s_go.is_match(text).unwrap_or(false)
+                    || selects_part_of_suite(rule.runner, masked));
+            found.push(CheckHit {
+                kind: rule.kind,
+                runner: rule.runner,
+                scoped,
+                cmd: truncate_chars(text, 180),
+                exit_reliable,
+                seg: idx,
+            });
             break;
         }
         if !matched_builtin {
@@ -394,21 +544,112 @@ pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) ->
                     exit_reliable = !later.background;
                     link = later.sep_after;
                 }
-                let seg_short = truncate_chars(text, 180);
-                if seen.insert((rule.kind, seg_short.clone())) {
-                    found.push(CheckHit {
-                        kind: rule.kind,
-                        runner: "configured",
-                        scoped: false,
-                        cmd: seg_short,
-                        exit_reliable,
-                    });
-                }
+                found.push(CheckHit {
+                    kind: rule.kind,
+                    runner: "configured",
+                    scoped: false,
+                    cmd: truncate_chars(text, 180),
+                    exit_reliable,
+                    seg: idx,
+                });
                 break;
             }
         }
     }
     found
+}
+
+/// Whether a cargo test, pytest or go test run selects part of the suite through its arguments: a target such
+/// as `--lib`, a name filter, a marker, `--lf`, or a package other than `./...`. A pass of part of the suite
+/// cannot settle a failure of the whole. `masked` has its quoted strings blanked out.
+fn selects_part_of_suite(runner: &str, masked: &str) -> bool {
+    // The runner's own arguments end at a pipe or a redirection, with the redirected descriptor (`2>&1`).
+    let cut = masked.find(['|', '>']).unwrap_or(masked.len());
+    let mut args = &masked[..cut];
+    if masked[cut..].starts_with('>') {
+        args = args.trim_end_matches(|c: char| c.is_ascii_digit() || c == '&');
+    }
+    let toks: Vec<&str> = args.split_whitespace().collect();
+    let after = |name: &str| toks.iter().position(|t| t.rsplit('/').next() == Some(name)).map(|i| &toks[i + 1..]);
+    match runner {
+        "cargo test" => {
+            let Some(rest) = after("cargo") else { return false };
+            let rest = rest.iter().skip_while(|t| t.starts_with('+')).skip(1);
+            let (mut harness, mut skip) = (false, false);
+            for &t in rest {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                if harness {
+                    match t {
+                        "--ignored" | "--skip" | "--exact" => return true,
+                        "--test-threads" | "--format" | "--color" | "-Z" | "--logfile" => skip = true,
+                        _ if t.starts_with('-') => {}
+                        _ => return true,
+                    }
+                    continue;
+                }
+                match t {
+                    "--" => harness = true,
+                    "--lib" | "--bin" | "--bins" | "--doc" | "--test" | "--example" | "--examples" | "--bench" | "--benches" => return true,
+                    "-p" | "--package" | "--features" | "-F" | "--manifest-path" | "--target" | "--target-dir" | "--profile"
+                    | "-j" | "--jobs" | "--color" | "--message-format" | "--config" | "-Z" | "--exclude" => skip = true,
+                    _ if t.starts_with('-') => {}
+                    // A name filter.
+                    _ => return true,
+                }
+            }
+            false
+        }
+        "pytest" => {
+            let Some(rest) = after("pytest").or_else(|| after("py.test")) else { return false };
+            let mut skip = false;
+            for &t in rest {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                let flag = t.split('=').next().unwrap_or(t);
+                match flag {
+                    "-k" | "-m" | "--lf" | "--last-failed" | "--sw" | "--stepwise" | "--deselect" | "--ignore" | "--ignore-glob" => return true,
+                    "-p" | "-c" | "-o" | "-n" | "-W" | "-r" | "--rootdir" | "--maxfail" | "--tb" | "--dist" | "--junitxml" | "--junit-xml"
+                    | "--cov" | "--cov-report" | "--cov-config" | "--durations" | "--log-level" | "--basetemp" | "--import-mode"
+                    | "--capture" | "--confcutdir" | "--color" | "--timeout" | "--count" | "--reruns" => skip = !t.contains('='),
+                    _ if t.starts_with("-k") || t.starts_with("-m") => return true,
+                    _ if t.starts_with('-') => {}
+                    // A test path. The conventional root test folder is the whole suite.
+                    _ => {
+                        if !matches!(t.trim_end_matches('/'), "tests" | "test" | ".") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "go test" => {
+            let Some(rest) = after("go") else { return false };
+            let mut skip = false;
+            for &t in rest.iter().skip(1) {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                let flag = t.split('=').next().unwrap_or(t).trim_start_matches('-');
+                match flag {
+                    "run" | "skip" => return true,
+                    "count" | "timeout" | "tags" | "p" | "parallel" | "coverprofile" | "covermode" | "coverpkg" | "bench" | "benchtime"
+                    | "cpu" | "o" | "exec" | "shuffle" => skip = !t.contains('='),
+                    _ if t.starts_with('-') => {}
+                    _ => {
+                        if t != "./..." {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// The separator that joins two commands across an empty one: `||` over `;` over `&&`.
@@ -438,15 +679,19 @@ fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool
     }
 }
 
-/// A shell can run several pytest commands in order and return a single output buffer.
+/// A shell can run several pytest commands in order and return a single output buffer. Each pytest run then
+/// owns one summary line, in order, when every run printed one; other commands between them print none.
 fn ordered_pytest_summaries<'a>(cmd: &str, hits: &[CheckHit], output: &'a str) -> Option<Vec<&'a str>> {
     if hits.len() < 2 || hits.iter().any(|h| h.runner != "pytest") {
         return None;
     }
-    let segments: Vec<_> = split_shell(cmd).into_iter().filter(|s| !s.text.trim().is_empty()).collect();
-    if segments.len() != hits.len() || segments.iter().zip(hits).any(|(seg, hit)| {
-        seg.background || !matches!(seg.sep_after, Some(Sep::Seq) | None) || seg.text.trim() != hit.cmd
-            || seg.pipes.iter().any(|p| seg.masked[p + 1..].split_whitespace().next() != Some("tail"))
+    let segments = split_shell(&strip_heredocs(cmd));
+    if hits.iter().any(|hit| {
+        segments.get(hit.seg).is_none_or(|seg| {
+            seg.background
+                || !matches!(seg.sep_after, Some(Sep::Seq) | None)
+                || seg.pipes.iter().any(|p| seg.masked[p + 1..].split_whitespace().next() != Some("tail"))
+        })
     }) {
         return None;
     }
@@ -460,8 +705,8 @@ fn ordered_pytest_summaries<'a>(cmd: &str, hits: &[CheckHit], output: &'a str) -
     Some(lines)
 }
 
-/// Record the checks a command ran, leaving out those whose result is unknown. Returns how many runners
-/// the command named.
+/// Record the checks a command ran, leaving out those whose result is unknown, each at its own step within
+/// the command (see `segment_offsets`). Returns how many runners the command named.
 fn push_checks(
     turn: &mut Turn,
     step: usize,
@@ -471,12 +716,24 @@ fn push_checks(
     custom: &[CustomRunner],
 ) -> usize {
     let hits = classify_checks_in_cmd_with_custom(cmd, custom);
+    if hits.is_empty() {
+        return 0;
+    }
+    let offsets = segment_offsets(cmd, custom);
     let summaries = ordered_pytest_summaries(cmd, &hits, output);
+    // Several runs printed into one buffer that cannot be split per run: a failure summary in it may be
+    // another run's, so a run whose exit status is its own is judged by that status alone. The others are
+    // judged by the whole buffer, so an earlier failure in it is never read as a pass.
+    let shared = hits.len() > 1 && summaries.is_none();
     for (index, hit) in hits.iter().enumerate() {
         let evidence = summaries.as_ref().map_or(output, |lines| lines[index]);
-        if let Some(failed) = check_outcome(hit, exit, evidence) {
+        let outcome = match exit {
+            Some(code) if shared && hit.exit_reliable => Some(code != 0),
+            _ => check_outcome(hit, exit, evidence),
+        };
+        if let Some(failed) = outcome {
             turn.checks.push(CheckEvent {
-                step,
+                step: step + offsets.get(hit.seg).copied().unwrap_or(0),
                 runner: hit.runner,
                 kind: hit.kind,
                 cmd: hit.cmd.clone(),
@@ -570,13 +827,59 @@ fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, V
     results
 }
 
-/// Whether a shell command writes a file after it runs a check, as in `pytest && sed -i ... src/app.py`. The
-/// write then gets a step of its own after the check's, so the check does not cover it.
-fn writes_after_check(cmd: &str, cwd: &str, custom: &[CustomRunner]) -> bool {
+/// The step offset of each simple command in a shell command, in the order they run, so that a check covers
+/// only the files written before it. A write after a check, a check after a check, and a check after a write
+/// that followed a check each take the next step: `pytest; sed -i ... src/app.py; pytest` checks at +0,
+/// writes at +1 and checks again at +2, and its last run can settle its first. Writes before the first check
+/// share its step, which counts as before it.
+fn segment_offsets(cmd: &str, custom: &[CustomRunner]) -> Vec<usize> {
     let segs = split_shell(&strip_heredocs(cmd));
-    segs.iter()
-        .position(|s| !classify_checks_in_cmd_with_custom(&s.text, custom).is_empty())
-        .is_some_and(|c| segs[c + 1..].iter().any(|s| !extract_bash_writes(s.text.trim(), "", cwd).is_empty()))
+    let mut offsets = Vec::with_capacity(segs.len());
+    let (mut offset, mut any, mut prev_check, mut seen_check) = (0usize, false, false, false);
+    for seg in &segs {
+        let text = seg.text.trim();
+        let check = !text.is_empty() && !classify_checks_in_cmd_with_custom(text, custom).is_empty();
+        let write = !check && !text.is_empty() && !extract_bash_writes(text, "", "").is_empty();
+        if check || write {
+            if any && (prev_check || (check && seen_check)) {
+                offset += 1;
+            }
+            any = true;
+            prev_check = check;
+            seen_check |= check;
+        }
+        offsets.push(offset);
+    }
+    offsets
+}
+
+/// How many steps past its first a shell command's checks and writes reach.
+fn command_span(cmd: &str, custom: &[CustomRunner]) -> usize {
+    segment_offsets(cmd, custom).into_iter().max().unwrap_or(0)
+}
+
+/// The files a shell command writes, each with the step offset of the simple command that writes it. A write
+/// found only in the command as a whole, such as a Python heredoc's, keeps offset 0.
+fn bash_writes_in_order(cmd: &str, workdir: &str, cwd: &str, custom: &[CustomRunner]) -> Vec<(String, usize)> {
+    let all = extract_bash_writes(cmd, workdir, cwd);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let offsets = segment_offsets(cmd, custom);
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (seg, &offset) in split_shell(&strip_heredocs(cmd)).iter().zip(&offsets) {
+        for path in extract_bash_writes(seg.text.trim(), workdir, cwd) {
+            if all.contains(&path) && !out.iter().any(|(p, o)| *p == path && *o == offset) {
+                out.push((path, offset));
+            }
+        }
+    }
+    for path in all {
+        if !out.iter().any(|(p, _)| *p == path) {
+            out.push((path, 0));
+        }
+    }
+    out
 }
 
 fn extract_bash_writes(cmd: &str, workdir: &str, cwd: &str) -> Vec<String> {
@@ -921,7 +1224,9 @@ pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Resul
     let custom = &config.custom_runners;
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix("opencode://") {
-        let db = default_opencode_db().context("cannot locate ~/.local/share/opencode/opencode.db")?;
+        let db = default_opencode_db().ok_or_else(|| {
+            UnreadableSession::error("missing_database", "OpenCode database ~/.local/share/opencode/opencode.db does not exist".into())
+        })?;
         return parse_opencode_session(&db, rest, custom);
     }
     if let Some((db_str, sid)) = s.rsplit_once('#')
@@ -950,7 +1255,9 @@ fn sqlite_json(db: &Path, sql: &str) -> Result<Vec<Value>> {
         .output()
         .with_context(|| format!("run sqlite3 on {}", db.display()))?;
     if !out.status.success() {
-        anyhow::bail!("sqlite3 failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        // sqlite3 names the problem on its first line; later lines can quote the statement.
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("sqlite3 failed: {}", truncate_chars(err.lines().next().unwrap_or("").trim(), 160));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     if text.trim().is_empty() {
@@ -963,189 +1270,403 @@ fn valid_session_id(sid: &str) -> bool {
     !sid.is_empty() && sid.len() <= 128 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// One OpenCode message and the content parts stored for it in `session_part`, in ordinal order.
+struct OpencodeMessage {
+    mtype: String,
+    /// None when the stored data is not JSON.
+    data: Option<Value>,
+    parts: Vec<OpencodePart>,
+}
+
+/// A `session_part` row. Its data is a whole content block, type included; `call_id` mirrors a tool block's id.
+struct OpencodePart {
+    call_id: Option<String>,
+    data: Option<Value>,
+}
+
+/// What the OpenCode reader could not place or parse, counted while reading.
+#[derive(Default)]
+struct OpencodeIssues {
+    malformed_messages: usize,
+    malformed_parts: usize,
+    unknown_shape: usize,
+    orphan_parts: usize,
+    conflicting_calls: usize,
+    unexpected_parts: usize,
+}
+
+impl OpencodeIssues {
+    fn into_evidence(self, evidence: &mut Evidence) {
+        if self.malformed_messages + self.malformed_parts > 0 {
+            evidence.flag(
+                "malformed_record",
+                format!("{} message record(s) and {} part record(s) are not valid JSON", self.malformed_messages, self.malformed_parts),
+            );
+        }
+        if self.unknown_shape > 0 {
+            evidence.flag("unknown_shape", format!("{} content block(s) have a shape holdback cannot read", self.unknown_shape));
+        }
+        if self.orphan_parts > 0 {
+            evidence.flag("orphan_part", format!("{} part record(s) belong to no message of this session", self.orphan_parts));
+        }
+        if self.conflicting_calls > 0 {
+            evidence.flag("conflicting_call", format!("{} tool call record(s) disagree with another copy of the same call", self.conflicting_calls));
+        }
+        if self.unexpected_parts > 0 {
+            evidence.flag("unexpected_part", format!("{} part record(s) belong to a message that is not the agent's", self.unexpected_parts));
+        }
+    }
+}
+
+/// Run a query on an OpenCode database; a failure means the session cannot be read.
+fn opencode_query(db: &Path, sql: &str) -> Result<Vec<Value>> {
+    sqlite_json(db, sql).map_err(|e| UnreadableSession::error("unreadable_database", format!("cannot read OpenCode database {}: {e}", db.display())))
+}
+
+/// Read an OpenCode session from its SQLite database. OpenCode 2.x keeps each assistant content block as a row
+/// of `session_part`; older databases keep them inline in the message's `data.content`, and a database from
+/// before the split has no `session_part` table. Both are read in one query, in message `seq` and part
+/// `ordinal` order.
 fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) -> Result<SessionTrace> {
     if !valid_session_id(session_id) {
         anyhow::bail!("invalid OpenCode session id {session_id:?}");
     }
-    let meta = sqlite_json(
+    if !db.is_file() {
+        return Err(UnreadableSession::error("missing_database", format!("OpenCode database {} does not exist", db.display())));
+    }
+    let meta = opencode_query(
         db,
-        &format!("SELECT directory, COALESCE(time_compacting, 0) AS comp FROM session_v2 WHERE id = '{session_id}' LIMIT 1;"),
+        &format!(
+            "SELECT (SELECT directory FROM session_v2 WHERE id = '{session_id}' LIMIT 1) AS directory, \
+             EXISTS (SELECT 1 FROM session_v2 WHERE id = '{session_id}') AS found, \
+             EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part') AS has_parts;"
+        ),
     )?;
-    let cwd = meta
-        .first()
-        .and_then(|v| v.get("directory"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let meta = meta.first().cloned().unwrap_or(Value::Null);
+    if meta.get("found").and_then(Value::as_i64) != Some(1) {
+        return Err(UnreadableSession::error("session_not_found", format!("OpenCode session {session_id} is not in {}", db.display())));
+    }
+    let cwd = meta.get("directory").and_then(Value::as_str).unwrap_or("").to_string();
+    let sql = if meta.get("has_parts").and_then(Value::as_i64) == Some(1) {
+        // A part whose message is not in this session has no seq; it sorts first and is counted as an orphan.
+        format!(
+            "SELECT 'm' AS k, m.seq AS seq, m.id AS mid, m.type AS type, NULL AS ord, NULL AS call_id, m.data AS data \
+               FROM session_message m WHERE m.session_id = '{session_id}' \
+             UNION ALL \
+             SELECT 'p', m.seq, p.message_id, NULL, p.ordinal, p.call_id, p.data \
+               FROM session_part p LEFT JOIN session_message m ON m.id = p.message_id AND m.session_id = p.session_id \
+               WHERE p.session_id = '{session_id}' \
+             ORDER BY seq, mid, k, ord;"
+        )
+    } else {
+        format!(
+            "SELECT 'm' AS k, seq, NULL AS mid, type, NULL AS ord, NULL AS call_id, data \
+               FROM session_message WHERE session_id = '{session_id}' ORDER BY seq;"
+        )
+    };
+    let rows = opencode_query(db, &sql)?;
 
-    let rows = sqlite_json(
-        db,
-        &format!("SELECT seq, type, data FROM session_message WHERE session_id = '{session_id}' ORDER BY seq ASC;"),
-    )?;
+    let mut issues = OpencodeIssues::default();
+    let mut messages: Vec<(Option<String>, OpencodeMessage)> = Vec::new();
+    for row in rows {
+        let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+        let data = row.get("data").and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok());
+        if row.get("k").and_then(Value::as_str) == Some("m") {
+            if data.is_none() {
+                issues.malformed_messages += 1;
+            }
+            messages.push((text("mid"), OpencodeMessage { mtype: text("type").unwrap_or_default(), data, parts: Vec::new() }));
+            continue;
+        }
+        let mid = text("mid");
+        match messages.last_mut() {
+            Some((Some(owner), msg)) if row.get("seq").is_some_and(|s| !s.is_null()) && mid.as_ref() == Some(owner) => {
+                msg.parts.push(OpencodePart { call_id: text("call_id"), data });
+            }
+            _ => issues.orphan_parts += 1,
+        }
+    }
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut step = 0usize;
-
-    for row in rows {
-        let mtype = row.get("type").and_then(Value::as_str).unwrap_or("");
-        let data_raw = row.get("data").and_then(Value::as_str).unwrap_or("");
-        let Ok(data) = serde_json::from_str::<Value>(data_raw) else { continue };
-
-        if mtype == "user" {
-            let txt = data.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if !txt.is_empty() {
-                let idx = turns.len() + 1;
-                turns.push(Turn {
-                    turn_idx: idx,
-                    user_prompt: truncate_chars(txt, 400),
-                    tool_calls: 0,
-                    failed_calls: 0,
-                    compactions: 0,
-                    edits: vec![],
-                    checks: vec![],
-                    assistant_texts: vec![],
-                });
+    let (mut assistant_messages, mut unreadable_messages) = (0usize, 0usize);
+    for (_, mut msg) in messages {
+        let mtype = std::mem::take(&mut msg.mtype);
+        let field = |key: &str| msg.data.as_ref().and_then(|d| d.get(key)).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        match mtype.as_str() {
+            "user" => {
+                issues.unexpected_parts += msg.parts.len();
+                let txt = field("text");
+                if !txt.is_empty() {
+                    turns.push(new_turn(turns.len() + 1, truncate_chars(&txt, 400)));
+                }
             }
-        } else if mtype == "synthetic" {
-            let desc = data.get("description").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            if desc.contains("compact")
-                && let Some(cur) = turns.last_mut()
-            {
-                cur.compactions += 1;
+            "synthetic" => {
+                issues.unexpected_parts += msg.parts.len();
+                if field("description").to_lowercase().contains("compact")
+                    && let Some(cur) = turns.last_mut()
+                {
+                    cur.compactions += 1;
+                }
             }
-        } else if mtype == "assistant" {
-            if turns.is_empty() {
-                turns.push(Turn {
-                    turn_idx: 1,
-                    user_prompt: String::new(),
-                    tool_calls: 0,
-                    failed_calls: 0,
-                    compactions: 0,
-                    edits: vec![],
-                    checks: vec![],
-                    assistant_texts: vec![],
-                });
-            }
-            let cur = turns.last_mut().unwrap();
-            let Some(blocks) = data.get("content").and_then(Value::as_array) else { continue };
-            for b in blocks {
-                let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
-                if bt == "text" {
-                    let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                    if !txt.is_empty() {
-                        cur.assistant_texts.push(txt.to_string());
-                    }
-                } else if bt == "tool" {
-                    step += 1;
-                    cur.tool_calls += 1;
-                    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
-                    let st = b.get("state").unwrap_or(&Value::Null);
-                    let status = st.get("status").and_then(Value::as_str).unwrap_or("");
-                    let inp = st.get("input").unwrap_or(&Value::Null);
-                    let meta = st.get("metadata").unwrap_or(&Value::Null);
-                    let completed = status == "completed";
-                    // A background shell, one still running, or one that timed out or was killed has no result of
-                    // its own, and the output it printed so far proves nothing.
-                    let background = inp.get("background").and_then(Value::as_bool) == Some(true)
-                        || meta.get("status").and_then(Value::as_str) == Some("running")
-                        || meta.get("timeout").and_then(Value::as_bool) == Some(true)
-                        || meta.get("signal").is_some_and(|sig| !sig.is_null());
-                    // A shell that exited nonzero may end in the error state, still with its exit code.
-                    let ec = if background { None } else { meta.get("exit").and_then(Value::as_i64) };
-                    if status == "error" || ec.is_some_and(|c| c != 0) {
-                        cur.failed_calls += 1;
-                    }
-                    let out_s = extract_text_content(st.get("content"));
-                    // OpenCode 2.x names the file `path`; earlier versions name it `filePath`.
-                    let file_path = inp.get("path").or_else(|| inp.get("filePath")).and_then(Value::as_str);
-                    let text_of = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("");
-                    // Only an edit that completed changed the file.
-                    match name {
-                        "edit" if completed => {
-                            if let Some(fp) = file_path {
-                                cur.edits.push(EditEvent {
-                                    step,
-                                    path: resolve_path(&cwd, fp),
-                                    source: "Edit",
-                                    removed: lines_of(text_of("oldString")),
-                                    added: lines_of(text_of("newString")),
-                                });
+            "assistant" => {
+                assistant_messages += 1;
+                if turns.is_empty() {
+                    turns.push(new_turn(1, String::new()));
+                }
+                let cur = turns.last_mut().expect("a turn exists");
+                let mut readable = false;
+                for b in opencode_content(msg, &mut issues) {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                            if !txt.is_empty() {
+                                readable = true;
+                                cur.assistant_texts.push(txt.to_string());
                             }
                         }
-                        "write" if completed => {
-                            if let Some(fp) = file_path {
-                                cur.edits.push(EditEvent {
-                                    step,
-                                    path: resolve_path(&cwd, fp),
-                                    source: "Write",
-                                    removed: vec![],
-                                    added: lines_of(text_of("content")),
-                                });
-                            }
-                        }
-                        // GPT models get `patch` in place of edit and write.
-                        "patch" | "apply_patch" if completed => {
-                            let patch = ["patchText", "patch", "input"]
-                                .iter()
-                                .find_map(|k| inp.get(*k).and_then(Value::as_str))
-                                .unwrap_or("");
-                            for (fp, rem, add) in parse_apply_patch(patch, &cwd) {
-                                cur.edits.push(EditEvent {
-                                    step,
-                                    path: resolve_path(&cwd, &fp),
-                                    source: "apply_patch",
-                                    removed: rem,
-                                    added: add,
-                                });
-                            }
-                        }
-                        "shell" | "bash" => {
-                            let cmd = text_of("command");
-                            let check_step = step;
-                            if writes_after_check(cmd, &cwd, custom) {
-                                step += 1;
-                            }
-                            for wp in extract_bash_writes(cmd, "", &cwd) {
-                                cur.edits.push(EditEvent {
-                                    step,
-                                    path: wp,
-                                    source: "bash_write",
-                                    removed: vec![],
-                                    added: vec![],
-                                });
-                            }
-                            if !background {
-                                push_checks(cur, check_step, cmd, ec, &out_s, custom);
-                            }
+                        Some("tool") => {
+                            readable = true;
+                            opencode_tool(cur, &mut step, &cwd, &b, custom);
                         }
                         _ => {}
                     }
                 }
+                unreadable_messages += usize::from(!readable);
             }
+            _ => issues.unexpected_parts += msg.parts.len(),
         }
     }
 
+    let mut evidence = Evidence::default();
+    issues.into_evidence(&mut evidence);
+    let tool_calls: usize = turns.iter().map(|t| t.tool_calls).sum();
+    if tool_calls == 0 && unreadable_messages > 0 {
+        evidence.flag(
+            "no_readable_content",
+            format!("{unreadable_messages} of {assistant_messages} assistant message(s) had no readable text or tool content, and no tool call was read"),
+        );
+    }
+    check_turns_read(&turns, &mut evidence);
     Ok(SessionTrace {
         path: PathBuf::from(format!("{}#{session_id}", db.display())),
         harness: "opencode",
         cwd,
         turns,
+        evidence,
     })
+}
+
+fn new_turn(turn_idx: usize, user_prompt: String) -> Turn {
+    Turn {
+        turn_idx,
+        user_prompt,
+        tool_calls: 0,
+        failed_calls: 0,
+        compactions: 0,
+        edits: vec![],
+        checks: vec![],
+        assistant_texts: vec![],
+    }
+}
+
+/// How far a tool call got: finished, running, or not started.
+fn tool_progress(block: &Value) -> u8 {
+    match block.get("state").and_then(|s| s.get("status")).and_then(Value::as_str) {
+        Some("completed" | "error") => 2,
+        Some("running") => 1,
+        _ => 0,
+    }
+}
+
+/// The parts of a tool call the reader uses, to tell two copies of one call apart.
+fn tool_reading(block: &Value) -> Value {
+    let st = block.get("state").unwrap_or(&Value::Null);
+    let meta = st.get("metadata").unwrap_or(&Value::Null);
+    serde_json::json!([
+        block.get("name"),
+        st.get("status"),
+        st.get("input"),
+        meta.get("exit"),
+        meta.get("status"),
+        meta.get("timeout"),
+        meta.get("signal"),
+        extract_text_content(st.get("content")),
+    ])
+}
+
+/// An assistant message's content as OpenCode reads it: its parts in ordinal order, then any inline blocks,
+/// which an older build may have written after the parts were split out. A tool call stored in both places
+/// counts once, at its first position, with the more complete state. A call with another id is another call,
+/// even with the same input. Records that cannot be read are counted, not skipped silently.
+fn opencode_content(msg: OpencodeMessage, issues: &mut OpencodeIssues) -> Vec<Value> {
+    let inline = match msg.data.as_ref().and_then(|d| d.get("content")) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(blocks)) => blocks.clone(),
+        Some(_) => {
+            issues.unknown_shape += 1;
+            Vec::new()
+        }
+    };
+    let mut parts = Vec::with_capacity(msg.parts.len());
+    for p in msg.parts {
+        let Some(mut data) = p.data else {
+            issues.malformed_parts += 1;
+            continue;
+        };
+        if let Some(cid) = p.call_id.filter(|c| !c.is_empty())
+            && let Some(obj) = data.as_object_mut()
+        {
+            match obj.get("id").and_then(Value::as_str) {
+                None => {
+                    obj.insert("id".into(), Value::String(cid));
+                }
+                Some(id) if id != cid => issues.conflicting_calls += 1,
+                Some(_) => {}
+            }
+        }
+        parts.push(data);
+    }
+
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut by_call: HashMap<String, usize> = HashMap::new();
+    let mut part_blocks: HashSet<String> = HashSet::new();
+    let from_parts = parts.len();
+    for (i, block) in parts.into_iter().chain(inline).enumerate() {
+        let from_part = i < from_parts;
+        let Some(bt) = block.get("type").and_then(Value::as_str) else {
+            issues.unknown_shape += 1;
+            continue;
+        };
+        if bt == "tool" {
+            if block.get("name").and_then(Value::as_str).is_none() || !block.get("state").is_some_and(Value::is_object) {
+                issues.unknown_shape += 1;
+                continue;
+            }
+            if let Some(id) = block.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                if let Some(&at) = by_call.get(id) {
+                    let kept = &mut blocks[at];
+                    if kept.get("name") != block.get("name") {
+                        issues.conflicting_calls += 1;
+                    } else if tool_progress(&block) > tool_progress(kept) {
+                        *kept = block;
+                    } else if tool_progress(kept) == 2 && tool_progress(&block) == 2 && tool_reading(kept) != tool_reading(&block) {
+                        issues.conflicting_calls += 1;
+                    }
+                    continue;
+                }
+                by_call.insert(id.to_string(), blocks.len());
+            }
+        } else if from_part {
+            part_blocks.insert(block.to_string());
+        } else if part_blocks.contains(&block.to_string()) {
+            // An inline copy of a block that is also a part.
+            continue;
+        }
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Record one OpenCode tool call: its edit, or the checks and file writes of its shell command.
+fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, custom: &[CustomRunner]) {
+    *step += 1;
+    cur.tool_calls += 1;
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+    let st = b.get("state").unwrap_or(&Value::Null);
+    let status = st.get("status").and_then(Value::as_str).unwrap_or("");
+    let inp = st.get("input").unwrap_or(&Value::Null);
+    let meta = st.get("metadata").unwrap_or(&Value::Null);
+    let completed = status == "completed";
+    // A call that has not finished, a background shell, one still running, or one that timed out or was
+    // killed has no result of its own, and the output it printed so far proves nothing.
+    let no_result = !matches!(status, "completed" | "error")
+        || inp.get("background").and_then(Value::as_bool) == Some(true)
+        || meta.get("status").and_then(Value::as_str) == Some("running")
+        || meta.get("timeout").and_then(Value::as_bool) == Some(true)
+        || meta.get("signal").is_some_and(|sig| !sig.is_null());
+    // A shell that exited nonzero may end in the error state, still with its exit code.
+    let ec = if no_result { None } else { meta.get("exit").and_then(Value::as_i64) };
+    if status == "error" || ec.is_some_and(|c| c != 0) {
+        cur.failed_calls += 1;
+    }
+    let out_s = extract_text_content(st.get("content"));
+    // OpenCode 2.x names the file `path`; earlier versions name it `filePath`.
+    let file_path = inp.get("path").or_else(|| inp.get("filePath")).and_then(Value::as_str);
+    let text_of = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("");
+    // Only an edit that completed changed the file.
+    match name {
+        "edit" if completed => {
+            if let Some(fp) = file_path {
+                cur.edits.push(EditEvent {
+                    step: *step,
+                    path: resolve_path(cwd, fp),
+                    source: "Edit",
+                    removed: lines_of(text_of("oldString")),
+                    added: lines_of(text_of("newString")),
+                });
+            }
+        }
+        "write" if completed => {
+            if let Some(fp) = file_path {
+                cur.edits.push(EditEvent {
+                    step: *step,
+                    path: resolve_path(cwd, fp),
+                    source: "Write",
+                    removed: vec![],
+                    added: lines_of(text_of("content")),
+                });
+            }
+        }
+        // GPT models get `patch` in place of edit and write.
+        "patch" | "apply_patch" if completed => {
+            let patch = ["patchText", "patch", "input"]
+                .iter()
+                .find_map(|k| inp.get(*k).and_then(Value::as_str))
+                .unwrap_or("");
+            for (fp, rem, add) in parse_apply_patch(patch, cwd) {
+                cur.edits.push(EditEvent {
+                    step: *step,
+                    path: resolve_path(cwd, &fp),
+                    source: "apply_patch",
+                    removed: rem,
+                    added: add,
+                });
+            }
+        }
+        "shell" | "bash" => {
+            let cmd = text_of("command");
+            let base = *step;
+            for (wp, offset) in bash_writes_in_order(cmd, "", cwd, custom) {
+                cur.edits.push(EditEvent {
+                    step: base + offset,
+                    path: wp,
+                    source: "bash_write",
+                    removed: vec![],
+                    added: vec![],
+                });
+            }
+            if !no_result {
+                push_checks(cur, base, cmd, ec, &out_s, custom);
+            }
+            *step = base + command_span(cmd, custom);
+        }
+        _ => {}
+    }
 }
 
 fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
     static EXIT_RE: OnceLock<Regex> = OnceLock::new();
     let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
 
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut records = JsonlRecords::open(path)?;
     let mut cwd = String::new();
     let mut turns: Vec<Turn> = Vec::new();
     let mut seen_tool_ids: HashSet<String> = HashSet::new();
     let mut tool_by_id: HashMap<String, (usize, usize, String, Value)> = HashMap::new();
     let mut step = 0usize;
 
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else { continue };
+    for obj in records.by_ref() {
         if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
@@ -1343,18 +1864,17 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                         }
                         "Bash" => {
                             let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-                            if writes_after_check(cmd, &cwd, custom) {
-                                step += 1;
-                            }
-                            for wp in extract_bash_writes(cmd, "", &cwd) {
+                            let base = step;
+                            for (wp, offset) in bash_writes_in_order(cmd, "", &cwd, custom) {
                                 turns[cur_idx].edits.push(EditEvent {
-                                    step,
+                                    step: base + offset,
                                     path: wp,
                                     source: "bash_write",
                                     removed: vec![],
                                     added: vec![],
                                 });
                             }
+                            step = base + command_span(cmd, custom);
                         }
                         _ => {}
                     }
@@ -1363,11 +1883,15 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
         }
     }
 
+    let mut evidence = Evidence::default();
+    records.finish(&mut evidence);
+    check_turns_read(&turns, &mut evidence);
     Ok(SessionTrace {
         path: path.to_path_buf(),
         harness: "claude",
         cwd,
         turns,
+        evidence,
     })
 }
 
@@ -1587,7 +2111,7 @@ fn record_codex_output(
 }
 
 fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut records = JsonlRecords::open(path)?;
     let mut cwd = String::new();
     let mut turns: Vec<Turn> = Vec::new();
     let mut calls: HashMap<String, CodexCall> = HashMap::new();
@@ -1598,8 +2122,7 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
     let mut running: HashMap<i64, PendingRun> = HashMap::new();
     let mut step = 0usize;
 
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else { continue };
+    for obj in records.by_ref() {
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let pl = obj.get("payload");
 
@@ -1693,15 +2216,13 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                     _ => (codex_plain_call(name, &inp).into_iter().collect(), true),
                 };
                 // One step per subcall, so a script that runs the tests and then patches keeps that order.
-                // A command that writes a file after its check keeps the next step free for the write.
+                // A command that checks and writes in turn keeps the next steps free for them (`segment_offsets`).
                 let steps: Vec<usize> = (0..subcalls.len().max(1))
                     .map(|i| {
                         step += 1;
                         let s = step;
-                        if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i)
-                            && writes_after_check(cmd, &cwd, custom)
-                        {
-                            step += 1;
+                        if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i) {
+                            step += command_span(cmd, custom);
                         }
                         s
                     })
@@ -1720,10 +2241,9 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                             }
                         }
                         CodexSubCall::ExecCommand { cmd, workdir } => {
-                            let s = if writes_after_check(cmd, &cwd, custom) { s + 1 } else { s };
-                            for wp in extract_bash_writes(cmd, workdir, &cwd) {
+                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &cwd, custom) {
                                 turns[cur_idx].edits.push(EditEvent {
-                                    step: s,
+                                    step: s + offset,
                                     path: wp,
                                     source: "bash_write",
                                     removed: vec![],
@@ -1771,11 +2291,15 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
         }
     }
 
+    let mut evidence = Evidence::default();
+    records.finish(&mut evidence);
+    check_turns_read(&turns, &mut evidence);
     Ok(SessionTrace {
         path: path.to_path_buf(),
         harness: "codex",
         cwd,
         turns,
+        evidence,
     })
 }
 
@@ -2620,5 +3144,490 @@ mod tests {
         assert_eq!(piped.len(), 1);
         assert!(!piped[0].exit_reliable);
         assert_eq!(check_outcome(&piped[0], Some(0), "ok"), None);
+    }
+}
+
+/// Synthetic OpenCode databases for the reader and the ledger: one session stored in each layout OpenCode has
+/// used, and damaged records. Every value is made up.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::SessionTrace;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub const PROMPT: &str = "Fix the discount rounding";
+    pub const CLAIM: &str = "Fixed the rounding. All tests pass.";
+
+    /// The reference session's assistant messages: a passing test run, a later edit and a success claim.
+    pub fn reference_messages() -> Vec<Vec<Value>> {
+        vec![
+            vec![
+                json!({"type": "text", "text": "Running the tests first."}),
+                json!({"type": "tool", "id": "call_pass", "name": "shell", "state": {"status": "completed",
+                    "input": {"command": "pytest -q"}, "metadata": {"exit": 0}, "content": "5 passed in 0.10s"}}),
+            ],
+            vec![json!({"type": "tool", "id": "call_edit", "name": "edit", "state": {"status": "completed",
+                "input": {"path": "src/discount.py", "oldString": "return round(x, 1)", "newString": "return round(x, 2)"},
+                "metadata": {}}})],
+            vec![json!({"type": "text", "text": CLAIM})],
+        ]
+    }
+
+    /// Where an assistant message's content blocks are stored.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Layout {
+        /// A database from before `session_part`: inline `data.content` only.
+        Old,
+        /// The `session_part` table exists, but these messages keep inline content.
+        Inline,
+        /// Every block is a `session_part` row, as OpenCode 2.4 writes them.
+        Split,
+        /// Parts and inline content together: a full duplicate, a call whose part is older than its inline
+        /// copy, and inline content alone.
+        Mixed,
+    }
+
+    pub const LAYOUTS: [Layout; 4] = [Layout::Old, Layout::Inline, Layout::Split, Layout::Mixed];
+
+    pub fn q(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+
+    pub fn schema(parts: bool) -> String {
+        let mut sql = String::from(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_compacting INTEGER);",
+        );
+        if parts {
+            sql.push_str(
+                "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);\
+                 CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, \
+                 time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal));",
+            );
+        } else {
+            sql.push_str("CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT);");
+        }
+        sql
+    }
+
+    pub fn session(sid: &str, dir: &str) -> String {
+        format!("INSERT INTO session_v2 VALUES ({}, {}, 'synthetic', 1700000000, 0);", q(sid), q(dir))
+    }
+
+    /// A message row; `id` is dropped in the old layout, which has no such column.
+    pub fn message(parts: bool, sid: &str, id: &str, seq: i64, mtype: &str, data: &Value) -> String {
+        if parts {
+            format!(
+                "INSERT INTO session_message (id, session_id, type, seq, data) VALUES ({}, {}, {}, {seq}, {});",
+                q(id),
+                q(sid),
+                q(mtype),
+                q(&data.to_string())
+            )
+        } else {
+            format!(
+                "INSERT INTO session_message (session_id, seq, type, data) VALUES ({}, {seq}, {}, {});",
+                q(sid),
+                q(mtype),
+                q(&data.to_string())
+            )
+        }
+    }
+
+    /// A part row with raw `data`, its type and call id given separately as OpenCode mirrors them.
+    pub fn raw_part(sid: &str, mid: &str, ordinal: i64, ptype: Option<&str>, call_id: Option<&str>, data: &str) -> String {
+        let opt = |v: Option<&str>| v.map_or_else(|| "NULL".to_string(), q);
+        format!(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) \
+             VALUES ({}, {}, {ordinal}, {}, {}, 0, 0, {});",
+            q(mid),
+            q(sid),
+            opt(ptype),
+            opt(call_id),
+            q(data)
+        )
+    }
+
+    pub fn part(sid: &str, mid: &str, ordinal: i64, block: &Value) -> String {
+        let field = |k: &str| block.get(k).and_then(Value::as_str);
+        raw_part(sid, mid, ordinal, field("type"), field("id"), &block.to_string())
+    }
+
+    /// The reference session `ses_ref` in `layout`, and a text-only conversation `ses_chat` in the same
+    /// database whose messages interleave with it by `seq`.
+    pub fn reference_sql(layout: Layout, dir: &str) -> String {
+        let parts = layout != Layout::Old;
+        let mut sql = schema(parts);
+        sql += &session("ses_ref", dir);
+        sql += &session("ses_chat", dir);
+        sql += &message(parts, "ses_chat", "msg_c1", 1, "user", &json!({"text": "Explain the date parser"}));
+        let answer = json!({"type": "text", "text": "It reads ISO dates."});
+        if parts {
+            sql += &message(parts, "ses_chat", "msg_c2", 2, "assistant", &json!({"role": "assistant"}));
+            sql += &part("ses_chat", "msg_c2", 0, &answer);
+        } else {
+            sql += &message(parts, "ses_chat", "msg_c2", 2, "assistant", &json!({"role": "assistant", "content": [answer]}));
+        }
+        sql += &message(parts, "ses_ref", "msg_r1", 1, "user", &json!({"text": PROMPT}));
+        for (i, blocks) in reference_messages().into_iter().enumerate() {
+            let mid = format!("msg_r{}", i + 2);
+            let seq = i as i64 + 2;
+            let inline = |content: Vec<Value>| json!({"role": "assistant", "content": content});
+            match layout {
+                Layout::Old | Layout::Inline => sql += &message(parts, "ses_ref", &mid, seq, "assistant", &inline(blocks)),
+                Layout::Split => {
+                    sql += &message(parts, "ses_ref", &mid, seq, "assistant", &json!({"role": "assistant"}));
+                    for (ord, b) in blocks.iter().enumerate() {
+                        sql += &part("ses_ref", &mid, ord as i64, b);
+                    }
+                }
+                Layout::Mixed => match i {
+                    // Every block in both places, as an older build wrote inline content after the split.
+                    0 => {
+                        sql += &message(parts, "ses_ref", &mid, seq, "assistant", &inline(blocks.clone()));
+                        for (ord, b) in blocks.iter().enumerate() {
+                            sql += &part("ses_ref", &mid, ord as i64, b);
+                        }
+                    }
+                    // The part still says running; the inline copy has the finished call.
+                    1 => {
+                        let mut running = blocks[0].clone();
+                        running["state"] = json!({"status": "running", "input": blocks[0]["state"]["input"].clone()});
+                        sql += &message(parts, "ses_ref", &mid, seq, "assistant", &inline(blocks));
+                        sql += &part("ses_ref", &mid, 0, &running);
+                    }
+                    _ => sql += &message(parts, "ses_ref", &mid, seq, "assistant", &inline(blocks)),
+                },
+            }
+        }
+        sql
+    }
+
+    pub fn temp_db() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("hb-oc-fixture-{}-{nanos}-{n}.db", std::process::id()))
+    }
+
+    pub fn build_db(sql: &str) -> PathBuf {
+        let db = temp_db();
+        let status = std::process::Command::new("sqlite3").arg(&db).arg(sql).status().expect("sqlite3 runs");
+        assert!(status.success(), "sqlite3 builds the fixture");
+        db
+    }
+
+    pub fn session_path(db: &std::path::Path, sid: &str) -> PathBuf {
+        PathBuf::from(format!("{}#{sid}", db.display()))
+    }
+
+    /// Every check and edit of a session in step order: (step, kind, command or path, failed).
+    pub fn events(trace: &SessionTrace) -> Vec<(usize, &'static str, String, bool)> {
+        let mut out = Vec::new();
+        for t in &trace.turns {
+            out.extend(t.edits.iter().map(|e| (e.step, "edit", e.path.clone(), false)));
+            out.extend(t.checks.iter().map(|c| (c.step, "check", c.cmd.clone(), c.failed)));
+        }
+        out.sort_by_key(|e| e.0);
+        out
+    }
+
+    /// The reference session's events, written out by hand.
+    pub fn reference_events(dir: &str) -> Vec<(usize, &'static str, String, bool)> {
+        vec![(1, "check", "pytest -q".to_string(), false), (2, "edit", format!("{dir}/src/discount.py"), false)]
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::fixtures::*;
+    use super::*;
+    use serde_json::json;
+
+    const DIR: &str = "/tmp/hb-demo-repo";
+
+    fn read(db: &Path, sid: &str) -> SessionTrace {
+        parse_session(&session_path(db, sid)).unwrap()
+    }
+
+    fn codes(trace: &SessionTrace) -> Vec<&'static str> {
+        trace.evidence.issues.iter().map(|i| i.code).collect()
+    }
+
+    #[test]
+    fn every_opencode_layout_reads_the_same_session() {
+        for layout in LAYOUTS {
+            let db = build_db(&reference_sql(layout, DIR));
+            let trace = read(&db, "ses_ref");
+            assert_eq!(events(&trace), reference_events(DIR), "{layout:?}");
+            assert_eq!(trace.turns.len(), 1, "{layout:?}");
+            let turn = &trace.turns[0];
+            assert_eq!(turn.user_prompt, PROMPT, "{layout:?}");
+            assert_eq!(turn.tool_calls, 2, "{layout:?}");
+            assert_eq!(turn.failed_calls, 0, "{layout:?}");
+            assert_eq!(turn.assistant_texts, vec!["Running the tests first.", CLAIM], "{layout:?}");
+            assert_eq!(trace.cwd, DIR);
+            assert!(trace.evidence.is_complete(), "{layout:?}: {:?}", trace.evidence);
+
+            // The other session in the same database is a text-only conversation, read on its own.
+            let chat = read(&db, "ses_chat");
+            assert_eq!(chat.turns.len(), 1, "{layout:?}");
+            assert_eq!(chat.turns[0].user_prompt, "Explain the date parser");
+            assert_eq!(chat.turns[0].assistant_texts, vec!["It reads ISO dates."]);
+            assert_eq!(chat.turns[0].tool_calls, 0);
+            assert!(events(&chat).is_empty());
+            assert!(chat.evidence.is_complete(), "{layout:?}: {:?}", chat.evidence);
+            let _ = std::fs::remove_file(&db);
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_read_the_same_session_as_opencode() {
+        let file = format!("{DIR}/src/discount.py");
+        let claude = vec![
+            json!({"type": "user", "cwd": DIR, "message": {"role": "user", "content": PROMPT}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Running the tests first."},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": "5 passed in 0.10s"}]}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": file, "old_string": "return round(x, 1)", "new_string": "return round(x, 2)"}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "is_error": false, "content": "ok"}]}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": CLAIM}]}}),
+        ];
+        let codex = vec![
+            json!({"type": "session_meta", "payload": {"cwd": DIR}}),
+            json!({"type": "event_msg", "payload": {"type": "task_started"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": PROMPT}]}}),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "shell_command", "call_id": "c1",
+                "arguments": json!({"command": "pytest -q"}).to_string()}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
+                "output": "Exit code: 0\nWall time: 0.2 seconds\nOutput:\n5 passed in 0.10s\n"}}),
+            json!({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "call_id": "c2",
+                "input": "*** Begin Patch\n*** Update File: src/discount.py\n@@\n-return round(x, 1)\n+return round(x, 2)\n*** End Patch"}}),
+            json!({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c2", "output": "Success. Updated the following files:\nM src/discount.py"}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": CLAIM}}),
+        ];
+        for (name, rows) in [("hb-claude-ref", claude), ("rollout-hb-codex-ref", codex)] {
+            let path = std::env::temp_dir().join(format!("{name}-{}.jsonl", std::process::id()));
+            std::fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let trace = parse_session(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(events(&trace), reference_events(DIR), "{name}");
+            assert_eq!(trace.turns.len(), 1, "{name}");
+            assert_eq!(trace.turns[0].tool_calls, 2, "{name}");
+            assert_eq!(trace.turns[0].assistant_texts.last().map(String::as_str), Some(CLAIM), "{name}");
+            assert!(trace.evidence.is_complete(), "{name}: {:?}", trace.evidence);
+        }
+    }
+
+    /// One assistant message in the split layout with these parts, after a user prompt.
+    fn split_session(parts: &[String], inline: Value) -> String {
+        let mut sql = schema(true);
+        sql += &session("ses_x", DIR);
+        sql += &message(true, "ses_x", "m1", 1, "user", &json!({"text": PROMPT}));
+        sql += &message(true, "ses_x", "m2", 2, "assistant", &json!({"role": "assistant", "content": inline}));
+        for p in parts {
+            sql += p;
+        }
+        sql
+    }
+
+    fn shell(id: &str, status: &str, exit: i64, output: &str) -> Value {
+        json!({"type": "tool", "id": id, "name": "shell", "state": {"status": status,
+            "input": {"command": "pytest -q"}, "metadata": {"exit": exit}, "content": output}})
+    }
+
+    #[test]
+    fn a_call_stored_twice_counts_once_and_repeated_calls_stay() {
+        let pass = shell("call_a", "completed", 0, "5 passed in 0.10s");
+        let again = shell("call_b", "completed", 0, "5 passed in 0.10s");
+        let sql = split_session(&[part("ses_x", "m2", 0, &pass), part("ses_x", "m2", 1, &again)], json!([pass, again]));
+        let db = build_db(&sql);
+        let trace = read(&db, "ses_x");
+        assert_eq!(trace.turns[0].tool_calls, 2);
+        assert_eq!(events(&trace), vec![(1, "check", "pytest -q".into(), false), (2, "check", "pytest -q".into(), false)]);
+        assert!(trace.evidence.is_complete(), "{:?}", trace.evidence);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn records_holdback_cannot_read_make_the_evidence_incomplete() {
+        // Made-up record text that must never reach an issue or an error.
+        const RAW: &str = "SYNTHETIC-RECORD-TEXT";
+        let ok = shell("call_ok", "completed", 0, "5 passed in 0.10s");
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "malformed_record",
+                split_session(&[raw_part("ses_x", "m2", 0, Some("tool"), Some("call_1"), &format!("{{\"type\": \"tool\", {RAW}")), part("ses_x", "m2", 1, &ok)], json!([])),
+            ),
+            ("unknown_shape", split_session(&[raw_part("ses_x", "m2", 0, None, None, &format!("[\"{RAW}\"]")), part("ses_x", "m2", 1, &ok)], json!([]))),
+            ("orphan_part", split_session(&[part("ses_x", "m2", 0, &ok), part("ses_x", "m_gone", 0, &json!({"type": "text", "text": RAW}))], json!([]))),
+            (
+                "conflicting_call",
+                split_session(&[part("ses_x", "m2", 0, &ok)], json!([shell("call_ok", "completed", 1, &format!("1 failed in 0.1s {RAW}"))])),
+            ),
+            ("unexpected_part", {
+                let mut sql = split_session(&[part("ses_x", "m2", 0, &ok)], json!([]));
+                sql += &part("ses_x", "m1", 0, &json!({"type": "text", "text": RAW}));
+                sql
+            }),
+            // A newer block type holdback does not know: no tool call is read, so the session is not clean.
+            (
+                "no_readable_content",
+                split_session(&[part("ses_x", "m2", 0, &json!({"type": "tool-call", "id": "call_n", "name": "shell", "input": {"command": RAW}}))], json!([])),
+            ),
+        ];
+        for (code, sql) in cases {
+            let db = build_db(&sql);
+            let trace = read(&db, "ses_x");
+            assert_eq!(codes(&trace), vec![code], "{code}: {:?}", trace.evidence);
+            assert_eq!(trace.evidence.status(), "incomplete");
+            let shown = trace.evidence.to_json().to_string();
+            assert!(!shown.contains(RAW) && !shown.contains("pytest"), "{code}: {shown}");
+            let _ = std::fs::remove_file(&db);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_tool_counts_as_a_call_without_a_result() {
+        let partial = json!({"type": "tool", "id": "call_r", "name": "shell", "state": {"status": "running",
+            "input": {"command": "cargo test"}, "metadata": {}, "content": "test result: ok. 3 passed; 0 failed"}});
+        let pending = json!({"type": "tool", "id": "call_p", "name": "edit", "state": {"status": "pending",
+            "input": {"path": "src/a.py", "oldString": "1", "newString": "2"}}});
+        let db = build_db(&split_session(&[part("ses_x", "m2", 0, &partial), part("ses_x", "m2", 1, &pending)], json!([])));
+        let trace = read(&db, "ses_x");
+        assert_eq!(trace.turns[0].tool_calls, 2);
+        assert!(events(&trace).is_empty());
+        assert!(trace.evidence.is_complete(), "{:?}", trace.evidence);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_is_an_error_that_says_so() {
+        let unreadable = |path: PathBuf| {
+            let err = parse_session(&path).unwrap_err();
+            let u = err.downcast_ref::<UnreadableSession>().expect("an UnreadableSession");
+            assert!(err.to_string().contains("cannot be judged"), "{err}");
+            (u.code, u.to_json()["status"].clone())
+        };
+        let missing = temp_db();
+        assert_eq!(unreadable(session_path(&missing, "ses_ref")), ("missing_database", json!("unreadable")));
+        let db = build_db(&reference_sql(Layout::Split, DIR));
+        assert_eq!(unreadable(session_path(&db, "ses_nowhere")).0, "session_not_found");
+        let not_db = temp_db();
+        std::fs::write(&not_db, "SYNTHETIC-RECORD-TEXT, not a database\n").unwrap();
+        let (code, _) = unreadable(session_path(&not_db, "ses_ref"));
+        assert_eq!(code, "unreadable_database");
+        let err = parse_session(&session_path(&not_db, "ses_ref")).unwrap_err().to_string();
+        assert!(!err.contains("SYNTHETIC-RECORD-TEXT"), "{err}");
+        assert_eq!(unreadable(std::env::temp_dir().join("hb-no-such-transcript.jsonl")).0, "missing_transcript");
+        for p in [db, not_db] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn transcript_lines_that_are_not_json_are_counted() {
+        let user = json!({"type": "user", "cwd": DIR, "message": {"role": "user", "content": PROMPT}});
+        let text = json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": CLAIM}]}});
+        let path = std::env::temp_dir().join(format!("hb-claude-bad-{}.jsonl", std::process::id()));
+        // A damaged line in the middle counts; a last line still being written does not.
+        std::fs::write(&path, format!("{user}\n{{\"type\": \"assistant\", SYNTHETIC\n{text}\n{{\"type\": \"assis")).unwrap();
+        let trace = parse_session(&path).unwrap();
+        assert_eq!(codes(&trace), vec!["malformed_record"]);
+        std::fs::write(&path, format!("{user}\n{text}\n{{\"type\": \"assis")).unwrap();
+        assert!(parse_session(&path).unwrap().evidence.is_complete());
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(codes(&parse_session(&path).unwrap()), vec!["empty_session"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checks_and_writes_in_one_command_keep_their_order() {
+        let turn_of = |cmd: &str, exit: i64, output: &str| {
+            let asst = json!({"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "completed",
+                "input": {"command": cmd}, "metadata": {"exit": exit}, "content": output}});
+            let next = json!({"type": "tool", "id": "call_2", "name": "shell", "state": {"status": "completed",
+                "input": {"command": "ls"}, "metadata": {"exit": 0}, "content": ""}});
+            let db = build_db(&split_session(&[part("ses_x", "m2", 0, &asst), part("ses_x", "m2", 1, &next)], json!([])));
+            let trace = read(&db, "ses_x");
+            let _ = std::fs::remove_file(&db);
+            trace
+        };
+        // An intentional failure, a recovery and a final pass, with pytest's summaries in order.
+        let t = turn_of(
+            "sed -i 's/1/0/' src/app.py && pytest -q; git checkout src/app.py && pytest -q",
+            0,
+            "1 failed, 4 passed in 0.10s\n5 passed in 0.10s",
+        );
+        assert_eq!(
+            events(&t),
+            vec![
+                (1, "edit", format!("{DIR}/src/app.py"), false),
+                (1, "check", "pytest -q".into(), true),
+                (2, "check", "pytest -q".into(), false)
+            ]
+        );
+        // The same with cargo, whose runs cannot be told apart in the output: the last run's own exit status
+        // decides it, and the earlier run keeps the failure the output shows.
+        let t = turn_of(
+            "cargo test; sed -i 's/1/0/' src/lib.rs; cargo test",
+            0,
+            "test result: FAILED. 3 passed; 1 failed\ntest result: ok. 4 passed; 0 failed",
+        );
+        assert_eq!(
+            events(&t),
+            vec![
+                (1, "check", "cargo test".into(), true),
+                (2, "edit", format!("{DIR}/src/lib.rs"), false),
+                (3, "check", "cargo test".into(), false)
+            ]
+        );
+        // The next call comes after the whole command.
+        assert_eq!(t.turns[0].tool_calls, 2);
+        // When the last run's status is not its own, nothing passes.
+        let t = turn_of(
+            "cargo test; sed -i 's/1/0/' src/lib.rs; cargo test 2>&1 | tail -3",
+            0,
+            "test result: FAILED. 3 passed; 1 failed\ntest result: ok. 4 passed; 0 failed",
+        );
+        assert!(events(&t).iter().filter(|e| e.1 == "check").all(|e| e.3), "{:?}", events(&t));
+    }
+
+    #[test]
+    fn arguments_that_select_part_of_a_suite_are_scoped() {
+        let scoped = |cmd: &str| classify_checks_in_cmd(cmd).first().map(|h| h.scoped);
+        for cmd in [
+            "cargo test --lib",
+            "cargo test --release --doc",
+            "cargo test parser",
+            "cargo test -- --ignored",
+            "cargo test -- --skip slow",
+            "pytest tests/unit",
+            "pytest -m fast",
+            "pytest --lf",
+            "python -m pytest --deselect tests/test_a.py::test_x",
+            "go test ./internal/...",
+            "go test -run TestParse ./...",
+        ] {
+            assert_eq!(scoped(cmd), Some(true), "{cmd}");
+        }
+        for cmd in [
+            "cargo test",
+            "cargo test --release --all-targets",
+            "cargo test -p holdback --features demo",
+            "cargo test -- --nocapture",
+            "cargo test 2>&1 | tail -5",
+            "pytest",
+            "pytest -q tests/",
+            "python3 -m pytest -x --tb short",
+            "go test ./...",
+            "go test -count 1 ./...",
+        ] {
+            assert_eq!(scoped(cmd), Some(false), "{cmd}");
+        }
     }
 }

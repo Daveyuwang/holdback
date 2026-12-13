@@ -80,7 +80,16 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         }
     };
 
-    let (parsed, repo, cfg) = load_session_and_repo(&session_path, repo_dir, base_dir)?;
+    let (parsed, repo, cfg) = match load_session_and_repo(&session_path, repo_dir, base_dir) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // A session that cannot be read still answers in JSON, so a script does not take silence for a pass.
+            if as_json && let Some(unreadable) = e.downcast_ref::<trace::UnreadableSession>() {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": unreadable.to_string(), "evidence": unreadable.to_json()}))?);
+            }
+            return Err(e);
+        }
+    };
     let violations = steer::check_lock_violations(&repo);
     let report = ledger::build_report_with_options(&parsed, &repo, violations, &cfg, coverage_path.as_deref());
 
@@ -104,6 +113,15 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         report.check_events,
         report.compactions
     );
+    if !report.evidence.is_complete() {
+        println!("  evidence:          INCOMPLETE, this session cannot be judged");
+        for issue in &report.evidence.issues {
+            println!("                     - {}: {}", issue.code, issue.detail);
+        }
+        if let Some(step) = report.evidence.recovery() {
+            println!("  next step:         {step}");
+        }
+    }
     if report.outbound_sightings > 0 {
         println!("  outbound privacy:  {} masked redaction sightings logged locally", report.outbound_sightings);
     }
@@ -115,6 +133,9 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
             report.coverage.covered_changed_lines,
             report.coverage.sources.join(", ")
         );
+        if !report.coverage.missing_files.is_empty() {
+            println!("  no coverage data:  {} (unmeasured, not uncovered)", report.coverage.missing_files.join(", "));
+        }
     } else if !report.coverage.stale_sources.is_empty() {
         println!("  diff coverage:     ignored stale report(s): {}", report.coverage.stale_sources.join(", "));
     }
