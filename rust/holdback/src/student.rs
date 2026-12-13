@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Tokens per window, without the start and end token; the windows the model was trained on.
 const BODY: usize = 254;
@@ -20,6 +21,9 @@ const REMEMBERED: usize = 8192;
 /// Tokens in a call from which the attention heads and the per-row work run on several threads; below it, thread
 /// handoffs cost more than they save.
 const PARALLEL: usize = 64;
+/// Tokens in a call below which it runs on the performance cores only: its heads and rows wait for the slowest
+/// thread, and an efficiency core takes several times as long.
+const SHORT: usize = 2048;
 
 pub struct Student {
     model: Bert,
@@ -141,6 +145,22 @@ struct Bert {
     eps: f32,
 }
 
+/// A thread for each performance core, on a CPU that also has efficiency cores.
+static FAST: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(performance_cores()?).build().ok());
+
+#[cfg(target_os = "macos")]
+fn performance_cores() -> Option<usize> {
+    let (mut n, mut len) = (0i32, std::mem::size_of::<i32>());
+    let ok = unsafe { libc::sysctlbyname(c"hw.perflevel0.logicalcpu".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+    let all = std::thread::available_parallelism().map_or(0, |n| n.get());
+    (ok && n > 0 && (n as usize) < all).then_some(n as usize)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn performance_cores() -> Option<usize> {
+    None
+}
+
 thread_local! {
     /// One window's attention scores, kept per thread so that windows on several threads do not allocate.
     static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -204,10 +224,17 @@ impl Bert {
     /// Class logits for every token of every window, `[tokens, classes]` in window order. Each window is wrapped in
     /// the start and end tokens and attends only to itself.
     fn logits(&self, windows: &[&[u32]], cls: u32, sep: u32, work: &mut Work) -> Result<Vec<f32>> {
-        let (h, nh) = (self.hidden, self.heads);
-        let d = h / nh;
         let rows: Vec<Vec<u32>> = windows.iter().map(|w| [&[cls][..], w, &[sep][..]].concat()).collect();
         let t: usize = rows.iter().map(Vec::len).sum();
+        match &*FAST {
+            Some(pool) if t < SHORT => pool.install(|| self.encode(&rows, t, work)),
+            _ => self.encode(&rows, t, work),
+        }
+    }
+
+    fn encode(&self, rows: &[Vec<u32>], t: usize, work: &mut Work) -> Result<Vec<f32>> {
+        let (h, nh) = (self.hidden, self.heads);
+        let d = h / nh;
         let Work { x, q, k, v, ctx, tmp, ff } = work;
         // Sized once for the largest call, so that the buffers never grow: windows vary in length, and growing the
         // buffers call after call raised peak memory by about 50 MB on an 8,192-token input.
@@ -220,7 +247,7 @@ impl Bert {
         let word = self.f32s("bert.embeddings.word_embeddings.weight")?;
         let (pos, kind) = (self.f32s("bert.embeddings.position_embeddings.weight")?, self.f32s("bert.embeddings.token_type_embeddings.weight")?);
         let mut i = 0;
-        for row in &rows {
+        for row in rows {
             for (p, &id) in row.iter().enumerate() {
                 let (w, ps) = (&word[id as usize * h..][..h], &pos[p * h..][..h]);
                 for (j, out) in x[i * h..][..h].iter_mut().enumerate() {
@@ -241,7 +268,7 @@ impl Bert {
             // runs on its own: it writes its rows to a block of tmp, [window][head][row][column], copied into ctx after
             let mut parts = vec![];
             let (mut rest, mut at) = (&mut tmp[..], 0);
-            for row in &rows {
+            for row in rows {
                 for head in 0..nh {
                     let (mine, tail) = rest.split_at_mut(row.len() * d);
                     parts.push((at * h + head * d, row.len(), mine));
@@ -265,7 +292,7 @@ impl Bert {
             }
             let mut windows = vec![];
             let (mut rest, mut from) = (&mut ctx[..], &tmp[..]);
-            for row in &rows {
+            for row in rows {
                 let (mine, tail) = rest.split_at_mut(row.len() * h);
                 windows.push((mine, &from[..row.len() * h], row.len()));
                 (rest, from) = (tail, &from[row.len() * h..]);
@@ -293,7 +320,7 @@ impl Bert {
         self.linear(x, "classifier", t, h, self.classes, &mut all)?;
         let mut out = Vec::with_capacity((t - 2 * rows.len()) * self.classes);
         let mut at = 0;
-        for row in &rows {
+        for row in rows {
             out.extend_from_slice(&all[(at + 1) * self.classes..(at + row.len() - 1) * self.classes]);
             at += row.len();
         }
