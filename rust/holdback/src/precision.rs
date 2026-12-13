@@ -51,6 +51,9 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?:/Users/|/home/|C:\\Users\\)[^/\\\s"']+([/\\][^\s"']+)"#,
         r"(?m)^([dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+)\s+\S+\s+(\S+)\s+(\d+)\s", // ls -l: mode and link count, group, size
         r"(?i)(?<=\bport )\d{2,5}\b",
+        // a port named by its key, as `port: 5432`, `"port": 5432`, `DB_PORT=5432`, `PGPORT=5433` or `端口：5432`;
+        // `passport` and `report` are other words
+        r#"(?i)(?:(?<![a-z])|(?<=\bpg))port["']?[ \t]*[:=][ \t]*["']?(\d{2,5})(?!\d)|端口[ \t：:]{0,2}(\d{2,5})(?!\d)"#,
         r"(?i)\b(?:no-?reply|do-?not-?reply)@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", // an address nobody reads
         r"\bClaude (?:Code|Opus|Sonnet|Haiku|Fable)\b(?: \d+(?:\.\d+)*)?", // the agent's own name, as in a commit trailer
         r"(?m)^\s*[-*] ([a-z][a-z0-9_-]*):(?= )", // the key of a definition list, as in a list of skills or commands
@@ -158,9 +161,27 @@ static QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)[?&](?:code|token|access_token|refresh_token|id_token|key|api_key|apikey|secret|sig|signature|password|pwd|auth)=([^&\s#]+)")
 });
 const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PWD|SECRET|(?:(?<![A-Za-z])TOKEN|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|_KEY|AUTH(?![a-z]))[A-Za-z0-9_.-]*";
+/// A key name that says its value is a secret, as `API_KEY`, `apiKey` or `auth`.
+static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)^{SECRET_KEY_NAME}$")));
 static CONFIG_SECRET: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r#"(?im)^\s*(?:export\s+)?(?:"?{SECRET_KEY_NAME}"?)\s*[:=]\s*["']?([^"'\s#,]{{6,}})"#)));
-static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)"{SECRET_KEY_NAME}"\s*:\s*"([^"]{{6,}})""#)));
+    LazyLock::new(|| re(&format!(r#"(?im)^\s*(?:export\s+)?(?:"?{SECRET_KEY_NAME}"?)\s*[:=]\s*{VALUE}"#)));
+/// A value after a key: the whole of a quoted one, spaces, `#` and `,` included, or else a bare run. The first group
+/// that took part is the value, see `value_of`.
+const VALUE: &str = r#"(?:"((?:[^"\\\r\n]|\\.){6,})"|'([^'\r\n]{6,})'|["']?([^"'\s#,]{6,}))"#;
+static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)"{SECRET_KEY_NAME}"\s*:\s*"((?:[^"\\]|\\.){{6,}})""#)));
+/// A password on a command line: `--password=...`, `mysql -p...` with the password joined to the flag, `redis-cli -a ...`.
+static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let value = r#"(?:"((?!\$)[^"\r\n]+)"|'((?!\$)[^'\r\n]+)'|([^\s"'$-][^\s"']*))"#;
+    vec![
+        re(&format!(r#"(?i)(?:^|[\s"'])--(?:[a-z]+-)?(?:password|passwd)={value}"#)),
+        re(&format!(r#"(?m)(?:^|[\s;&|(/])(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)(?=[ \t])[^\n|;&]*?\s-p{value}"#)),
+        re(&format!(r#"(?m)(?:^|[\s;&|(/])redis-cli(?=[ \t])[^\n|;&]*?\s-a[ \t]+{value}"#)),
+    ]
+});
+/// The author column of `git blame`, with the date as `--date=short` or the default writes it.
+static BLAME_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?m)^\^?[0-9a-f]{7,40}(?:[ \t]+\S+)?[ \t]+\(([^()\n]+?)[ \t]+\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2} [+-]\d{4})?[ \t]+\d+\)")
+});
 // Quoted credential arguments on Python decorator lines. Other calls retain the existing detection rules.
 static DECORATOR_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[ \t]*(?:[0-9]+[ \t]+)?@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[ \t]*\([^\r\n]*"));
 static CALL_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -188,7 +209,7 @@ static JOINED_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9]*(?:[
 /// A word that announces a secret somewhere in the text just before a value ("the password is ...").
 /// Excludes plural/compound words such as `max_tokens` and `tokenizer`.
 static SECRET_NEAR: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)secret|(?:(?<![A-Za-z])token|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|passw|passphrase|pwd|credential|\bkey\b|\bpin\b")
+    re(r"(?i)secret|(?:(?<![A-Za-z])token|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|passw|passphrase|(?<![a-z])pass[ \t]*[:=]|pwd|credential|\bkey\b|\bpin\b")
 });
 static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^[\w().-]+\.(?:toml|lock|rs|md|json|jsonl|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig|pdf|png|jpe?g|gif|webp|svg|tex|bib|docx|xlsx|pptx|zip|tar|gz|whl|mp3|mp4|wav)$")
@@ -198,6 +219,8 @@ static FLOAT_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:0|[1-9]\d{0,5})\.\
 /// Numeric timestamps, durations, decimals and ranges mistaken for URLs (`99`, `99.99`, `12.34-56.78`), not
 /// multi-dot SSNs (`179.03.7418`), dotted phone numbers or IP addresses (`203.0.113.42`).
 static NUMERIC_URL: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,5}(?:\.\d{1,4})?(?:-\d{1,5}(?:\.\d{1,4})?)?$"));
+/// An IBAN, also in groups of four as it is printed.
+static IBAN: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b"));
 static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
 /// True for a name such as `aarch64-apple-darwin` or `privacy-filter-q4`: it has a plain word in it and no
 /// long part that mixes letters and digits, as a random token would.
@@ -209,15 +232,27 @@ fn is_name(value: &str) -> bool {
 }
 
 /// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends,
-/// and the byte offset where that run starts.
+/// and the byte offset where that run starts. Other characters at the span's own ends are not part of it: the run
+/// around `=db.example.test` is the host, not `DB_HOST=db.example.test`.
 fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
     let name_char = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let span = &text[start..end];
+    let lead = span.len() - span.trim_start_matches(|c: char| !name_char(c)).len();
+    let tail = span.len() - span.trim_end_matches(|c: char| !name_char(c)).len();
+    let (start, end) = if lead + tail < span.len() { (start + lead, end - tail) } else { (start, end) };
     let s = text[..start].char_indices().rev().take_while(|&(_, c)| name_char(c)).last().map_or(start, |(i, _)| i);
     let e = end + text[end..].chars().take_while(|&c| name_char(c)).count();
     let raw = &text[s..e];
     let trimmed = raw.trim_start_matches(['.', '-', '_']);
     let lead = raw.len() - trimmed.len();
     (s + lead, trimmed.trim_end_matches(['.', '-', '_']))
+}
+
+/// The key that the value at byte offset `at` is assigned to: `API_KEY` in `API_KEY=value`, `apiKey` in `apiKey = "value"`.
+fn key_before(text: &str, at: usize) -> &str {
+    let head = text[..at].trim_end_matches([' ', '\t', '=', ':', '"', '\'']);
+    let from = head.char_indices().rev().take_while(|&(_, c)| c.is_ascii_alphanumeric() || "-_.".contains(c)).last().map_or(head.len(), |(i, _)| i);
+    &head[from..]
 }
 
 /// The whitespace-delimited token around a span, trimmed of outer punctuation, when it names a file (including CJK names).
@@ -266,12 +301,50 @@ fn decorator_credentials(text: &str) -> Vec<(usize, usize, usize)> {
     args
 }
 
+/// The first group of a match that took part: the value, where a rule has one group per way to quote it.
+fn value_of<'t>(c: &fancy_regex::Captures<'t, str>) -> fancy_regex::Match<'t> {
+    (1..c.len()).find_map(|g| c.get(g)).expect("a value group")
+}
+
 fn group_spans(rx: &Regex, text: &str, group: usize, label: &str, out: &mut Vec<Span>) {
     for c in rx.captures_iter(text).flatten() {
         if let Some(m) = c.get(group) {
             out.push(Span { start: m.start(), end: m.end(), label: label.to_string() });
         }
     }
+}
+
+/// Type names that a field named like a secret is declared with in code.
+const TYPE_WORDS: &[&str] = &[
+    "String", "string", "str", "bool", "boolean", "number", "int", "integer", "float", "double", "char", "bytes", "Bytes", "i8", "i16", "i32",
+    "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "Option", "Optional", "Vec", "Box", "Arc", "Rc", "Cow",
+    "SecretStr", "SecretString", "SecretBytes", "Secret", "Zeroizing", "PathBuf", "Path", "Uuid", "UUID", "static", "Any", "any", "unknown",
+    "object", "None",
+];
+
+/// A variable that a template, a shell or a format string fills in: `${DB_PASSWORD}`, `$TOKEN`, `{secret}`,
+/// `{{ api_key }}`. A default after it, as in `${DB_PASSWORD:-...}`, is a value and does not match, and neither
+/// does a value that only starts with `$`, as `$uperS3cret` in a dotenv file.
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:(?:\$\{|\{\{|\{)[ \t]*([A-Za-z_][A-Za-z0-9_.]*)[ \t]*\}{1,2}|\$([A-Z_][A-Z0-9_]*))$"));
+
+/// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value. A
+/// name that mixes letters and digits like a random token (`{k7Qz9fPw2}`) may be a value in braces.
+fn reference(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].len() - text[..start].trim_end_matches(['$', '{', ' ']).len();
+    let after = text[end..].len() - text[end..].trim_start_matches(['}', ' ']).len();
+    let token = text[start - before.min(3)..end + after.min(3)].trim();
+    let Ok(Some(c)) = REFERENCE.captures(token) else { return false };
+    let name = value_of(&c).as_str();
+    let random = name.len() >= 8 && name.contains(|c: char| c.is_ascii_digit()) && name.contains(|c: char| c.is_ascii_lowercase());
+    token.matches('{').count() == token.matches('}').count() && !random
+}
+
+/// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
+/// in no context, and a word that would be replaced all over the code once it is a known value.
+fn type_name(value: &str) -> bool {
+    let mut words = value.split(|c: char| "<>[]&,;'() ".contains(c)).filter(|w| !w.is_empty()).peekable();
+    words.peek().is_some() && words.all(|w| TYPE_WORDS.contains(&w))
 }
 
 fn rule_spans(text: &str) -> Vec<Span> {
@@ -290,8 +363,19 @@ fn rule_spans(text: &str) -> Vec<Span> {
     for (_, start, end) in decorator_credentials(text) {
         out.push(Span { start, end, label: "secret".into() });
     }
-    for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET] {
-        group_spans(rx, text, 1, "secret", &mut out);
+    for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET].into_iter().chain(CLI_SECRET.iter()) {
+        for c in rx.captures_iter(text).flatten() {
+            let m = value_of(&c);
+            if !type_name(m.as_str()) && !reference(text, m.start(), m.end()) {
+                out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
+            }
+        }
+    }
+    for c in BLAME_AUTHOR.captures_iter(text).flatten() {
+        let m = c.get(1).unwrap();
+        if m.as_str() != "Not Committed Yet" {
+            out.push(Span { start: m.start(), end: m.end(), label: "private_person".into() });
+        }
     }
     // a login name, in a home folder or as the owner in `ls -l`, which the detector finds in some listings only
     for rx in [&*PATH_USER, &*LS_OWNER] {
@@ -420,7 +504,7 @@ fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
     // the name of a config key is kept even when the detector takes `NAME=value` as one secret
     out.extend(decorator_credentials(text).into_iter().map(|(key, value, _)| (key, value)));
     for c in [&*CONFIG_SECRET, &*JSON_SECRET].into_iter().flat_map(|rx| rx.captures_iter(text).flatten()) {
-        out.push((c.get(0).unwrap().start(), c.get(1).unwrap().start()));
+        out.push((c.get(0).unwrap().start(), value_of(&c).start()));
     }
     // the header of a CSV, such as `name,email,plan`: the first line of a block of lines with the same number of
     // commas, made of field names, one of them a word like name or email
@@ -450,9 +534,16 @@ fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
     out
 }
 
-/// The whole run of digits around an account number that is only a piece of it.
-fn whole_number(text: &str, sp: &Span) -> Option<Span> {
-    if sp.label != "account_number" || !text[sp.start..sp.end].bytes().all(|b| b.is_ascii_digit()) {
+/// The whole run of digits around an account number that is only a piece of it, or the whole IBAN that it is a piece of.
+fn whole_number(text: &str, sp: &Span, ibans: &[Range]) -> Option<Span> {
+    if sp.label != "account_number" {
+        return None;
+    }
+    if let Some(&(s, e)) = ibans.iter().find(|&&(s, e)| s < sp.end && sp.start < e) {
+        let (start, end) = (s.min(sp.start), e.max(sp.end));
+        return (start < sp.start || end > sp.end).then(|| Span { start, end, label: sp.label.clone() });
+    }
+    if !text[sp.start..sp.end].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let start = sp.start - text[..sp.start].bytes().rev().take_while(u8::is_ascii_digit).count();
@@ -556,6 +647,7 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
     let rules = rule_spans(text);
     let holes = protected(text, &rules);
     let paths: Vec<Range> = FILE_PATH.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
+    let ibans: Vec<Range> = IBAN.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
     let namespaced: Vec<Range> = NAMESPACED
         .captures_iter(text)
         .flatten()
@@ -567,7 +659,7 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         // a piece of a longer number stands for the whole number: `43` alone in the constant
         // `76624777043294442917917351357515459181` would break it, and would then be replaced wherever 43 appears
         let whole;
-        let sp = match whole_number(text, sp) {
+        let sp = match whole_number(text, sp, &ibans) {
             Some(run) => {
                 whole = run;
                 &whole
@@ -585,7 +677,11 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         // inside such a name, like the end of the pod name `tickets-svc-3de40b-xbgw0`, is judged by the whole name
         let value = &text[sp.start..sp.end];
         let (name_start, name) = enclosing_name(text, sp.start, sp.end);
-        let named_secret = SECRET_NEAR.is_match(chars_before(text, sp.start, 32)).unwrap_or(false);
+        // the words before the span, and before the name in it: `DB_PASS=` before `=correct-horse-battery`; a span with
+        // punctuation at its ends is also named by the key it is assigned to, as `API_KEY` before `=correct-horse-battery`
+        let punct = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let named_secret = [sp.start, name_start].iter().any(|&at| SECRET_NEAR.is_match(chars_before(text, at, 32)).unwrap_or(false))
+            || ((value.starts_with(punct) || value.ends_with(punct)) && SECRET_KEY.is_match(key_before(text, name_start)).unwrap_or(false));
         if matches!(sp.label.as_str(), "secret" | "private_address") && is_name(name) && !named_secret {
             continue;
         }
@@ -607,6 +703,12 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         }
         let option = option_name(text, sp.start, sp.end);
         if matches!(sp.label.as_str(), "private_person" | "private_address") && option.is_some() {
+            continue;
+        }
+        // a type or a variable is not a secret: `str` in `db_password: str`, `secret` in `api_key: {secret}`
+        let token = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let whole = !token(text[..sp.start].chars().next_back()) && !token(text[sp.end..].chars().next());
+        if sp.label == "secret" && whole && (type_name(value) || reference(text, sp.start, sp.end)) {
             continue;
         }
         // a short cluster of flags is not a secret: `fsS` in `curl -fsS`; `-pS3cret` may still hold a password
@@ -965,6 +1067,130 @@ mod tests {
                 }
             }
             assert!(cut.is_empty(), "{} replaced only part of {cut:?}", detector.name());
+        }
+    }
+
+    /// A text with `«secret»` and `‹useful›` marks -> the text without marks and the byte ranges of each kind.
+    fn marked(src: &str) -> (String, Vec<super::Range>, Vec<super::Range>) {
+        let (mut text, mut secret, mut useful, mut open) = (String::new(), vec![], vec![], vec![]);
+        for c in src.chars() {
+            match c {
+                '«' | '‹' => open.push((c, text.len())),
+                '»' | '›' => {
+                    let (kind, start) = open.pop().unwrap();
+                    assert_eq!((kind, c), if kind == '«' { ('«', '»') } else { ('‹', '›') });
+                    if kind == '«' { &mut secret } else { &mut useful }.push((start, text.len()));
+                }
+                _ => text.push(c),
+            }
+        }
+        assert!(open.is_empty());
+        (text, secret, useful)
+    }
+
+    /// The same kind of token in two roles: a port beside a password, a path beside a token, a code name beside a
+    /// person, a date or an ID beside private account data, also after CJK text and emoji and inside quotes. Every
+    /// character of a `«secret»` must be replaced, and no character of a `‹useful›` token. Prints positions, never
+    /// values.
+    #[test]
+    fn paired_roles_cover_secrets_and_keep_useful_tokens() {
+        let cases: &[&str] = &[
+            // a port beside a password
+            "postgres://app_user:«Fake-Pw-7731x»@‹db.example.test›:‹5432›/‹orders›",
+            "postgres://svc:«5432FakePw»@‹db.example.test›:‹5432›/app",
+            "DB_HOST=‹db.example.test›\nDB_PORT=‹5432›\nDB_PASSWORD=«fake-Pass-5432»\n",
+            "database:\n  host: ‹db.example.test›\n  port: ‹5432›\n  password: \"«fake yaml pass 5432»\"\n",
+            "export PGPORT=‹5433› PGPASSWORD=«Fake5433pw»",
+            "psql -h ‹db.example.test› -p ‹5432› -U app --password=«FakeCli5432pw»",
+            "mysql -h ‹127.0.0.1› -P ‹3306› -u root -p«FakeMy3306pw» ‹orders›",
+            "redis-cli -h ‹cache.example.test› -p ‹6379› -a «FakeRedis6379pw» PING",
+            "DB_PORT=‹5432› DB_PASSWORD=«pw5432fake5432»",
+            "port: ‹5432›\npin: «5432»",
+            // a path beside a token
+            "$ cat ‹/srv/fixture-app/.env.local›\nAPI_TOKEN=«tok-fake-8Hq2Lm9Zr4Xw»\n",
+            "GET https://‹api.example.test›‹/v1/files/report-2026.csv›?token=«FakeQueryTok9921» 200",
+            "curl -H \"Authorization: Bearer «FakeBearer0123456789abc»\" https://‹api.example.test›‹/v2/items/42›",
+            "‹/home/runner/work/app/config.json›: \"api_key\": \"«fake_key_Zx81Qm77Lp»\"",
+            // a code name beside a person
+            "def ‹get_user_name›(‹user_id›):\n    # reviewed by «Odalys Fenwright»\n    return users[‹user_id›].name\n",
+            "‹a1b2c3d4› («Odalys Fenwright» ‹2026-03-14›  ‹12›) fn ‹apply_discount›(order: &Order) {",
+            "^‹a1b2c3d4› src/‹billing.rs› («Teodor Quillam» ‹2026-03-14 09:30:00 +0100› ‹13›)     let ‹rate› = ‹0.15›;",
+            "const reviewer = \"«Teodor Quillam»\";\nexport function ‹assignReviewer›(‹prId›) {}",
+            "class ‹QuillamExporter›:  # owner: «Teodor Quillam»",
+            // a date or an ID beside private account data
+            "{\"created_at\": \"‹2026-03-14T09:30:00Z›\", \"request_id\": \"‹req_8f2a9c1d7e›\", \"iban\": \"«DE00 1234 5678 9012 3456 78»\"}",
+            "DOB: «1984-07-21», joined ‹2026-03-14›",
+            "Ticket ‹ABC-1234› opened by Customer ID «48213» on ‹2026-03-14›",
+            "Order ‹ORD-2026-0412› paid from account «4410228891» on ‹2026-03-14›",
+            // a type beside a value: a field named like a secret is declared with a type, and assigned a secret
+            "struct Config {\n    api_key: ‹String›,\n    token: ‹Option<String>›,\n}",
+            "interface Config {\n  apiKey: ‹string›;\n  password: ‹string›;\n}",
+            "class Settings(BaseModel):\n    secret_key: ‹SecretStr›\n    db_password: ‹str›\n",
+            "api_key_type: ‹String›\napi_key: «StringFake77»\n",
+            // a variable beside a value
+            "environment:\n  DB_PASSWORD: ‹${DB_PASSWORD}›\n  API_TOKEN: ‹$API_TOKEN›\n  DB_PORT: ‹5432›\n",
+            "password: ${DB_PASSWORD:-«fake-default-pw»}",
+            "let line = format!(\"api_key: {‹secret›}\");\nlet header = format!(\"token: {{ ‹token› }}\");",
+            "api_key: «Zq7Lm2xFake»\n",
+            "DB_PASSWORD=«$uperFake5ecret»\nAPI_KEY=«{k7Qz9fPw2x}»\n",
+            // offsets after CJK text and emoji, quotes and punctuation
+            "✅ 已通知 «odalys.fenwright@example.test»，端口 ‹5432› 已开放",
+            "🔐 DATABASE_URL=\"postgres://svc:«Fake-Pw-77x»@‹db.example.test›:‹5432›/app\"",
+            "数据库密码：«FakePw-5432-zz»，端口：‹5432›",
+            "password='«Fake;Pw,5432»'",
+            "PASSWORD=\"«abc#def5432»\"",
+            "{\"password\": \"«Fake\\\"Pw5432»\", \"port\": ‹5432›}",
+        ];
+        let mut failures = vec![];
+        for mut detector in detectors() {
+            for (i, src) in cases.iter().enumerate() {
+                let (text, secret, useful) = marked(src);
+                let spans = super::refine(&text, &super::detect_prose(&mut detector, &text).unwrap());
+                let covered = |at: usize| spans.iter().any(|s| s.start <= at && at < s.end);
+                let labels = |s: usize, e: usize| spans.iter().filter(|sp| sp.start < e && s < sp.end).map(|sp| sp.label.as_str()).collect::<Vec<_>>();
+                for (k, &(s, e)) in secret.iter().enumerate() {
+                    let chars: Vec<usize> = text[s..e].char_indices().map(|(j, _)| s + j).collect();
+                    let open = chars.iter().filter(|&&at| !covered(at)).count();
+                    if open > 0 {
+                        failures.push(format!("{} case {i} secret {k}: {open} of {} characters left, found {:?}", detector.name(), chars.len(), labels(s, e)));
+                    }
+                }
+                for (k, &(s, e)) in useful.iter().enumerate() {
+                    if spans.iter().any(|sp| sp.start < e && s < sp.end) {
+                        failures.push(format!("{} case {i} useful {k}: replaced as {:?}", detector.name(), labels(s, e)));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+
+        // the same rules keep their secret evidence: a key that names a password, a number named as a passport
+        let left = |src: &str, label: &str| {
+            let (text, secret, _) = marked(src);
+            let spans = super::refine(&text, &[Span { start: secret[0].0 - 1, end: secret[0].1, label: label.into() }]);
+            text[secret[0].0..secret[0].1].char_indices().filter(|&(j, _)| !spans.iter().any(|s| s.start <= secret[0].0 + j && secret[0].0 + j < s.end)).count()
+        };
+        assert_eq!(left("DB_PASS=«correct-horse-battery»", "secret"), 0);
+        assert_eq!(left("PASS: «correct-horse-battery»", "secret"), 0);
+        assert_eq!(left("docker run -e API_KEY=«correct-horse-battery-staple» app", "secret"), 0);
+        assert_eq!(left("const apiKey = \"«correct-horse-battery-staple»\";", "secret"), 0);
+        let host = "docker run -e DB_HOST=db.example.org app";
+        let at = host.find('=').unwrap();
+        assert!(super::refine(host, &[Span { start: at, end: at + 15, label: "secret".into() }]).is_empty());
+        // a variable in double braces, with spaces inside, is judged with both closing braces
+        let tpl = "Bearer {{ DB_PASSWORD }}";
+        let at = tpl.find('D').unwrap();
+        assert!(super::refine(tpl, &[Span { start: at, end: at + 11, label: "secret".into() }]).is_empty());
+        assert_eq!(left("PASSPORT=«12345»", "account_number"), 0);
+        assert_eq!(left("passport: «12345»", "account_number"), 0);
+        // and they find nothing where no value is given: a password prompt, a variable, an uncommitted line
+        for text in [
+            "mysql -u root -p orders",
+            "mysqldump --password=$DB_PASSWORD orders",
+            "pip install mysql-connector -pre",
+            "00000000 (Not Committed Yet 2026-03-14  12) x = 1",
+        ] {
+            assert!(super::refine(text, &[]).is_empty(), "{text}");
         }
     }
 }
