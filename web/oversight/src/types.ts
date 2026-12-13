@@ -96,10 +96,31 @@ export interface AuditPayload {
     uncovered_changed_lines: number;
     coverage_pct: number | null;
     files: Record<string, { covered: number[]; uncovered: number[] }>;
+    /** Changed files the coverage report has no data for: unmeasured, not uncovered. */
+    missing_files?: string[];
   };
   configured_runners?: string[];
+  /** Whether holdback read the whole session. Turn statuses mean nothing unless this is `complete`. */
+  evidence: Evidence;
   alert_counts: Record<string, number>;
   alerts: AlertItem[];
   turns: TurnItem[];
   locks: LockItem[];
+}
+
+export interface EvidenceIssue {
+  code: string;
+  detail: string;
+}
+
+export interface Evidence {
+  status: "complete" | "incomplete" | "unreadable" | string;
+  issues: EvidenceIssue[];
+  recovery: string | null;
+}
+
+/** The body of a failed `/api` request. A session holdback cannot read carries `evidence`. */
+export interface ApiError {
+  error?: string;
+  evidence?: Evidence;
 }
