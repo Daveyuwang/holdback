@@ -752,6 +752,33 @@ mod tests {
         assert_eq!(hook_answer(current, &event.to_string(), &event, Duration::from_secs(10)).await, r#"{"answer":1}"#);
     }
 
+    /// A holdback serve that refuses this hook's secret, or fails on the event, gets a denied PreToolUse call and
+    /// withheld PostToolUse output.
+    #[test]
+    fn a_refused_or_failed_hook_answer_fails_closed() {
+        run_child("tests::child_a_refused_or_failed_hook_answer", &[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_refused_or_failed_hook_answer_fails_closed"]
+    async fn child_a_refused_or_failed_hook_answer() {
+        in_child();
+        for (code, reason) in [(401, "refused this hook's secret"), (500, "is not running")] {
+            let status = axum::http::StatusCode::from_u16(code).unwrap();
+            let app = axum::Router::new()
+                .route("/_holdback/status", axum::routing::get(|| async { axum::Json(json!({"version": setup::VERSION, "detector": "distilled"})) }))
+                .route("/_holdback/hook", axum::routing::post(move || async move { (status, "no answer") }));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let pre = answer(port, &pre_tool_use(), Duration::from_secs(10)).await;
+            assert_eq!(pre["hookSpecificOutput"]["permissionDecision"], "deny", "{code}");
+            assert!(pre["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains(reason), "{code}: {pre}");
+            let post = answer(port, &post_tool_use(), Duration::from_secs(10)).await;
+            assert!(post["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap().starts_with("[withheld: "), "{code}: {post}");
+        }
+    }
+
     /// M3-13: only a JSON object with a `hook_event_name` is a hook event; `holdback hook` answers nothing else.
     #[test]
     fn hook_event_takes_only_hook_events() {

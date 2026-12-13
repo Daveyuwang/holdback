@@ -1194,7 +1194,8 @@ mod tests {
             .collect()
     }
 
-    /// G2: a request that holdback cannot redact is not sent. A body that is not JSON, sent to each of the three
+    /// G2: a request that holdback cannot redact is not sent. A body that is not JSON, or JSON that is cut short,
+    /// names a member twice, holds bytes that are not UTF-8 or goes on after its value, sent to each of the three
     /// protocols, gets 502, and the status counts it by its path, without its content.
     #[tokio::test]
     async fn sends_nothing_it_cannot_redact() {
@@ -1203,8 +1204,12 @@ mod tests {
         let (base, store) = serve_proxy(&up).await;
         let client = reqwest::Client::new();
         let bodies = [
-            ("text/plain", format!("Contact {EMAIL} about the refund.")),
-            ("multipart/form-data; boundary=b", format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n\r\nContact {EMAIL}\r\n--b--\r\n")),
+            ("text/plain", format!("Contact {EMAIL} about the refund.").into_bytes()),
+            ("multipart/form-data; boundary=b", format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n\r\nContact {EMAIL}\r\n--b--\r\n").into_bytes()),
+            ("application/json", format!(r#"{{"model":"m","messages":[{{"role":"user","content":"Contact {EMAIL}"}}"#).into_bytes()),
+            ("application/json", format!(r#"{{"model":"m","messages":[],"messages":[{{"role":"user","content":"Contact {EMAIL}"}}]}}"#).into_bytes()),
+            ("application/json", [format!(r#"{{"model":"m","messages":[{{"role":"user","content":"Contact {EMAIL} "#).as_bytes(), b"\xff\xfe\"}]}"].concat()),
+            ("application/json", format!(r#"{{"model":"m","messages":[]}} {{"content":"Contact {EMAIL}"}}"#).into_bytes()),
         ];
         let paths = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
         for path in paths {
@@ -1219,7 +1224,7 @@ mod tests {
         assert!(!status_of(&base, &store).await.to_string().contains(EMAIL));
         let rows = unredacted_rows(&base, &store).await;
         for path in paths {
-            assert!(rows.contains(&format!("failed POST up {path} 2")), "{rows:?}");
+            assert!(rows.contains(&format!("failed POST up {path} {}", bodies.len())), "{rows:?}");
         }
     }
 
@@ -1240,7 +1245,7 @@ mod tests {
     }
 
     /// G3: a JSON `POST` to a path that holdback does not redact is refused with an error that names its method and
-    /// path, and nothing is sent.
+    /// path, one to an upstream that holdback does not know gets 404, and nothing is sent.
     #[tokio::test]
     async fn refuses_a_json_post_to_a_path_it_does_not_redact() {
         use crate::hooks::tests::{EMAIL, PERSON};
@@ -1258,6 +1263,10 @@ mod tests {
             assert!(!answer.contains(PERSON) && !answer.contains(EMAIL), "{path}");
             assert!(answer.contains(&format!("holdback refused POST {path}:")), "{answer}");
         }
+        let resp = client.post(format!("{base}/elsewhere/v1/messages")).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let answer = resp.text().await.unwrap();
+        assert!(answer.contains("unknown upstream 'elsewhere'") && !answer.contains(PERSON) && !answer.contains(EMAIL), "{answer}");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "a refused request reached the upstream");
         let status = status_of(&base, &store).await.to_string();
         assert!(!status.contains(PERSON) && !status.contains(EMAIL));
