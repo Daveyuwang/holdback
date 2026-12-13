@@ -136,8 +136,11 @@ async fn api_sessions(State(st): State<Arc<WatchState>>) -> Response {
     if let Some(pinned) = &st.pinned_session {
         let p_str = pinned.display().to_string();
         if !list.iter().any(|x| x["path"].as_str() == Some(p_str.as_str())) {
-            let harness = if p_str.contains("/.codex/") || p_str.contains("rollout-") { "codex" } else { "claude" };
-            let label = pinned.file_stem().and_then(|s| s.to_str()).unwrap_or("session");
+            let harness = trace::harness_of(pinned);
+            let label = match p_str.rsplit_once('#') {
+                Some((_, sid)) if harness == "opencode" => sid,
+                _ => p_str.strip_prefix("opencode://").unwrap_or_else(|| pinned.file_stem().and_then(|s| s.to_str()).unwrap_or("session")),
+            };
             let size_kb = pinned.metadata().map_or(0, |m| m.len() / 1024);
             list.insert(
                 0,
@@ -535,6 +538,14 @@ mod tests {
         assert!(pkt.contains("Locked verified units"));
         assert!(pkt.contains("A3_STALE_TEST_CLAIM"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pinned session is named by the client that wrote it, also for an OpenCode database and session id.
+    #[test]
+    fn watch_api_names_a_pinned_session_by_its_client() {
+        for (path, harness) in [("/tmp/x/opencode.db#ses_a1", "opencode"), ("opencode://ses_a1", "opencode"), ("/tmp/.codex/sessions/rollout-1.jsonl", "codex"), ("/tmp/p/abc.jsonl", "claude")] {
+            assert_eq!(trace::harness_of(std::path::Path::new(path)), harness, "{path}");
+        }
     }
 
     /// A session the workbench cannot read in full says so: as incomplete evidence with an alert in front, or,

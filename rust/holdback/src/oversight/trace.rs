@@ -1234,10 +1234,23 @@ pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Resul
     {
         return parse_opencode_session(Path::new(db_str), sid, custom);
     }
-    if s.contains("/.codex/") || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
+    if harness_of(path) == "codex" {
         parse_codex_session(path, custom)
     } else {
         parse_claude_session(path, custom)
+    }
+}
+
+/// The client that wrote the session at `path`: `opencode` for `opencode://ID` and `DB.db#ID`, `codex` for a Codex
+/// rollout, otherwise `claude`.
+pub fn harness_of(path: &Path) -> &'static str {
+    let s = path.to_string_lossy();
+    if s.starts_with("opencode://") || s.rsplit_once('#').is_some_and(|(db, _)| db.ends_with(".db")) {
+        "opencode"
+    } else if s.contains("/.codex/") || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
+        "codex"
+    } else {
+        "claude"
     }
 }
 

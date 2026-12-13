@@ -146,7 +146,8 @@ export default function App() {
 
   const audit = view.kind === "report" ? view.audit : null;
   const stale = view.kind === "report" ? view.stale : null;
-  const judged = audit?.evidence?.status === "complete";
+  // a stale report shows no verdict as current: a clean turn of the last report reads "Not judged"
+  const judged = audit?.evidence?.status === "complete" && !stale;
   const blocked = stale ? "Off until a refresh succeeds: the report on screen may be out of date." : null;
 
   const repoPath = audit?.repo || repo;
@@ -445,7 +446,7 @@ export default function App() {
       } else if (result.kind === "no_finding") {
         body = (
           <>
-            <Heading tone="ok" title="Nothing to flag">
+            <Heading tone={stale ? "muted" : "ok"} title={stale ? "Nothing flagged in the last report" : "Nothing to flag"}>
               holdback found no edit after the last passing check, no failed check left behind and no claim the runs do not
               back. Read the diff before you accept it.
             </Heading>
