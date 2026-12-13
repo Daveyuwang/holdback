@@ -336,7 +336,10 @@ fn reference(text: &str, start: usize, end: usize) -> bool {
     let token = text[start - before.min(3)..end + after.min(3)].trim();
     let Ok(Some(c)) = REFERENCE.captures(token) else { return false };
     let name = value_of(&c).as_str();
-    let random = name.len() >= 8 && name.contains(|c: char| c.is_ascii_digit()) && name.contains(|c: char| c.is_ascii_lowercase());
+    // An environment variable name is words joined by underscores. A name with digits and no underscore, or a long
+    // one that mixes digits with lowercase letters, reads as a value, so it stays replaced.
+    let digits = name.contains(|c: char| c.is_ascii_digit());
+    let random = digits && (!name.contains('_') || (name.len() >= 8 && name.contains(|c: char| c.is_ascii_lowercase())));
     token.matches('{').count() == token.matches('}').count() && !random
 }
 
@@ -1190,6 +1193,20 @@ mod tests {
             "pip install mysql-connector -pre",
             "00000000 (Not Committed Yet 2026-03-14  12) x = 1",
         ] {
+            assert!(super::refine(text, &[]).is_empty(), "{text}");
+        }
+    }
+
+    /// `$NAME` is left as a variable only when NAME reads as one: words joined by underscores. A dollar sign in front
+    /// of a value with digits does not make it a reference.
+    #[test]
+    fn a_dollar_value_with_digits_stays_replaced() {
+        for (text, value) in [("DB_PASSWORD=$QWERTY7\n", "QWERTY7"), ("--password=$ZX9KQ2PLM8", "ZX9KQ2PLM8")] {
+            let spans = super::refine(text, &[]);
+            let at = text.find(value).unwrap();
+            assert!(spans.iter().any(|s| s.start <= at && s.end >= at + value.len()), "{text}: {} spans", spans.len());
+        }
+        for text in ["DB_PASSWORD=$DB_PASS\n", "DB_PASSWORD=${DB_PASSWORD_2}\n", "--password=$PGPASSWORD"] {
             assert!(super::refine(text, &[]).is_empty(), "{text}");
         }
     }
