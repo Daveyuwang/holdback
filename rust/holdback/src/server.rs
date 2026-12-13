@@ -1573,7 +1573,7 @@ mod tests {
     /// The text of the last user message of a request in `kind`.
     fn last_user_text(kind: Kind, request: &Value) -> String {
         let list = if kind == Kind::Responses { &request["input"] } else { &request["messages"] };
-        list.as_array().into_iter().flatten().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).last().unwrap_or("").to_string()
+        list.as_array().into_iter().flatten().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).next_back().unwrap_or("").to_string()
     }
 
     /// A stand-in for the provider in all three protocols, by path, that keeps every request it receives. It answers
