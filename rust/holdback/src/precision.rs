@@ -161,6 +161,8 @@ static QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)[?&](?:code|token|access_token|refresh_token|id_token|key|api_key|apikey|secret|sig|signature|password|pwd|auth)=([^&\s#]+)")
 });
 const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PWD|SECRET|(?:(?<![A-Za-z])TOKEN|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|_KEY|AUTH(?![a-z]))[A-Za-z0-9_.-]*";
+/// A key name that says its value is a secret, as `API_KEY`, `apiKey` or `auth`.
+static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)^{SECRET_KEY_NAME}$")));
 static CONFIG_SECRET: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r#"(?im)^\s*(?:export\s+)?(?:"?{SECRET_KEY_NAME}"?)\s*[:=]\s*{VALUE}"#)));
 /// A value after a key: the whole of a quoted one, spaces, `#` and `,` included, or else a bare run. The first group
@@ -244,6 +246,13 @@ fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
     let trimmed = raw.trim_start_matches(['.', '-', '_']);
     let lead = raw.len() - trimmed.len();
     (s + lead, trimmed.trim_end_matches(['.', '-', '_']))
+}
+
+/// The key that the value at byte offset `at` is assigned to: `API_KEY` in `API_KEY=value`, `apiKey` in `apiKey = "value"`.
+fn key_before(text: &str, at: usize) -> &str {
+    let head = text[..at].trim_end_matches([' ', '\t', '=', ':', '"', '\'']);
+    let from = head.char_indices().rev().take_while(|&(_, c)| c.is_ascii_alphanumeric() || "-_.".contains(c)).last().map_or(head.len(), |(i, _)| i);
+    &head[from..]
 }
 
 /// The whitespace-delimited token around a span, trimmed of outer punctuation, when it names a file (including CJK names).
@@ -668,8 +677,11 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         // inside such a name, like the end of the pod name `tickets-svc-3de40b-xbgw0`, is judged by the whole name
         let value = &text[sp.start..sp.end];
         let (name_start, name) = enclosing_name(text, sp.start, sp.end);
-        // the words before the span, and before the name in it: `DB_PASS=` before `=correct-horse-battery`
-        let named_secret = [sp.start, name_start].iter().any(|&at| SECRET_NEAR.is_match(chars_before(text, at, 32)).unwrap_or(false));
+        // the words before the span, and before the name in it: `DB_PASS=` before `=correct-horse-battery`; a span with
+        // punctuation at its ends is also named by the key it is assigned to, as `API_KEY` before `=correct-horse-battery`
+        let punct = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let named_secret = [sp.start, name_start].iter().any(|&at| SECRET_NEAR.is_match(chars_before(text, at, 32)).unwrap_or(false))
+            || ((value.starts_with(punct) || value.ends_with(punct)) && SECRET_KEY.is_match(key_before(text, name_start)).unwrap_or(false));
         if matches!(sp.label.as_str(), "secret" | "private_address") && is_name(name) && !named_secret {
             continue;
         }
@@ -1160,6 +1172,11 @@ mod tests {
         };
         assert_eq!(left("DB_PASS=«correct-horse-battery»", "secret"), 0);
         assert_eq!(left("PASS: «correct-horse-battery»", "secret"), 0);
+        assert_eq!(left("docker run -e API_KEY=«correct-horse-battery-staple» app", "secret"), 0);
+        assert_eq!(left("const apiKey = \"«correct-horse-battery-staple»\";", "secret"), 0);
+        let host = "docker run -e DB_HOST=db.example.org app";
+        let at = host.find('=').unwrap();
+        assert!(super::refine(host, &[Span { start: at, end: at + 15, label: "secret".into() }]).is_empty());
         assert_eq!(left("PASSPORT=«12345»", "account_number"), 0);
         assert_eq!(left("passport: «12345»", "account_number"), 0);
         // and they find nothing where no value is given: a password prompt, a variable, an uncommitted line
