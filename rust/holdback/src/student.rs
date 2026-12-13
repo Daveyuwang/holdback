@@ -55,6 +55,20 @@ impl Student {
         Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model, tok, work: Work::default(), names, labelled: HashMap::new(), remembered: REMEMBERED })
     }
 
+    /// Test-only: forget every labelled window, so the next call classifies all of its windows.
+    #[cfg(test)]
+    pub fn forget_windows(&mut self) -> usize {
+        let n = self.labelled.len();
+        self.labelled.clear();
+        n
+    }
+
+    /// Test-only: how many windows the cache holds.
+    #[cfg(test)]
+    pub fn remembered_windows(&self) -> usize {
+        self.labelled.len()
+    }
+
     /// Private-value spans with byte offsets into `text`, non-overlapping and sorted.
     pub fn detect(&mut self, text: &str) -> Result<Vec<Span>> {
         let enc = self.tok.encode(text, false).map_err(|e| anyhow!("{e}"))?;

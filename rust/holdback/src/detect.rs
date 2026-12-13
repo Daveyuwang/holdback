@@ -179,6 +179,24 @@ impl Detector {
         }
     }
 
+    /// Test-only: forget the window cache of either detector.
+    #[cfg(test)]
+    pub fn forget_windows(&mut self) -> usize {
+        match self {
+            Detector::Filter(f) => f.forget_windows(),
+            Detector::Student(s) => s.forget_windows(),
+        }
+    }
+
+    /// Test-only: how many windows the detector's cache holds.
+    #[cfg(test)]
+    pub fn remembered_windows(&self) -> usize {
+        match self {
+            Detector::Filter(f) => f.remembered_windows(),
+            Detector::Student(s) => s.remembered_windows(),
+        }
+    }
+
     /// The name the status page and `holdback doctor` show.
     pub fn name(&self) -> &'static str {
         match self {
@@ -207,6 +225,20 @@ impl Filter {
         let labels = Labels::from_config(&cfg)?;
         let (start, end, trans) = labels.tables();
         Ok(Filter { model: Model::load(dir)?, work: Work::default(), bpe: tiktoken_rs::o200k_base()?, labels, start, end, trans, labelled: HashMap::new() })
+    }
+
+    /// Test-only: forget every labelled window.
+    #[cfg(test)]
+    pub fn forget_windows(&mut self) -> usize {
+        let n = self.labelled.len();
+        self.labelled.clear();
+        n
+    }
+
+    /// Test-only: how many windows the cache holds.
+    #[cfg(test)]
+    pub fn remembered_windows(&self) -> usize {
+        self.labelled.len()
     }
 
     /// Private-value spans with byte offsets into `text`, non-overlapping and sorted.

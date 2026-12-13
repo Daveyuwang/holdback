@@ -23,6 +23,17 @@ static WHOLE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[[A-
 static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Z0-9_]{0,48}$|(?<![\w\[])[A-Z][A-Z0-9_]{0,47}$").unwrap());
 const CACHE_LIMIT: usize = 4096;
 
+/// Test-only switches that remove one component, for `vault::contrib`. The shipped binary has no such state.
+#[cfg(test)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Ablate {
+    pub no_spread: bool,
+    pub no_history_reuse: bool,
+}
+
+#[cfg(test)]
+mod contrib;
+
 /// What `holdback review` shows for one replaced value.
 #[derive(Default)]
 struct Seen {
@@ -182,6 +193,9 @@ pub struct Vault {
     /// Saved values that today's rules would not replace. Their placeholders still restore; they no longer spread.
     retired: HashSet<String>,
     pub spread: Spread,
+    /// Test-only ablations for the contribution study: no known-value pass, no reuse of sent history.
+    #[cfg(test)]
+    pub(crate) ablate: Ablate,
     pub stats: HashMap<String, usize>,
 }
 
@@ -212,6 +226,8 @@ impl Vault {
             text_seen: HashMap::new(),
             retired: HashSet::new(),
             spread: Spread::Twice,
+            #[cfg(test)]
+            ablate: Ablate::default(),
             stats: HashMap::new(),
         }
     }
@@ -543,6 +559,28 @@ impl Vault {
         high_confidence_secrets(text).iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count()
     }
 
+    /// Whether the known-value pass runs; only a test can switch it off.
+    #[cfg(not(test))]
+    fn spread_enabled(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn spread_enabled(&self) -> bool {
+        !self.ablate.no_spread
+    }
+
+    /// Whether resent history reuses the string sent before; only a test can switch it off.
+    #[cfg(not(test))]
+    fn history_reuse_enabled(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn history_reuse_enabled(&self) -> bool {
+        !self.ablate.no_history_reuse
+    }
+
     /// Whether a known value is replaced where the detector did not find it.
     fn spreads(&self, value: &str, session: &str) -> bool {
         if self.lists.replace.contains(value) {
@@ -628,7 +666,9 @@ impl Vault {
             }
             out.push((sp.start, sp.end, ph));
         }
-        if let Some(known) = self.active.get(session_key) {
+        if self.spread_enabled()
+            && let Some(known) = self.active.get(session_key)
+        {
             for value in known {
                 if !text.contains(value.as_str()) || !self.spreads(value, session_key) {
                     continue;
@@ -686,9 +726,10 @@ impl Vault {
             self.history_clock += 1;
             let used = self.history_clock;
             let key = (upstream.to_string(), session.to_string(), slot.to_string(), text.to_string());
+            let reuse = allow_cached && self.history_reuse_enabled();
             if let Some(sent) = self.history_cache.get_mut(&key) {
                 sent.used = used;
-                if allow_cached {
+                if reuse {
                     wrote.extend(sent.wrote.iter().cloned());
                     return Ok(sent.text.clone());
                 }
