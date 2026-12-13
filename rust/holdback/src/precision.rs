@@ -297,12 +297,27 @@ fn value_of<'t>(c: &fancy_regex::Captures<'t, str>) -> fancy_regex::Match<'t> {
     (1..c.len()).find_map(|g| c.get(g)).expect("a value group")
 }
 
-/// Spans of the whole match (`group` 0) or of its value (`group` 1).
 fn group_spans(rx: &Regex, text: &str, group: usize, label: &str, out: &mut Vec<Span>) {
     for c in rx.captures_iter(text).flatten() {
-        let m = if group == 0 { c.get(0).unwrap() } else { value_of(&c) };
-        out.push(Span { start: m.start(), end: m.end(), label: label.to_string() });
+        if let Some(m) = c.get(group) {
+            out.push(Span { start: m.start(), end: m.end(), label: label.to_string() });
+        }
     }
+}
+
+/// Type names that a field named like a secret is declared with in code.
+const TYPE_WORDS: &[&str] = &[
+    "String", "string", "str", "bool", "boolean", "number", "int", "integer", "float", "double", "char", "bytes", "Bytes", "i8", "i16", "i32",
+    "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "Option", "Optional", "Vec", "Box", "Arc", "Rc", "Cow",
+    "SecretStr", "SecretString", "SecretBytes", "Secret", "Zeroizing", "PathBuf", "Path", "Uuid", "UUID", "static", "Any", "any", "unknown",
+    "object", "None",
+];
+
+/// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
+/// in no context, and a word that would be replaced all over the code once it is a known value.
+fn type_name(value: &str) -> bool {
+    let mut words = value.split(|c: char| "<>[]&,;'() ".contains(c)).filter(|w| !w.is_empty()).peekable();
+    words.peek().is_some() && words.all(|w| TYPE_WORDS.contains(&w))
 }
 
 fn rule_spans(text: &str) -> Vec<Span> {
@@ -322,7 +337,12 @@ fn rule_spans(text: &str) -> Vec<Span> {
         out.push(Span { start, end, label: "secret".into() });
     }
     for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET].into_iter().chain(CLI_SECRET.iter()) {
-        group_spans(rx, text, 1, "secret", &mut out);
+        for c in rx.captures_iter(text).flatten() {
+            let m = value_of(&c);
+            if !type_name(m.as_str()) {
+                out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
+            }
+        }
     }
     for c in BLAME_AUTHOR.captures_iter(text).flatten() {
         let m = c.get(1).unwrap();
@@ -653,6 +673,11 @@ pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
         }
         let option = option_name(text, sp.start, sp.end);
         if matches!(sp.label.as_str(), "private_person" | "private_address") && option.is_some() {
+            continue;
+        }
+        // a type is not a secret: `str` in `db_password: str`
+        let token = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if sp.label == "secret" && type_name(value) && !token(text[..sp.start].chars().next_back()) && !token(text[sp.end..].chars().next()) {
             continue;
         }
         // a short cluster of flags is not a secret: `fsS` in `curl -fsS`; `-pS3cret` may still hold a password
@@ -1066,6 +1091,11 @@ mod tests {
             "DOB: «1984-07-21», joined ‹2026-03-14›",
             "Ticket ‹ABC-1234› opened by Customer ID «48213» on ‹2026-03-14›",
             "Order ‹ORD-2026-0412› paid from account «4410228891» on ‹2026-03-14›",
+            // a type beside a value: a field named like a secret is declared with a type, and assigned a secret
+            "struct Config {\n    api_key: ‹String›,\n    token: ‹Option<String>›,\n}",
+            "interface Config {\n  apiKey: ‹string›;\n  password: ‹string›;\n}",
+            "class Settings(BaseModel):\n    secret_key: ‹SecretStr›\n    db_password: ‹str›\n",
+            "api_key_type: ‹String›\napi_key: «StringFake77»\n",
             // offsets after CJK text and emoji, quotes and punctuation
             "✅ 已通知 «odalys.fenwright@example.test»，端口 ‹5432› 已开放",
             "🔐 DATABASE_URL=\"postgres://svc:«Fake-Pw-77x»@‹db.example.test›:‹5432›/app\"",
