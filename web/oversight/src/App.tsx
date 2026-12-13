@@ -163,7 +163,10 @@ export default function App() {
 
   const refresh = async () => {
     setPending(true);
+    const before = seq.current;
     const listed = await loadSessions();
+    // A session switch, lock or live read started while the list loaded is newer than this refresh.
+    if (seq.current !== before) return;
     const path = session || listed || "";
     if (!session && path) setSession(path);
     await loadAudit(path);
