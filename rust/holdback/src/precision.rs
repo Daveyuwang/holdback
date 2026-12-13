@@ -556,15 +556,36 @@ fn subtract(span: &Span, holes: &[Range]) -> Vec<Range> {
 
 /// Detector spans -> refined spans, non-overlapping and sorted.
 pub fn refine(text: &str, spans: &[Span]) -> Vec<Span> {
-    let rules = rule_spans(text);
-    let holes = protected(text, &rules);
-    let paths: Vec<Range> = FILE_PATH.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
-    let namespaced: Vec<Range> = NAMESPACED
-        .captures_iter(text)
-        .flatten()
-        .filter(|c| !FIELD_WORDS.contains(&&c[1]))
-        .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end()))
-        .collect();
+    refine_with(text, spans, TextRules::of(text))
+}
+
+/// What `refine` finds in the text alone, before it sees the detector's spans, so that it can run beside the
+/// detector.
+pub struct TextRules {
+    rules: Vec<Span>,
+    holes: Vec<Range>,
+    paths: Vec<Range>,
+    namespaced: Vec<Range>,
+}
+
+impl TextRules {
+    pub fn of(text: &str) -> Self {
+        let rules = rule_spans(text);
+        let holes = protected(text, &rules);
+        let paths: Vec<Range> = FILE_PATH.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
+        let namespaced: Vec<Range> = NAMESPACED
+            .captures_iter(text)
+            .flatten()
+            .filter(|c| !FIELD_WORDS.contains(&&c[1]))
+            .map(|c| (c.get(0).unwrap().start(), c.get(0).unwrap().end()))
+            .collect();
+        TextRules { rules, holes, paths, namespaced }
+    }
+}
+
+/// `refine` with the text's rules already found.
+pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
+    let TextRules { rules, holes, paths, namespaced } = found;
     let mut kept = vec![];
     for sp in spans {
         // a piece of a longer number stands for the whole number: `43` alone in the constant
