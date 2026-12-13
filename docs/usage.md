@@ -52,12 +52,45 @@ through the proxy, `--no-service` to skip installing the background service, or 
 `holdback service status|install|uninstall` manages the background `holdback serve` service. `holdback doctor
 [--json]` checks the installation, proxy, service and harness configs and names the fix for anything wrong.
 
+### Check the setup
+
+`holdback doctor` reports four facts separately, so a listening port never counts as protection:
+
+| Line | Means |
+| --- | --- |
+| model ready | The pinned detector files are cached and match their SHA-256 sums. Doctor never downloads them. |
+| proxy listening | A holdback of this version answers on the port. Doctor names another version, or another program that holds the port. |
+| client configured | Which clients send their requests to the proxy, which use hook mode, and which keep their own gateway. |
+| traffic observed | Requests redacted and sent upstream, and hook events answered, since the proxy started. |
+
+Doctor ends with one `next:` step. With `--json`, stdout stays parseable and adds `state`, `next`, `readiness` and
+`limits` to the earlier fields. When something needs fixing, the exit status is 1 and stderr repeats the next step.
+
+| `state` | What happened | Next step |
+| --- | --- | --- |
+| `ready` | The proxy runs and has seen traffic, or the configured clients need no proxy | `holdback status` shows what was replaced |
+| `port_in_use` | Another program holds the port | Doctor names the `lsof` command that finds it and a free port for `holdback serve --port` and `holdback init --port` |
+| `stale_binary` | The running proxy is another version than this binary | `holdback service install --port <port>` restarts the service with this binary |
+| `missing_model` | A client needs the proxy and the detector is not cached | `holdback serve --port <port>` downloads it once (about 115 MB); `HF_ENDPOINT` picks a mirror |
+| `missing_key` | Codex is routed to the proxy without an API key | Set the key, or `holdback init --undo --harness codex`. With ChatGPT sign-in, `holdback watch` reviews a session afterwards and protects no request |
+| `proxy_down` | Clients are routed to the proxy and nothing answers | `holdback service install` or `holdback serve` |
+| `custom_gateway` | A client keeps its own gateway URL | `HOLDBACK_UPSTREAMS="gateway=<URL>" holdback service install --port <port>`, then point the client at `http://127.0.0.1:<port>/gateway` |
+| `needs_fix` | Another check failed | The fix that check names |
+| `not_configured` | No client is set up | `holdback init` |
+
+`holdback status` starts with the proxy's version, port and detector and ends with the traffic since it started.
+`holdback serve` checks the port before it loads the model, so a taken port fails at once with the same advice.
+
 ### Turn holdback off
 
 `holdback init --undo` takes out what `holdback init` wrote for every installed client, then removes the
 background service. Add `--harness NAME` to switch off one client and keep the service for the others, or
 `--dry-run` to preview the changes. Values you set yourself, such as a custom gateway URL, stay. A session started
 with `holdback run` changes no config and needs no undo, and session review has nothing to switch off.
+
+Undo restores each value and the order of keys. A JSON client file comes back byte for byte when it was written
+as two-space JSON with a final line break, and a Codex `config.toml` without a final line break gains one. The
+`<file>.before-holdback-<timestamp>` backups stay, each with a name of its own.
 
 `sh install.sh --uninstall` runs `holdback init --undo` and `holdback service uninstall` before it removes the
 binary. With Homebrew, run `holdback init --undo` before `brew uninstall holdback`: a client left pointing at the
@@ -189,6 +222,9 @@ single session without editing `~/.codex/config.toml`:
 ```bash
 holdback run codex
 ```
+
+`holdback run codex` stops before it starts the proxy when the key variable is not set, and says that a ChatGPT
+sign-in gets session review only.
 
 Custom `model_providers` use API-key authentication (`OPENAI_API_KEY` or `HOLDBACK_KEY_ENV`); ChatGPT OAuth
 subscription login does not route through custom `model_providers`, and Codex hooks do not support rewriting tool

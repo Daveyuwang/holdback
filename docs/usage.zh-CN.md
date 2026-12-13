@@ -40,9 +40,38 @@ holdback doctor
 
 `holdback service status|install|uninstall` 管理后台 `holdback serve` 服务。`holdback doctor [--json]` 检查安装、代理、后台服务和各 harness 配置，并给出修法。
 
+### 检查配置
+
+`holdback doctor` 把四件事分开报告，端口在监听并不等于请求受到保护：
+
+| 行 | 含义 |
+| --- | --- |
+| model ready | 固定版本的检测模型已缓存，且每个文件的 SHA-256 都对得上。doctor 不会下载模型。 |
+| proxy listening | 端口上是本版本的 holdback。若是其他版本，或端口被别的程序占用，doctor 会指明。 |
+| client configured | 哪些客户端把请求发给代理，哪些用钩子模式，哪些保留了自己的网关。 |
+| traffic observed | 代理启动以来已脱敏并发往上游的请求数，以及已回答的钩子事件数。 |
+
+doctor 最后给出一条 `next:`。加 `--json` 时，stdout 仍是可解析的 JSON，并在原有字段之外增加 `state`、`next`、`readiness` 和 `limits`。需要修复时退出码为 1，stderr 也会给出下一步。
+
+| `state` | 情况 | 下一步 |
+| --- | --- | --- |
+| `ready` | 代理在运行且已有流量，或已配置的客户端不需要代理 | `holdback status` 查看替换了什么 |
+| `port_in_use` | 端口被别的程序占用 | doctor 给出查找该程序的 `lsof` 命令，以及可用于 `holdback serve --port` 和 `holdback init --port` 的空闲端口 |
+| `stale_binary` | 正在运行的代理与当前可执行文件版本不同 | `holdback service install --port <port>` 用当前版本重启服务 |
+| `missing_model` | 有客户端需要代理，但检测模型尚未缓存 | `holdback serve --port <port>` 会下载一次（约 115 MB），`HF_ENDPOINT` 可指定镜像 |
+| `missing_key` | Codex 已接入代理，但没有 API key | 设置 key，或执行 `holdback init --undo --harness codex`。用 ChatGPT 登录时，`holdback watch` 可以事后审查会话，但不保护任何请求 |
+| `proxy_down` | 客户端已接入代理，但没有代理应答 | `holdback service install` 或 `holdback serve` |
+| `custom_gateway` | 客户端保留了自己的网关地址 | `HOLDBACK_UPSTREAMS="gateway=<URL>" holdback service install --port <port>`，再把客户端指向 `http://127.0.0.1:<port>/gateway` |
+| `needs_fix` | 其他检查未通过 | 按该检查给出的修法处理 |
+| `not_configured` | 没有配置任何客户端 | `holdback init` |
+
+`holdback status` 第一行给出代理的版本、端口和检测模型，最后一行给出启动以来的流量。`holdback serve` 会在加载模型前检查端口，端口被占用时立即失败，并给出同样的建议。
+
 ### 关闭 holdback
 
 `holdback init --undo` 会撤掉 `holdback init` 给每个已安装客户端写入的配置，然后卸载后台服务。加 `--harness NAME` 只关闭一个客户端，后台服务留给其他客户端继续用；加 `--dry-run` 先预览改动。你自己设置的值（例如自定义网关地址）会保留。用 `holdback run` 启动的会话不改配置，不需要撤销；会话审查也没有需要关闭的东西。
+
+撤销会还原每个值和键的顺序。JSON 格式的客户端文件如果原本是两个空格缩进并以换行结尾，会逐字节还原；末尾没有换行的 Codex `config.toml` 会多出一个换行。`<file>.before-holdback-<timestamp>` 备份会保留，且各自文件名不同。
 
 `sh install.sh --uninstall` 会先运行 `holdback init --undo` 和 `holdback service uninstall`，再删除可执行文件。用 Homebrew 安装的，要在 `brew uninstall holdback` 之前运行 `holdback init --undo`：客户端如果还指向代理，就连不上模型；Claude Code 插件开着 hook 模式时，找不到 `holdback` 命令就会拒绝工具调用。
 
@@ -130,6 +159,8 @@ holdback init --harness codex
 ```bash
 holdback run codex
 ```
+
+没有设置密钥变量时，`holdback run codex` 不会启动代理，并说明用 ChatGPT 登录只能做会话审查。
 
 自定义 `model_providers` 走 API 密钥认证（`OPENAI_API_KEY` 或 `HOLDBACK_KEY_ENV`）；ChatGPT OAuth 订阅登录不走自定义 `model_providers`，且 Codex 的 hook 不支持改写工具返回内容（无 `updatedToolOutput`）。Codex 使用百炼/Qwen 完成了两个文件编辑任务。本地 Responses 测试服务验证了 `holdback init` 和 `holdback run codex`，包括流式响应中的值还原。
 
