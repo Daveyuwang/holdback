@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.0.0
+
+The privacy commands, saved formats and proxy routes listed in the user guide are now the 1.x contract, and tests
+check them: the command and flag list, the documented environment variables, the proxy routes and upstream names,
+the placeholder syntax, saved files from 0.6.1 and 0.7.0, and a failed save that keeps the earlier file.
+
+- **Faster redaction, same output.** On an Apple M5 the proxy adds 7.8 ms to a new 900-character request (0.7.0:
+  12.8 ms), 10.6 ms after a one-line edit in 13 KB (23.4 ms), 374 ms to 48,000 new characters (414 ms), and serves
+  129 requests per second to four clients (78). Attention heads run in parallel, repeated windows are classified
+  once, the text rules run beside the detector, and short calls stay on the performance cores. Logits are bitwise
+  identical and the rewritten bytes match 0.7.0. The 250 ms goal for 48,000 characters and a 1.5 times gain from
+  four clients were not reached. [Proxy latency](docs/benchmarks.md#proxy-latency)
+- **A failed upstream stream now fails the client stream.** An error from the provider in the middle of a streamed
+  reply used to end the client's stream as if it had finished.
+- **Precision rules.** A field's type (`api_key: str`, `token: Option<String>`) and a variable that a template or
+  shell fills in (`${DB_PASSWORD}`, `{{ api_key }}`) are no longer taken for secrets; a dollar sign in front of a
+  value with digits, as `$QWERTY7`, does not make it a variable. Passwords joined to a command-line flag
+  (`--password=...`, `mysql -p...`, `redis-cli -a ...`) are replaced, and an IBAN printed in groups of four is
+  replaced whole. On the generated tasks, the detector with the rules still leaks 0 of 288 values for seeds 7 and 11.
+- **Setup readiness.** `holdback doctor` reports four checks (model, proxy, client, traffic) and one of nine states
+  with the next step; `--json` adds them for scripts. `holdback run codex` stops when the upstream key is missing.
+  Undoing Codex setup restores the file byte for byte when it was 2-space JSON with a final newline, and backups
+  get unique names. [Check the setup](docs/usage.md#check-the-setup)
+- **Hook failures.** When the local process answers a hook with an error, the denial now says it failed to check
+  the call and how to see why, instead of saying holdback is not running.
+- **Session review reads OpenCode 2.x.** Tool calls stored in OpenCode's `session_part` table are read, so the
+  0.7.0 field audit, which saw 0 of 395 OpenCode tool calls, is corrected in the
+  [oversight report](docs/report-oversight.md). A session whose evidence cannot be read whole raises
+  `A0_INCOMPLETE_EVIDENCE` instead of reporting nothing to flag, and a failure that a later run settled no longer
+  excuses a new one. The offline eval gained a 22-case layout group.
+- **Workbench.** The first screen leads with what to check, grouped findings and the diff behind each, and a
+  verdict from a report older than the session is shown muted. A pinned OpenCode session is named by its client.
+- **Local checks.** `bench/quick.py edit` drives a synthetic edit through the proxy in about two seconds, and
+  `bench/latency.py`, which pairs every proxied request with a direct one to the same local stub, replaces
+  `bench/speed.py`.
+- **Retired questions.** The field thresholds, quotas and human study planned for the session review were not run
+  for 1.0.0. Whether the review changes what people accept remains unmeasured.
+
 ## 0.7.0
 
 - Updated `serde_json` to 1.0.157 to fix two JSON deserialization advisories. [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
