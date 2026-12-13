@@ -47,9 +47,9 @@ From a Git repository where Claude Code, Codex or OpenCode has run, open the wor
 holdback watch
 ```
 
-The workbench opens at `127.0.0.1:8788` and lists the turns that need another look first. In the sample below, the agent reported “All 14 tests pass.” The page highlights that claim, shows that the agent edited `discount.rs` after the test run, and lists one changed line the tests missed. `Copy instructions` turns the findings into a prompt for the agent.
+The workbench opens at `127.0.0.1:8788` and leads with what to check. In the sample below, the agent said “All 14 tests pass.” The heading names the next step. Below it, the claim sits beside the evidence in order: the tests passed, then `discount.rs` and `ci.yml` changed, nothing reran before the claim, and coverage shows that line 10 never ran. The changed lines are one click away. A session that holdback cannot read in full says it cannot be judged instead of looking clean. `Copy instructions` turns the findings into a prompt for the agent; nothing is sent for you.
 
-![Sample review of a billing change. The page flags two turns, highlights the claim that all 14 tests pass, and marks discount.rs as edited after the last test run.](docs/oversight-demo.png)
+![Sample review of a billing change. The heading asks for a test that runs line 10 of discount.rs. Below it, the claim that all 14 tests pass sits beside the evidence: tests passed, discount.rs and ci.yml edited, no rerun in that turn, and line 10 never ran.](docs/oversight-demo.png)
 
 For a terminal review, run `holdback audit`. You can also supply coverage, register custom test commands and lock reviewed files to detect later changes. [Session review guide](docs/usage.md#session-review)
 
@@ -60,7 +60,8 @@ For a terminal review, run `holdback audit`. You can also supply coverage, regis
 | Privacy on developer output | On the held-out corpus, `student-v3` with rules leaked 0 of 42 planted values and made 2 false replacements per 100 KB. |
 | Credentials in source code | The same configuration missed 30.3% of labeled credentials on the public CredData sample and 20.8% on the separate held-out sample. |
 | Wrongly saved values in real sessions | In a shortened held-out run, 97/115 judged non-planted values were saved in error in proxy mode and 15/24 in hook mode. Both modes fell short of the 200-value acceptance sample. |
-| Session review | On 48 synthetic sessions, holdback flagged all 36 defective runs and raised alerts on 3 of 12 clean controls. |
+| Session review | On 48 synthetic sessions, holdback flagged all 36 defective runs and raised alerts on 3 of 12 clean controls. OpenCode sessions stored in its split tables now read in full; 22 synthetic layout cases match. |
+| Local cost | On an Apple M5, the proxy adds 7.8 ms to a new 900-character request and 10.6 ms after a one-line edit in a 13 KB file (0.7.0: 12.8 and 23.4 ms), measured against direct sends to the same local stub. |
 
 [Benchmark tables and commands](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Oversight report and real-session audit](docs/report-oversight.md)
 
