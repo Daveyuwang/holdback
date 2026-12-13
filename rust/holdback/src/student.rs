@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Tokens per window, without the start and end token; the windows the model was trained on.
@@ -32,6 +32,8 @@ pub struct Student {
     /// Labels of windows already classified, by their tokens. Each window is labelled on its own, so this changes
     /// no output.
     labelled: HashMap<Vec<u32>, Vec<u8>>,
+    /// Windows that `labelled` holds before it is emptied: REMEMBERED, smaller in tests.
+    remembered: usize,
 }
 
 impl Student {
@@ -46,7 +48,7 @@ impl Student {
         let names = (0..model.classes).map(|i| cfg["id2label"][i.to_string()].as_str().map(String::from)).collect::<Option<Vec<_>>>();
         let names = names.context("config.json has no label names (id2label)")?;
         let id = |t: &str| tok.token_to_id(t).with_context(|| format!("tokenizer has no {t}"));
-        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model, tok, work: Work::default(), names, labelled: HashMap::new() })
+        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model, tok, work: Work::default(), names, labelled: HashMap::new(), remembered: REMEMBERED })
     }
 
     /// Private-value spans with byte offsets into `text`, non-overlapping and sorted.
@@ -54,7 +56,9 @@ impl Student {
         let enc = self.tok.encode(text, false).map_err(|e| anyhow!("{e}"))?;
         let (ids, offsets) = (enc.get_ids(), enc.get_offsets());
         let windows: Vec<&[u32]> = cuts(text, offsets).into_iter().map(|(a, b)| &ids[a..b]).collect();
-        let new: Vec<&[u32]> = windows.iter().copied().filter(|w| !self.labelled.contains_key(*w)).collect();
+        // a window that repeats in the text is classified once
+        let mut seen = HashSet::new();
+        let new: Vec<&[u32]> = windows.iter().copied().filter(|w| !self.labelled.contains_key(*w) && seen.insert(*w)).collect();
         let mut fresh: HashMap<&[u32], Vec<u8>> = HashMap::new();
         for group in new.chunks(GROUP) {
             let logits = self.model.logits(group, self.cls, self.sep, &mut self.work)?;
@@ -65,7 +69,7 @@ impl Student {
             }
         }
         let path: Vec<u8> = windows.iter().flat_map(|w| self.labelled.get(*w).or_else(|| fresh.get(w)).unwrap().iter().copied()).collect();
-        if self.labelled.len() + fresh.len() > REMEMBERED {
+        if self.labelled.len() + fresh.len() > self.remembered {
             self.labelled.clear();
         }
         self.labelled.extend(fresh.into_iter().map(|(w, l)| (w.to_vec(), l)));
@@ -372,5 +376,23 @@ mod tests {
         assert_eq!(got.len(), want.len());
         let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(worst < 5e-3, "largest logit difference from PyTorch: {worst}");
+    }
+
+    /// Labels do not depend on the window cache: a cache that holds fewer windows than one text and is emptied on
+    /// most calls gives the same spans as the full one, also for a text whose windows repeat.
+    #[test]
+    fn spans_do_not_depend_on_the_window_cache() {
+        let dir = crate::models::DISTILLED.cache_dir();
+        let (mut small, mut full) = (super::Student::load(&dir).unwrap(), super::Student::load(&dir).unwrap());
+        small.remembered = 3;
+        let line = "Kalo Mitesvel (kalo.mitesvel@example.test) restarted billing-7 on port 5432 after the 03:10 alert.\n";
+        let texts = [line.repeat(60), format!("{}Ask Lomi Varnes before the deploy.\n{}", line.repeat(25), line.repeat(30)), line.repeat(60), line.to_string()];
+        let mut found = 0;
+        for text in &texts {
+            let spans = small.detect(text).unwrap();
+            assert_eq!(spans, full.detect(text).unwrap());
+            found += spans.len();
+        }
+        assert!(found > 100, "the texts hold private values: {found}");
     }
 }
