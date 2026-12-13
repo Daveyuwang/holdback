@@ -172,8 +172,8 @@ static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let value = r#"(?:"((?!\$)[^"\r\n]+)"|'((?!\$)[^'\r\n]+)'|([^\s"'$-][^\s"']*))"#;
     vec![
         re(&format!(r#"(?i)(?:^|[\s"'])--(?:[a-z]+-)?(?:password|passwd)={value}"#)),
-        re(&format!(r#"(?m)\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n|;&]*?\s-p{value}"#)),
-        re(&format!(r#"(?m)\bredis-cli\b[^\n|;&]*?\s-a[ \t]+{value}"#)),
+        re(&format!(r#"(?m)(?:^|[\s;&|(/])(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)(?=[ \t])[^\n|;&]*?\s-p{value}"#)),
+        re(&format!(r#"(?m)(?:^|[\s;&|(/])redis-cli(?=[ \t])[^\n|;&]*?\s-a[ \t]+{value}"#)),
     ]
 });
 /// The author column of `git blame`, with the date as `--date=short` or the default writes it.
@@ -314,15 +314,21 @@ const TYPE_WORDS: &[&str] = &[
 ];
 
 /// A variable that a template, a shell or a format string fills in: `${DB_PASSWORD}`, `$TOKEN`, `{secret}`,
-/// `{{ api_key }}`. A default after it, as in `${DB_PASSWORD:-...}`, is a value and does not match.
-static REFERENCE: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\$\{|\$|\{\{|\{)[ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]*\}{0,2}$"));
+/// `{{ api_key }}`. A default after it, as in `${DB_PASSWORD:-...}`, is a value and does not match, and neither
+/// does a value that only starts with `$`, as `$uperS3cret` in a dotenv file.
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:(?:\$\{|\{\{|\{)[ \t]*([A-Za-z_][A-Za-z0-9_.]*)[ \t]*\}{1,2}|\$([A-Z_][A-Z0-9_]*))$"));
 
-/// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value.
+/// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value. A
+/// name that mixes letters and digits like a random token (`{k7Qz9fPw2}`) may be a value in braces.
 fn reference(text: &str, start: usize, end: usize) -> bool {
     let before = text[..start].len() - text[..start].trim_end_matches(['$', '{', ' ']).len();
     let after = text[end..].len() - text[end..].trim_start_matches(['}', ' ']).len();
     let token = text[start - before.min(3)..end + after.min(2)].trim();
-    REFERENCE.is_match(token).unwrap_or(false) && token.matches('{').count() == token.matches('}').count()
+    let Ok(Some(c)) = REFERENCE.captures(token) else { return false };
+    let name = value_of(&c).as_str();
+    let random = name.len() >= 8 && name.contains(|c: char| c.is_ascii_digit()) && name.contains(|c: char| c.is_ascii_lowercase());
+    token.matches('{').count() == token.matches('}').count() && !random
 }
 
 /// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
@@ -1114,6 +1120,7 @@ mod tests {
             "password: ${DB_PASSWORD:-«fake-default-pw»}",
             "let line = format!(\"api_key: {‹secret›}\");\nlet header = format!(\"token: {{ ‹token› }}\");",
             "api_key: «Zq7Lm2xFake»\n",
+            "DB_PASSWORD=«$uperFake5ecret»\nAPI_KEY=«{k7Qz9fPw2x}»\n",
             // offsets after CJK text and emoji, quotes and punctuation
             "✅ 已通知 «odalys.fenwright@example.test»，端口 ‹5432› 已开放",
             "🔐 DATABASE_URL=\"postgres://svc:«Fake-Pw-77x»@‹db.example.test›:‹5432›/app\"",
@@ -1156,7 +1163,12 @@ mod tests {
         assert_eq!(left("PASSPORT=«12345»", "account_number"), 0);
         assert_eq!(left("passport: «12345»", "account_number"), 0);
         // and they find nothing where no value is given: a password prompt, a variable, an uncommitted line
-        for text in ["mysql -u root -p orders", "mysqldump --password=$DB_PASSWORD orders", "00000000 (Not Committed Yet 2026-03-14  12) x = 1"] {
+        for text in [
+            "mysql -u root -p orders",
+            "mysqldump --password=$DB_PASSWORD orders",
+            "pip install mysql-connector -pre",
+            "00000000 (Not Committed Yet 2026-03-14  12) x = 1",
+        ] {
             assert!(super::refine(text, &[]).is_empty(), "{text}");
         }
     }
