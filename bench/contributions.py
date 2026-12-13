@@ -14,8 +14,9 @@ fixed hash) and, when installed offline, Presidio (`uv run --offline --group com
 (bench/rehydra/node_modules and its cached quantized model). The ablations run as ignored Rust tests whose
 switches exist only under cfg(test): `cargo test --release -- --ignored --exact vault::contrib::...`.
 
-Every child process runs under a macOS sandbox that denies network access beyond loopback, with a temporary HOME,
-state and settings folder, and is killed with its process group at its group's deadline. Nothing calls a model
+Every holdback, cargo, comparator and layout-audit process runs under a macOS sandbox that denies network access
+beyond loopback, with a temporary HOME, state and settings folder, and is killed with its process group at its
+group's deadline; a group's threads cannot start processes or record rows after it ends. Nothing calls a model
 API or an installed agent. The run writes README.md, manifest.json, rows.jsonl and summary.md to a fresh
 bench/results/contributions-1.0.0/<run-id>/; they hold opaque IDs, counts, hashes and timings, never an input
 value.
@@ -23,6 +24,7 @@ value.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import http.client
 import http.server
@@ -84,6 +86,7 @@ class Run:
         self.calls: list[dict] = []
         self.lock = threading.Lock()
         self.cancel = threading.Event()
+        self.closed: set[str] = set()  # groups that have ended: their threads may not spawn or record
         self.tmp = Path(tempfile.mkdtemp(prefix="hb-contrib-"))
         self.home = self.tmp / "home"
         for d in ("home", "state", "config"):
@@ -115,17 +118,25 @@ class Run:
     def end_of(self, group: str) -> float:
         return dict(GROUP_ENDS)[group] * self.scale
 
+    @staticmethod
+    def group_of_thread() -> str | None:
+        name = threading.current_thread().name
+        return name.split(":")[1] if name.startswith("group:") else None
+
     def row(self, **r: Any) -> None:
         with self.lock:
-            self.rows.append(r)
+            if self.group_of_thread() not in self.closed:
+                self.rows.append(r)
 
     # --- child processes: sandboxed, own process group, killed at the deadline
     def spawn(self, cmd: list[str], env: dict | None = None, cwd: Path | None = None, stdout=subprocess.PIPE,
               stderr=subprocess.PIPE) -> subprocess.Popen:
-        full = (["sandbox-exec", "-p", SANDBOX] if self.sandbox else []) + cmd
-        p = subprocess.Popen(full, env=env or self.env, cwd=cwd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
-                             start_new_session=True)
         with self.lock:
+            if self.group_of_thread() in self.closed:
+                raise RuntimeError("the group ended at its deadline")
+            full = (["sandbox-exec", "-p", SANDBOX] if self.sandbox else []) + cmd
+            p = subprocess.Popen(full, env=env or self.env, cwd=cwd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
             self.children.add(p)
         return p
 
@@ -901,7 +912,10 @@ def group_detection(run: Run, deadline: float) -> dict:
             if run.now() > deadline or run.cancel.is_set():
                 res["unavailable"].setdefault(method, "group budget ran out before it ran")
                 return
-            out, meta = fn([r["text"] for r in rows], sname)
+            try:
+                out, meta = fn([r["text"] for r in rows], sname)
+            except RuntimeError:  # the group's budget ended while this method waited for its next set
+                return
             res.setdefault("calls", []).append({"method": method, "set": sname, **{k: v for k, v in meta.items() if k != "reason"}})
             if out is None:
                 res["unavailable"][f"{method}/{sname}"] = meta.get("reason", "failed or timed out")
@@ -924,7 +938,7 @@ def group_detection(run: Run, deadline: float) -> dict:
         jobs.append(("v070", lambda texts, s: spans_via(run, run.args.old_bin, texts, deadline, None, f"v070-{s}"), both("v070")))
     else:
         res["unavailable"]["v070"] = run.old_reason
-    threads = [threading.Thread(target=job, args=j, daemon=True) for j in jobs]
+    threads = [threading.Thread(target=job, args=j, daemon=True, name=f"group:detection-jobs:{j[0]}") for j in jobs]
     for t in threads:
         t.start()
     score_by = deadline - 4 * run.scale  # leave time to score what finished
@@ -932,6 +946,8 @@ def group_detection(run: Run, deadline: float) -> dict:
         t.join(timeout=max(0.0, score_by - run.now()))
     alive = [j[0] for j, t in zip(jobs, threads) if t.is_alive()]
     if alive:
+        with run.lock:
+            run.closed.add("detection-jobs")
         run.kill_all()
     for m in alive:
         res["unavailable"].setdefault(m, "did not finish within the group budget")
@@ -1269,6 +1285,17 @@ def order_pairs(tmp: Path) -> list[dict]:
     return cases
 
 
+LAYOUT_SCRIPT = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import oversight_eval as oe
+oe.BIN = Path(sys.argv[2])
+rows = oe.run_layout_group(Path(sys.argv[3]))
+Path(sys.argv[3], "rows.json").write_text(json.dumps(rows))
+"""
+
+
 def audit_cli(run: Run, binary: Path, session: str, repo: str, deadline: float) -> dict | None:
     res = run.run("audit", [str(binary), "audit", "--session", session, "--repo", repo, "--json"], deadline)
     if res["timed_out"]:
@@ -1366,22 +1393,22 @@ def group_review(run: Run, deadline: float) -> dict:
         if run.now() > deadline - 2:
             res["layouts"][name] = "not run: group budget"
             continue
-        oe.BIN = binary
         ltmp = tmp / f"layouts-{name}"
         ltmp.mkdir()
-        try:
-            lrows = oe.run_layout_group(ltmp)
-        except Exception as e:  # noqa: BLE001
-            res["layouts"][name] = f"crashed: {type(e).__name__}"
+        # a sandboxed child with the run's HOME and state, killed at the deadline like every other process
+        (ltmp / "run.py").write_text(LAYOUT_SCRIPT)
+        lr = run.run(f"layouts {name}", [sys.executable, str(ltmp / "run.py"), str(BENCH), str(binary), str(ltmp)], deadline, cwd=ltmp)
+        if lr["timed_out"] or lr["exit"] != 0 or not (ltmp / "rows.json").exists():
+            res["layouts"][name] = "did not finish within the group budget" if lr["timed_out"] else "exited with an error"
             continue
+        lrows = json.loads((ltmp / "rows.json").read_text())
         for r in lrows:
             got = r["got"]
             rec = {"group": "review_layout", "id": r["case_id"], "harness": r["harness"], "method": name, "match": r["match"],
                    "evidence": got.get("evidence"), "tool_calls": got.get("tool_calls"),
-                   "timeline_match": got.get("timeline") == [tuple(x) for x in r["expected"].get("timeline", [])] if "timeline" in r["expected"] else None}
+                   "timeline_match": [list(x) for x in got.get("timeline") or []] == [list(x) for x in r["expected"]["timeline"]] if "timeline" in r["expected"] else None}
             run.row(**rec)
         res["layouts"][name] = {"match": sum(r["match"] for r in lrows), "n": len(lrows)}
-    oe.BIN = run.args.bin
     res["status"] = "complete" if res["status"] == "running" else res["status"]
     return res
 
@@ -1839,6 +1866,8 @@ def main() -> int:
         print("only --offline is implemented: every child runs sandboxed to loopback")
         return 2
     args.bin, args.old_bin = args.bin.resolve(), args.old_bin.resolve() if args.old_bin.exists() else args.old_bin
+    # git builds the synthetic review repositories in this process: keep the user's and system git settings out
+    os.environ.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
     run = Run(args)
     run.manifest_extra = {}
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
@@ -1899,15 +1928,25 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001 - recorded by type only, traceback to stderr
                 traceback.print_exc()
                 state["status"] = f"crashed: {type(e).__name__}"
-        th = threading.Thread(target=target, daemon=True)
+        th = threading.Thread(target=target, daemon=True, name=f"group:{name}")
         th.start()
         th.join(timeout=max(0.0, end - run.now()))
         if th.is_alive():
             run.cancel.set()
+            with run.lock:
+                run.closed.add(name)  # its threads can no longer start processes or record rows
             run.kill_all()
             th.join(timeout=2)
             state["status"] = "ended at its deadline"
             run.cancel.clear()
+            for _ in range(5):  # freeze what it had; a thread left running keeps only its own copy
+                try:
+                    run.results[name] = copy.deepcopy(run.results.get(name, {}))
+                    break
+                except RuntimeError:
+                    time.sleep(0.01)
+        with run.lock:
+            run.closed.add(name)
         r = run.results.get(name, {})
         sub = r.get("status")
         status = state["status"] if state["status"] != "complete" else ("complete" if sub in (None, "complete") else sub)
@@ -1929,6 +1968,10 @@ def main() -> int:
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
     (out_dir / "README.md").write_text(README.format(run_id=run_id, command=manifest["command"], commit=manifest["git"]["commit"],
                                                      sha=cand_sha, old=old_sha, elapsed=manifest["elapsed_s"]))
+    run.cancel.set()
+    with run.lock:
+        run.closed.update([*dict(GROUP_ENDS), "detection-jobs"])
+    run.kill_all()  # nothing outlives the run
     shutil.rmtree(run.tmp, ignore_errors=True)
     print(f"wrote {out_dir.relative_to(ROOT) if out_dir.is_relative_to(ROOT) else out_dir} in {run.now():.1f} s", flush=True)
     return 0
@@ -1949,8 +1992,10 @@ bench/results/heldout_creddata.json in place, and optionally Presidio (`uv sync 
   hashes and timings only.
 - `summary.md`: the tables and decisions, following docs/internal/experiments-1.0.0.md section 3.
 
-Elapsed {elapsed} s. Every child process ran in a sandbox without network access beyond loopback, with a
-temporary HOME, state and settings folder. No input value is stored in these files.
+Elapsed {elapsed} s. Every holdback, cargo, comparator and layout-audit process ran in a sandbox without network
+access beyond loopback, with a temporary HOME, state and settings folder. git, which builds the synthetic review
+repositories, ran from the driver without the user's or system git settings. No input value is stored in these
+files.
 """
 
 
