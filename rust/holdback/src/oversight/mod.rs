@@ -7,6 +7,8 @@ pub mod ledger;
 pub mod steer;
 pub mod trace;
 pub mod watch;
+#[cfg(test)]
+mod contrib;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
