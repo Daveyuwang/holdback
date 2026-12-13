@@ -464,6 +464,10 @@ select {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.page-single .report {
+  max-width: 860px;
+}
+
 .report {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -768,6 +772,7 @@ select {
 
 .groups {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -801,6 +806,7 @@ select {
   display: flex;
   gap: 8px;
   min-width: 0;
+  white-space: nowrap;
 }
 
 .group-prompt {
@@ -1070,6 +1076,11 @@ button.step-untested:hover {
 
 .diff-del {
   background: var(--del-bg);
+}
+
+.diff-add .diff-sign,
+.diff-del .diff-sign {
+  color: var(--ink-2);
 }
 
 .diff-sign {
