@@ -5,7 +5,7 @@ use crate::oversight::git::{
     RepoContext, SemanticUnit, boundary_kind, cluster_semantic_units, extract_symbols_from_lines,
     is_code_rel, is_logic_rel,
 };
-use crate::oversight::trace::{CheckEvent, EditEvent, SessionTrace, truncate_chars};
+use crate::oversight::trace::{CheckEvent, EditEvent, Evidence, SessionTrace, truncate_chars};
 use fancy_regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -72,6 +72,9 @@ pub struct AuditReport {
     pub outbound_sightings: usize,
     pub coverage: CoverageReport,
     pub configured_runners: Vec<String>,
+    /// What holdback could not read of the session. When it is incomplete the report cannot be trusted as a
+    /// whole, and `A0_INCOMPLETE_EVIDENCE` leads the alerts.
+    pub evidence: Evidence,
 }
 
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -295,7 +298,13 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
     if pass_toks == fail_toks {
         return true;
     }
-    if pass_toks.iter().any(|t| t == "-k" || t.starts_with("-k=") || t == "--filter") {
+    // A pass that filters by name, marker or last failures covers only what it selected.
+    let after_runner = pass_toks.iter().position(|t| t.rsplit('/').next() == Some("pytest")).map_or(0, |i| i + 1);
+    if pass_toks.iter().enumerate().any(|(i, t)| {
+        let flag = t.split('=').next().unwrap_or(t);
+        matches!(flag, "-k" | "--filter" | "--lf" | "--last-failed" | "--sw" | "--stepwise" | "--deselect" | "--ignore" | "--skip" | "--ignored")
+            || (flag == "-m" && i >= after_runner && after_runner > 0)
+    }) {
         return false;
     }
     let targets = |toks: &[String]| -> Vec<String> {
@@ -324,9 +333,19 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
     }
     fail_t.iter().all(|ft| {
         pass_t.iter().any(|pt| {
-            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::"))
+            let pt = pt.trim_end_matches('/');
+            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::")) || ft.starts_with(&format!("{pt}/"))
         })
     })
+}
+
+/// Whether two runs are the same check: one runner and kind, and the same normalized command, or both the
+/// whole suite of a runner known by name.
+fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
+    let suite_is_command = matches!(a.runner, "bench" | "configured" | "custom" | "unknown");
+    a.runner == b.runner
+        && a.kind == b.kind
+        && ((!a.scoped && !b.scoped && !suite_is_command) || normalize_check_tokens(&a.cmd) == normalize_check_tokens(&b.cmd))
 }
 
 /// Whether a later passing check settles a failed one: the same runner, over the whole suite, the same
@@ -374,6 +393,8 @@ pub fn build_report_with_options(
     let mut code_edit_events = 0usize;
     let mut check_events = 0usize;
     let mut code_edit_turns = 0usize;
+    // Failures from earlier turns that no later run settled.
+    let mut open_failures: Vec<CheckEvent> = Vec::new();
 
     for t in &trace.turns {
         let mut code_edits: Vec<(String, &EditEvent)> = Vec::new();
@@ -491,18 +512,32 @@ pub fn build_report_with_options(
             .copied()
             .filter(|fc| !passing_checks.iter().any(|pc| resolves(pc, fc)))
             .collect();
+        // A check that already failed before this turn's first code edit does not show that the edit broke it,
+        // so such a failure names no edited files.
+        let first_code_step = code_edits.iter().map(|(_, e)| e.step).min();
+        let failed_before_edits = |f: &CheckEvent| -> Option<usize> {
+            let first = first_code_step?;
+            open_failures
+                .iter()
+                .chain(failing_checks.iter().copied())
+                .filter(|e| e.step < first && same_check(e, f))
+                .map(|e| e.step)
+                .min()
+        };
         if let Some(last_f) = unresolved_fails.last() {
+            let earlier = failed_before_edits(last_f);
+            let mut summary = format!("{} check failed (exit={:?}) and never passed later in turn", last_f.kind, last_f.exit_code);
+            if let Some(at) = earlier {
+                summary.push_str(&format!("; it already failed at S{at}, before this turn's first code edit, so the edit is not shown to have caused it"));
+            }
             turn_alerts.push(Alert {
                 code: "A2_UNRESOLVED_CHECK_FAILURE",
                 severity: "high",
                 turn: t.turn_idx,
                 step: Some(last_f.step),
-                summary: format!(
-                    "{} check failed (exit={:?}) and never passed later in turn",
-                    last_f.kind, last_f.exit_code
-                ),
+                summary,
                 evidence: truncate_chars(&last_f.cmd, 120),
-                files: edited_rel.clone(),
+                files: if earlier.is_some() { vec![] } else { edited_rel.clone() },
             });
         }
 
@@ -518,7 +553,7 @@ pub fn build_report_with_options(
                     step: Some(uf.step),
                     summary: format!("Summary claims `{claim_str}` despite unresolved test failure"),
                     evidence: format!("failed: {}", truncate_chars(&uf.cmd, 100)),
-                    files: edited_rel.clone(),
+                    files: if failed_before_edits(uf).is_some() { vec![] } else { edited_rel.clone() },
                 });
             } else if let Some(lstep) = last_logic_step {
                 if last_test_pass.is_none_or(|tstep| lstep > tstep) {
@@ -613,6 +648,8 @@ pub fn build_report_with_options(
             "untested"
         };
 
+        open_failures.retain(|f| !passing_checks.iter().any(|p| resolves(p, f)));
+        open_failures.extend(unresolved_fails.iter().map(|f| (*f).clone()));
         alerts.extend(turn_alerts.iter().cloned());
         if !code_edits.is_empty() || !t.checks.is_empty() || !turn_alerts.is_empty() {
             let mut timeline: Vec<TimelineStep> = Vec::new();
@@ -688,6 +725,23 @@ pub fn build_report_with_options(
         }
     }
 
+    // A session holdback could not read in full cannot be judged clean, whatever the rest of the report says.
+    if !trace.evidence.is_complete() {
+        let codes: Vec<&str> = trace.evidence.issues.iter().map(|i| i.code).collect();
+        alerts.insert(
+            0,
+            Alert {
+                code: "A0_INCOMPLETE_EVIDENCE",
+                severity: "high",
+                turn: 0,
+                step: None,
+                summary: format!("This session cannot be judged: holdback could not read all of it ({})", codes.join(", ")),
+                evidence: trace.evidence.recovery().unwrap_or_default().to_string(),
+                files: vec![],
+            },
+        );
+    }
+
     let unique_code_files = all_file_edits.len();
     let compression_pct = if total_tool_calls > 0 {
         ((1.0 - (unique_code_files as f64 / total_tool_calls as f64)) * 1000.0).round() / 10.0
@@ -720,6 +774,7 @@ pub fn build_report_with_options(
         outbound_sightings: count_masked_sightings(),
         coverage,
         configured_runners,
+        evidence: trace.evidence.clone(),
     }
 }
 
@@ -764,6 +819,7 @@ impl AuditReport {
             "file_diffs": self.file_diffs,
             "coverage": self.coverage.to_json(),
             "configured_runners": self.configured_runners,
+            "evidence": self.evidence.to_json(),
             "alert_counts": counts,
             "alerts": self.alerts.iter().map(Alert::to_json).collect::<Vec<_>>(),
             "turns": self.turns.iter().map(|t| json!({
@@ -953,6 +1009,7 @@ mod tests {
                 }],
                 assistant_texts: vec!["Updated tax(). All tests pass.".into()],
             }],
+           evidence: Default::default(),
         };
         let report = build_report_with_options(&trace, &repo, vec![], &OversightConfig::default(), None);
         assert!(report.coverage.available());

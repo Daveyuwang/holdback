@@ -104,6 +104,16 @@ fn build_full_payload(
     Ok(payload)
 }
 
+/// A failed request's answer. A session that cannot be read also says so as evidence, so the page can tell it
+/// from a refused request.
+fn error_response(e: &anyhow::Error) -> Response {
+    let mut body = json!({"error": e.to_string()});
+    if let Some(unreadable) = e.downcast_ref::<trace::UnreadableSession>() {
+        body["evidence"] = unreadable.to_json();
+    }
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+}
+
 async fn index_html() -> Html<&'static str> {
     Html(EMBEDDED_UI)
 }
@@ -156,7 +166,7 @@ async fn api_audit(State(st): State<Arc<WatchState>>, Query(q): Query<HashMap<St
         .and_then(|(parsed, repo, cfg)| build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref()))
     {
         Ok(v) => axum::Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 
@@ -178,7 +188,7 @@ async fn api_lock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> 
         build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
     }) {
         Ok(v) => axum::Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 
@@ -193,7 +203,7 @@ async fn api_unlock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -
         build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
     }) {
         Ok(v) => axum::Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 
@@ -212,7 +222,7 @@ async fn api_steer(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) ->
         json!({ "packet": steer::build_steering_packet(&repo, &report, &rejections) })
     }) {
         Ok(v) => axum::Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => error_response(&e),
     }
 }
 
