@@ -927,9 +927,12 @@ def group_detection(run: Run, deadline: float) -> dict:
     threads = [threading.Thread(target=job, args=j, daemon=True) for j in jobs]
     for t in threads:
         t.start()
+    score_by = deadline - 4 * run.scale  # leave time to score what finished
     for t in threads:
-        t.join(timeout=max(0.0, deadline - run.now()))
+        t.join(timeout=max(0.0, score_by - run.now()))
     alive = [j[0] for j, t in zip(jobs, threads) if t.is_alive()]
+    if alive:
+        run.kill_all()
     for m in alive:
         res["unavailable"].setdefault(m, "did not finish within the group budget")
     # score what finished
@@ -1927,7 +1930,7 @@ def main() -> int:
     (out_dir / "README.md").write_text(README.format(run_id=run_id, command=manifest["command"], commit=manifest["git"]["commit"],
                                                      sha=cand_sha, old=old_sha, elapsed=manifest["elapsed_s"]))
     shutil.rmtree(run.tmp, ignore_errors=True)
-    print(f"wrote {out_dir.relative_to(ROOT)} in {run.now():.1f} s", flush=True)
+    print(f"wrote {out_dir.relative_to(ROOT) if out_dir.is_relative_to(ROOT) else out_dir} in {run.now():.1f} s", flush=True)
     return 0
 
 
