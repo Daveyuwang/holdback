@@ -640,6 +640,28 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     let mut dirty = false;
     let mut added = false;
 
+    // The top-level key goes in before the table is appended, so that undo, which takes them out in the other order,
+    // gives back the same bytes.
+    match existing_provider {
+        Some("holdback") => {}
+        Some("openai") => {
+            if let Some(replaced) = replace_toml_top_level(&new_text, "model_provider", "model_provider = \"holdback\"") {
+                new_text = replaced;
+                dirty = true;
+            } else {
+                p.status = "manual".into();
+                p.notes.push(format!("set model_provider = \"holdback\" at top level in {}", path.display()));
+                return Ok(p);
+            }
+        }
+        None => {
+            new_text = insert_toml_top_level(&new_text, "model_provider = \"holdback\"");
+            dirty = true;
+            added = true;
+        }
+        Some(_) => unreachable!(),
+    }
+
     if let Some(hb) = existing_hb {
         let cur_url = hb.get("base_url").and_then(toml::Value::as_str).unwrap_or("");
         if cur_url == expected_url {
@@ -676,26 +698,6 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
         new_text.push_str(&block);
         dirty = true;
         added = true;
-    }
-
-    match existing_provider {
-        Some("holdback") => {}
-        Some("openai") => {
-            if let Some(replaced) = replace_toml_top_level(&new_text, "model_provider", "model_provider = \"holdback\"") {
-                new_text = replaced;
-                dirty = true;
-            } else {
-                p.status = "manual".into();
-                p.notes.push(format!("set model_provider = \"holdback\" at top level in {}", path.display()));
-                return Ok(p);
-            }
-        }
-        None => {
-            new_text = insert_toml_top_level(&new_text, "model_provider = \"holdback\"");
-            dirty = true;
-            added = true;
-        }
-        Some(_) => unreachable!(),
     }
 
     if dirty {
@@ -1880,6 +1882,15 @@ enum Proxy {
     Holdback(String),
 }
 
+/// "a", "a and b", "a, b and c" (or with "or").
+fn spoken(items: &[&str], conj: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} {conj} {last}", rest.join(", ")),
+    }
+}
+
 /// The facts behind the one next step that doctor names.
 struct Facts<'a> {
     port: u16,
@@ -1924,7 +1935,7 @@ fn next_step(f: &Facts) -> (&'static str, String) {
         && !configured.is_empty()
         && let Some(fetch) = &f.model.fetch
     {
-        return ("missing_model", format!("The {} detector is not downloaded yet, and the proxy for {} needs it: {fetch}.", f.model.name.unwrap_or("selected"), configured.join(" and ")));
+        return ("missing_model", format!("The {} detector is not downloaded yet, and the proxy for {} needs it: {fetch}.", f.model.name.unwrap_or("selected"), spoken(&configured, "and")));
     }
     if let Some((harness, key)) = &c.missing_key {
         let running = if listening { "Proxy running. " } else { "" };
@@ -1939,7 +1950,7 @@ fn next_step(f: &Facts) -> (&'static str, String) {
         } else {
             format!("start it with `holdback serve --port {port}` and keep it open, or with `holdback service install --port {port}` to start it at login")
         };
-        return ("proxy_down", format!("{} send requests to port {port}, where no proxy runs, so they fail closed: {start}", c.routed.join(", ")));
+        return ("proxy_down", format!("{} send requests to port {port}, where no proxy runs, so they fail closed: {start}", spoken(&c.routed, "and")));
     }
     if let Some(fix) = f.first_fix {
         return ("needs_fix", fix.to_string());
@@ -1951,9 +1962,9 @@ fn next_step(f: &Facts) -> (&'static str, String) {
         return ("not_configured", "No client sends its requests through holdback yet. Preview the changes with `holdback init --dry-run`, then run `holdback init`".into());
     }
     let next = match f.traffic {
-        Some(0) => format!("Start a new session in {}; `holdback status` then counts its requests. A session that was already open keeps its old settings.", configured.join(" or ")),
+        None if matches!(f.proxy, Proxy::Down) => format!("Start a new session in {}; its first hook event starts the proxy.", spoken(&configured, "or")),
+        None | Some(0) => format!("Start a new session in {}; `holdback status` then counts its requests. A session that was already open keeps its old settings.", spoken(&configured, "or")),
         Some(_) => "`holdback status` shows what was replaced; `holdback review --masked` lists the values by shape".into(),
-        None => format!("Start a new session in {}; its first request or hook event starts the proxy if it is not running.", configured.join(" or ")),
     };
     ("ready", next)
 }
@@ -2513,6 +2524,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
         assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "off");
 
+        // top-level keys only, with and without a blank line at the end; a file without a final line break gets one
+        for (original, restored) in [("# mine\nmodel = \"gpt-5\"\n", None), ("model = \"gpt-5\"\n\n", None), ("model = \"gpt-5\"", Some("model = \"gpt-5\"\n"))] {
+            std::fs::write(&cfg_path, original).unwrap();
+            assert_eq!(init_codex(&env, 18787, false).unwrap().status, "added");
+            assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "removed");
+            assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), restored.unwrap_or(original), "{original:?}");
+        }
+
         // A file init created is empty again; a custom provider is not holdback's to remove.
         std::fs::remove_file(&cfg_path).unwrap();
         init_codex(&env, 18787, false).unwrap();
@@ -3065,5 +3084,23 @@ mod tests {
     fn origin_drops_credentials_path_and_query() {
         assert_eq!(origin("https://user:synthetic-pass@gw.example.test:8443/v1?token=x"), "https://gw.example.test:8443");
         assert_eq!(origin("gw.example.test/anthropic"), "gw.example.test");
+    }
+
+    /// Hook mode starts the proxy itself, so Claude Code in hook mode with the model ready and no proxy running is
+    /// ready; the same with the model missing is not.
+    #[test]
+    fn hook_mode_alone_is_ready_without_a_running_proxy() {
+        let model = |ready: bool| ModelState {
+            check: Check::new("detector", None, "", ""),
+            name: Some("distilled"),
+            ready,
+            fetch: (!ready).then(|| "`holdback serve --port 18787` downloads it once".to_string()),
+        };
+        let clients = Clients { hooked: vec!["claude"], ..Default::default() };
+        let facts = |model| Facts { port: 18787, model, proxy: &Proxy::Down, service_installed: false, clients: &clients, first_fix: None, traffic: None };
+        let (ready, missing) = (model(true), model(false));
+        assert_eq!(next_step(&facts(&ready)), ("ready", "Start a new session in claude; its first hook event starts the proxy.".to_string()));
+        assert_eq!(next_step(&facts(&missing)).0, "missing_model");
+        assert_eq!(spoken(&["codex", "opencode", "dsh"], "or"), "codex, opencode or dsh");
     }
 }
