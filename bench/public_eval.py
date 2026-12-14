@@ -9,7 +9,8 @@ Samsung's CredData (secrets in source files, values obfuscated) is added when be
   uv run --no-project --with pybase62 python download_data.py --data_dir data
 The download clones 337 repositories (13 GB in tmp/, which can be deleted afterwards) and needs git-lfs.
 
-Leak: a labeled value with no character replaced. False positive: a replaced character outside every label.
+The historical leak count is a labeled value with no character replaced. Partial coverage is shown separately
+because an uncovered fragment may still matter. False positives count replaced non-space characters outside labels.
 Labels for attributes that do not identify a person on their own (dates, occupation, country, organization)
 count as neither. --compare adds the tools in spans.py. --sequence runs each set through one placeholder map in
 order, as one long session would, to measure the pass that replaces a known value wherever it appears.
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 
-from spans import COMPARED, RESULTS, cached, spans
+from spans import COMPARED, RESULTS, cached, label_coverage, spans
 
 API = "https://datasets-server.huggingface.co/{}&offset={}&length=100"
 ROWS = "rows?dataset={}&config={}&split={}"
@@ -105,22 +106,27 @@ def benchmark(key: str, n: int = 400) -> list:
 
 
 def evaluate(rows, per_row, title):
-    leaked = total = fp = outside = 0
+    fp = outside = 0
+    counts = Counter()
     by_type = Counter()
-    for (text, labels), sp in zip(rows, per_row):
+    for (text, labels), sp in zip(rows, per_row, strict=True):
         replaced = {i for s, e, _ in sp for i in range(s, e)}
         labeled = {i for s, e, _ in labels for i in range(s, e)}
         for s, e, kind in labels:
             if kind in ATTRIBUTES:
                 continue
-            total += 1
-            if not replaced & set(range(s, e)):
-                leaked += 1
+            coverage = label_coverage(replaced, s, e)
+            counts[coverage] += 1
+            if coverage == "untouched":
                 by_type[kind] += 1
         others = [i for i, ch in enumerate(text) if i not in labeled and not ch.isspace()]
         outside += len(others)
         fp += sum(i in replaced for i in others)
-    print(f"  {title:18s} leaked {leaked}/{total} ({leaked / total:.1%})   false-positive characters {fp / outside:.1%}   leaks by type {dict(by_type.most_common())}")
+    total, leaked = sum(counts.values()), counts["untouched"]
+    rate = f"{leaked / total:.1%}" if total else "n/a"
+    outside_rate = f"{fp / outside:.1%}" if outside else "n/a"
+    print(f"  {title:18s} untouched {leaked}/{total} ({rate})   partial {counts['partial']}   full {counts['full']}   "
+          f"outside characters replaced {fp}/{outside} ({outside_rate})   untouched by type {dict(by_type.most_common())}")
 
 
 def main():

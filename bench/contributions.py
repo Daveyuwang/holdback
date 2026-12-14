@@ -63,6 +63,7 @@ import families
 import latency as lat
 import oversight_eval as oe
 import spans as spanlib
+from spans import label_intervals
 
 V070_SHA = "8fd70786669d062c681538e4b08bb7501c6660f06e46cdd75dc4518ba1fd9871"
 PLACEHOLDER = re.compile(r"\[[A-Z][A-Z_]*_\d+\]")
@@ -358,7 +359,7 @@ def cut(s: str, every: int) -> list[str]:
     return [s[i:i + every] for i in range(0, len(s), every)] or [""]
 
 
-def reply_stream(proto: str, text: str, call: dict | None) -> bytes:
+def reply_stream(proto: str, text: str, call: dict | None, *, tool_name: str = "edit", call_id: str = "call_f1") -> bytes:
     """A streamed reply: the text cut every 7 characters, the tool arguments' JSON cut every 9 characters."""
     args = json.dumps(call, ensure_ascii=False) if call is not None else None
     ev: list[tuple[str | None, dict | str]] = []
@@ -382,7 +383,7 @@ def reply_stream(proto: str, text: str, call: dict | None) -> bytes:
         ev.append(chunk({"role": "assistant", "content": ""}))
         ev += [chunk({"content": p}) for p in cut(text, 7)]
         if args is not None:
-            ev.append(chunk({"tool_calls": [{"index": 0, "id": "call_f1", "type": "function", "function": {"name": "edit", "arguments": ""}}]}))
+            ev.append(chunk({"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": tool_name, "arguments": ""}}]}))
             ev += [chunk({"tool_calls": [{"index": 0, "function": {"arguments": p}}]}) for p in cut(args, 9)]
         ev.append(chunk({}, "tool_calls" if args else "stop"))
         ev.append((None, "[DONE]"))
@@ -733,18 +734,6 @@ def control_one(stub: EditStub, proxy: Proxy, proto: str, path: str, cases: list
 
 
 # ============================================================================================== b. detection
-def label_intervals(text: str, values: list[str]) -> list[tuple[int, int]]:
-    out = set()
-    for v in values:
-        if not v:
-            continue
-        start = 0
-        while (i := text.find(v, start)) != -1:
-            out.add((i, i + len(v)))
-            start = i + 1
-    return sorted(out)
-
-
 def covered_set(pred: list) -> set[int]:
     return {i for s, e, *_ in pred for i in range(int(s), int(e))}
 
@@ -757,10 +746,10 @@ def score_text(text: str, labels: list[tuple[int, int]], pred: list, needed: lis
     full = part = none = leaks = 0
     masked = spanlib.mask(text, [[int(s), int(e), "X"] for s, e, *_ in pred]) if pred else text
     for s, e in labels:
-        c = sum(1 for i in range(s, e) if i in cov)
-        if c == e - s:
+        coverage = spanlib.label_coverage(cov, s, e)
+        if coverage == "full":
             full += 1
-        elif c:
+        elif coverage == "partial":
             part += 1
         else:
             none += 1
@@ -830,7 +819,7 @@ def creddata_rows(path: Path, n: int = 40) -> tuple[list[dict], dict]:
                      "secrets_absent": 0, "needed": []})
     return rows, {"available": True, "rows_total": len(data), "selected": len(rows), "selection": "first 40 by sha256('contributions-1.0.0/creddata/<row index>'), kept in row order",
                   "row_ids": [r["id"] for r in rows], "file_sha256": sha256(path),
-                  "prior_use": "reserved split used as a held-out check in 0.6.x; not tuned on in this study"}
+                  "prior_use": "used for evaluation in earlier releases and revisited during development, so this is a regression check"}
 
 
 def spans_via(run: Run, binary: Path, texts: list[str], deadline: float, detector: str | None, tag: str) -> tuple[list | None, dict]:
@@ -1013,6 +1002,18 @@ def propagation_sequences(seed: int) -> list[dict]:
     seqs.append({"id": "list/0", "type": "list", "replace": [code], "texts": [
         text("s1", "Project {0} launches in May; keep the codename internal.", [code]),
         text("s1", "{0} budget review moved to Thursday.", [code])]})
+    # Keep the candidate's original cases above in the same order. Pair a literal
+    # with a weaker context, then check the cost when a word has two meanings.
+    for k in range(32):
+        secret = "".join(r.choice(SYL) for _ in range(4)) + str(r.randrange(10, 100))
+        seqs.append({"id": f"bare_repeat/{k}", "type": "bare_repeat", "texts": [
+            text("s1", 'DB_PASSWORD="{0}"', [secret]),
+            text("s1", "The job printed this in column 2: {0}.", [secret])]})
+    for k, word in enumerate(("packages", "checkout", "telemetry", "pipeline")):
+        for session, kind in (("s1", "same_word"), ("s2", "other_session")):
+            seqs.append({"id": f"{kind}/{k}", "type": kind, "texts": [
+                text("s1", 'DB_PASSWORD="{0}"', [word]),
+                text(session, f"Move the {word} directory into src.", [])]})
     return seqs
 
 
@@ -1174,7 +1175,8 @@ def group_latency(run: Run, deadline: float) -> dict:
         tobytes = lambda text: lat.body_of(text)
         workload("warm", [tobytes("warm up the connection")], [])
         workload("new_900_chars", [tobytes(s) for s in shorts[:24]], [])
-        workload("exact_history_resend", [tobytes(shorts[0])] * 20, [])
+        resend = json.dumps({**body(history), "stream": True}).encode()
+        workload("exact_history_resend", [resend] * 20, [resend])
         workload("one_line_edit_13kb", [tobytes(e) for e in edits], [tobytes(file13)])
         for n, px in proxies.items():
             res["http"].setdefault("memory_mb", {})[n] = lat.footprint(px.proc.pid) if px.proc else None
@@ -1664,10 +1666,11 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
         for t in ps["off"]["by_type"]:
             body.append(f"| {t} | " + " | ".join(f"{ps[p]['by_type'][t]['later_missed']}/{ps[p]['by_type'][t]['later_truth']}, wrong {ps[p]['by_type'][t]['wrong_occurrences']}" for p in ("off", "twice", "all")) + " |")
         tr = [r for r in prop["rows"] if r["type"] == "true_repeat" and r["later"] and r["policy"] == "off"]
-        body.append(f"\nWithout the known-value pass, the detector left {sum(r['untouched'] for r in tr)} of {sum(r['truth'] for r in tr)} later true-repeat mentions untouched "
-                    f"and {sum(r['missed'] - r['untouched'] for r in tr)} partly covered"
-                    + ("; the known-value pass only adds whole values that overlap no detected span, so a partly covered mention stays partly covered, "
-                       "and these sequences never exercise a mention the detector misses entirely." if tr and not sum(r["untouched"] for r in tr) else "."))
+        body.append(f"\nIn the original true_repeat group, without the known-value pass, the detector left {sum(r['untouched'] for r in tr)} of {sum(r['truth'] for r in tr)} later mentions untouched "
+                    f"and {sum(r['missed'] - r['untouched'] for r in tr)} partly covered.")
+        body.append("\nThe additional bare_repeat cases put the same credential in ordinary log output. In same_word and other_session, "
+                    "an unrelated directory has the same spelling as an earlier password. Hiding that directory counts as a context error "
+                    "even though the two strings are identical. These paired cases measure the cost of ambiguity, not its frequency.")
         body.append(f"\nPlaceholder identity stable within each sequence: {ps['placeholder_identity_stable']}.\n")
         off, on = ps["off"], ps["twice"]
         for pol in ("twice", "all"):
@@ -1854,7 +1857,7 @@ def write_summary(run: Run, out_dir: Path, manifest: dict) -> str:
     L.append("")
     L.append("## What this evidence cannot answer\n")
     L += ["- Whether real agents complete real tasks: the edit reader and writer are scripted, and no model or agent ran.",
-          "- How the detector does on private or held-out data beyond the 40 CredData rows: seeds 7 and 11 and their templates are familiar, not an independent holdout.",
+          "- Performance on new private data. Both generated templates and the 40 CredData rows have been examined previously.",
           "- Whole-agent speed or user time saved: delays are per request on one machine with cached models and a loopback stub.",
           "- How often propagation errs in real sessions: the sequences are few and hand-built, so the counts show behavior, not rates.",
           "- Review quality on real transcripts: the 48 core sessions and the paired layouts are synthetic.",

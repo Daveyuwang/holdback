@@ -9,7 +9,12 @@ restore back to the real values in the agent's output.
 
 Usage:
   uv run python bench/check_harnesses.py
+  python bench/check_harnesses.py --model /path/to/local/MLX/snapshot
+
+With --model, the local model receives only the redacted confirmation sentence
+from each client. It can return text, never a command or tool call.
 """
+import argparse
 import http.server
 import json
 import os
@@ -26,8 +31,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "rust/holdback/target/release/holdback"
-NAME = "Maria Gonzalez"
-EMAIL = "maria.gonzalez@gmail.com"
+NAME = "Kalo Mitesvel"
+EMAIL = "kalo.mitesvel@example.test"
 SECRETS = [NAME, EMAIL]
 OPENAI_MODEL = "gpt-5.4"
 
@@ -53,8 +58,32 @@ def extract_placeholders(text: str) -> list[str]:
     return sorted(set(re.findall(r"\[PRIVATE_[A-Z_]+_\d+\]", text)))
 
 
-def make_handler(received: list):
+def make_handler(received: list, disconnected: list, model=None):
+    inference_lock = threading.Lock()
+
+    def confirm(raw: str) -> str:
+        from local_edit_eval import infer
+
+        task = re.search(r"Reply confirming \[PRIVATE_PERSON_\d+\] at \[PRIVATE_EMAIL_\d+\]\.", raw)
+        if not task:
+            return "No confirmation requested."
+        messages = [
+            {"role": "system", "content": 'For each bracketed value, write "Confirmed: VALUE." on its own line. '
+             'Copy the complete value including brackets. Do not add any other words.'},
+            {"role": "user", "content": task[0]},
+        ]
+        with inference_lock:
+            return infer(*model, messages)[0]
+
     class MockUpstream(http.server.BaseHTTPRequestHandler):
+        def handle(self):
+            try:
+                super().handle()
+            except (BrokenPipeError, ConnectionResetError):
+                # A client can close an auxiliary request after receiving its answer.
+                # A run still has to print both restored confirmations to pass.
+                disconnected.append(1)
+
         def do_POST(self):
             ln = int(self.headers.get("content-length") or 0)
             raw = self.rfile.read(ln).decode("utf-8", "replace")
@@ -63,9 +92,12 @@ def make_handler(received: list):
             phs = extract_placeholders(raw)
             # Only echo back person/email placeholders from the prompt so SSE restore is clear.
             prompt_phs = [p for p in phs if "PERSON" in p or "EMAIL" in p] or phs
-            reply = " ".join(f"Confirmed: {p}." for p in prompt_phs) or "Confirmed: none."
+            if model is None:
+                reply = " ".join(f"Confirmed: {p}." for p in prompt_phs) or "Confirmed: none."
+            else:
+                reply = confirm(raw)
             mid = len(reply) // 2
-            if prompt_phs:
+            if prompt_phs and prompt_phs[0] in reply:
                 mid = reply.index(prompt_phs[0]) + len(prompt_phs[0]) // 2
 
             if path.endswith("/messages"):
@@ -148,21 +180,38 @@ def make_handler(received: list):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, help="generate text confirmations with this local MLX snapshot")
+    args = parser.parse_args()
+    model = None
+    if args.model:
+        from local_edit_eval import load_model
+
+        model = load_model(args.model)
     if not BIN.is_file():
         print(f"missing {BIN}; run `cargo build --release` in rust/holdback first", file=sys.stderr)
         return 1
 
     real_home = os.environ["HOME"]
     student_dir = os.environ.get("HOLDBACK_STUDENT_DIR") or f"{real_home}/.cache/holdback/holdback-student"
-    up_port, px_port = free_port(), free_port()
     received: list[tuple[str, str]] = []
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", up_port), make_handler(received))
+    disconnected = []
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(received, disconnected, model))
+    srv.daemon_threads = False
+    up_port, px_port = srv.server_port, free_port()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     tmp = Path(tempfile.mkdtemp(prefix="hb-harness-e2e-"))
+    home = tmp / "home"
+    home.mkdir()
+    # No inherited API keys, client sessions, HTTP proxies or dump file paths.
+    isolated = {
+        "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(tmp),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1",
+    }
     upstreams = ",".join(f"{k}=http://127.0.0.1:{up_port}" for k in ("anthropic", "openai", "deepseek", "deepseek-anthropic"))
     proxy_env = {
-        **os.environ,
+        **isolated,
         "HOLDBACK_UPSTREAMS": upstreams,
         "HOLDBACK_STATE_DIR": str(tmp / "state"),
         "HOLDBACK_CONFIG_DIR": str(tmp / "cfg"),
@@ -173,16 +222,20 @@ def main() -> int:
     try:
         for _ in range(50):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{px_port}/_holdback/status", timeout=1)
+                if proxy.poll() is not None:
+                    raise RuntimeError("holdback serve exited before it was ready")
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    f"http://127.0.0.1:{px_port}/_holdback/status", timeout=1
+                ) as response:
+                    response.read()
                 break
-            except Exception:
+            except OSError:
                 time.sleep(0.15)
+        else:
+            raise TimeoutError("holdback serve did not become ready")
 
-        home = tmp / "home"
-        home.mkdir()
         base_env = {
-            **os.environ,
-            "HOME": str(home),
+            **isolated,
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local/share"),
             "XDG_CACHE_HOME": str(home / ".cache"),
@@ -211,13 +264,14 @@ def main() -> int:
             [str(BIN), "doctor", "--port", str(px_port), "--json"],
             cwd=tmp,
             env={**base_env, "PATH": f"{BIN.parent}:{os.environ.get('PATH', '')}"},
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False,
         )
         doc = json.loads(doc_out.stdout)
         # Doctor also flags each holdback on the developer's PATH, such as an installed release, whose version differs
         # from the proxy's. Only the binary under test counts here.
         failed = [c for c in doc["checks"] if c["ok"] is False and not (c["name"] == "installed" and str(BIN) not in c["detail"])]
-        assert not failed, f"doctor failed: {failed}"
+        if failed or doc_out.returncode not in (0, 1):
+            raise RuntimeError(f"doctor failed with exit {doc_out.returncode}, checks: {[c['name'] for c in failed]}")
         others = sum(c["name"] == "installed" and c["ok"] is False for c in doc["checks"])
         print("doctor: ok" + (f", apart from {others} other holdback binaries on PATH of another version" if others else ""))
 
@@ -226,7 +280,7 @@ def main() -> int:
         def check_run(label: str, cmd: list[str], extra_env: dict | None = None, *, expected_path: str | None = None) -> bool:
             before = len(received)
             env = {**base_env, **(extra_env or {})}
-            r = subprocess.run(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+            r = subprocess.run(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45, check=False)
             got = received[before:]
             sent = "\n".join(body for _, body in got)
             leaks = [s for s in SECRETS if s in sent]
@@ -236,9 +290,7 @@ def main() -> int:
             restored = all(f"Confirmed: {s}." in out_all for s in SECRETS)
             paths = {path.partition("?")[0] for path, _ in got}
             ok = r.returncode == 0 and bool(got) and not leaks and bool(phs) and restored and (expected_path is None or expected_path in paths)
-            print(f"{'PASS' if ok else 'FAIL'}  {label}: reqs={len(got)} paths={[p for p, _ in got]} leaks={leaks or 'none'} restored={restored} rc={r.returncode}")
-            if not ok:
-                print("   out:", out_all[-400:].replace("\n", " | "))
+            print(f"{'PASS' if ok else 'FAIL'}  {label}: reqs={len(got)} paths={[p for p, _ in got]} leaks={len(leaks)} restored={restored} rc={r.returncode}")
             return ok
 
         clean_home = tmp / "clean_run"
@@ -279,16 +331,19 @@ def main() -> int:
             ran += 1
             all_ok &= check_run("holdback run claude", [str(BIN), "run", "claude", "--port", str(px_port), "--", "-p", prompt, "--model", "claude-haiku-5-5", "--output-format", "text"], clean_env)
 
-        print(f"checked {ran} harness runs: {'ALL PASS' if all_ok else 'FAILED'}")
-        return 0 if all_ok and ran > 0 else 1
     finally:
         proxy.terminate()
         try:
             proxy.wait(timeout=5)
-        except Exception:
+        except subprocess.TimeoutExpired:
             proxy.kill()
+            proxy.wait()
         srv.shutdown()
+        srv.server_close()
         shutil.rmtree(tmp, ignore_errors=True)
+    ok = all_ok and ran > 0
+    print(f"checked {ran} harness runs: {'ALL PASS' if ok else 'FAILED'}, {len(disconnected)} upstream disconnects")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

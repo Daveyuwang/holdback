@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 from check_agents import STRIPE
-from spans import spans
+from spans import label_coverage, spans
 
 ROOT = Path(__file__).parent.parent
 SOURCE = ["rust/holdback/src/native.rs", "rust/holdback/src/detect.rs", "rust/holdback/src/server.rs", "rust/holdback/src/protocols.rs",
@@ -252,12 +252,15 @@ def main():
     cache_name = "dev_messy_spans" if a.messy else ("dev_held_out_spans" if a.held_out else "dev_spans")
     per = spans([text for _, text, _ in chunks], cache_name)
     for title, key in (("detector only", "detected"), ("detector + rules", "refined")):
-        false, size, labels, leaked, planted_n = Counter(), Counter(), Counter(), 0, 0
-        for (kind, text, planted), row in zip(chunks, per):
-            at = [(text.find(v), text.find(v) + len(v)) for v in planted]
+        false, size, labels, coverage = Counter(), Counter(), Counter(), Counter()
+        for (kind, text, planted), row in zip(chunks, per, strict=True):
+            at = []
+            for value in planted:
+                start = text.index(value)
+                at.append((start, start + len(value)))
             size[kind] += len(text)
-            planted_n += len(planted)
-            leaked += sum(not any(s < e2 and s2 < e for s, e, _ in row[key]) for s2, e2 in at)
+            replaced = {i for s, e, _ in row[key] for i in range(s, e)}
+            coverage.update(label_coverage(replaced, s, e) for s, e in at)
             for s, e, label in row[key]:
                 if not any(s < e2 and s2 < e for s2, e2 in at):
                     false[kind] += 1
@@ -267,7 +270,8 @@ def main():
         rate = {k: f"{false[k] / (size[k] / 100_000):.0f}" for k in size}
         total = sum(false.values()) / (sum(size.values()) / 100_000)
         print(f"{title:18s} false replacements per 100 KB: {total:.0f} ({', '.join(f'{k} {v}' for k, v in rate.items())})   "
-              f"planted values leaked {leaked}/{planted_n}   by label {dict(labels.most_common())}")
+              f"planted values untouched {coverage['untouched']}/{sum(coverage.values())}   partial {coverage['partial']}   "
+              f"full {coverage['full']}   false replacements by label {dict(labels.most_common())}")
     print(f"corpus: {', '.join(f'{k} {v // 1000} KB' for k, v in size.items())}")
 
 

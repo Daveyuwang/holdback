@@ -74,6 +74,8 @@ jobs:
         run: |
           echo '{"texts": ["Contact Alice Example at alice@example.com"]}' > "$RUNNER_TEMP/sample.json"
           holdback spans "$RUNNER_TEMP/sample.json" | tee /dev/stderr | grep -q private_email
+      - name: Verify a reversible install in an isolated home
+        run: python3 bench/check_install.py "$PWD/holdback-${{ matrix.target }}.tar.gz"
       - name: Check inference with FMA and no AVX2
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |

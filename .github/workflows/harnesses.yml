@@ -39,3 +39,5 @@ jobs:
             "$client" --version
           done
           python3 bench/check_harnesses.py
+      - name: Audit a temporary OpenCode session during and after its test
+        run: python3 bench/check_opencode.py

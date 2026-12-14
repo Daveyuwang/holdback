@@ -24,6 +24,27 @@ CODEX = [  # openai/codex codex-rs/secrets/src/sanitizer.rs; the last pattern ke
 ]
 
 
+def label_intervals(text: str, values: list[str]) -> list[tuple[int, int]]:
+    """All distinct occurrences, including repeated and overlapping values."""
+    out = set()
+    for v in values:
+        if not v:
+            continue
+        start = 0
+        while (i := text.find(v, start)) != -1:
+            out.add((i, i + len(v)))
+            start = i + 1
+    return sorted(out)
+
+
+def label_coverage(replaced: set[int], start: int, end: int) -> str:
+    """Classify one nonempty label against the union of all replacement intervals."""
+    if start < 0 or end <= start:
+        raise ValueError("expected a nonempty label with nonnegative offsets")
+    n = sum(i in replaced for i in range(start, end))
+    return "full" if n == end - start else "partial" if n else "untouched"
+
+
 def cached(name: str, compute, key=None):
     """compute()'s result, kept in bench/results/<name>.json; with `key`, computed again when the key changes."""
     path = RESULTS / f"{name}.json"

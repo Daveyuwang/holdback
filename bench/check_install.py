@@ -47,7 +47,7 @@ def check(archive: Path, home: Path, upstream: int):
     }
 
     def run(*args, code=0):
-        p = subprocess.run(args, cwd=home, env=env, capture_output=True, timeout=30)
+        p = subprocess.run(args, cwd=home, env=env, capture_output=True, timeout=30, check=False)
         require(p.returncode == code, f"{Path(args[0]).name} {args[1]} returned {p.returncode}")
         require(env["OPENAI_API_KEY"].encode() not in p.stdout + p.stderr, "a command printed the fixture key")
         return p.stdout

@@ -29,7 +29,20 @@ jobs:
           echo '{"texts": ["Contact Alice Example at alice@example.com"]}' > "$RUNNER_TEMP/sample.json"
           ./target/release/holdback spans "$RUNNER_TEMP/sample.json"
           HOLDBACK_DETECTOR=privacy-filter ./target/release/holdback spans "$RUNNER_TEMP/sample.json"
-      - run: cargo test --release
+      - run: cargo test --release --locked
+      - name: Check local redaction, restoration and session evidence
+        working-directory: .
+        run: |
+          python3 -m unittest discover -s bench -p test_benchmarks.py
+          python3 bench/quick.py edit
+          python3 bench/oversight_eval.py --check
+      - name: Check setup and undo in a clean home
+        working-directory: .
+        run: |
+          archive="$RUNNER_TEMP/test.tar.gz"
+          tar -czf "$archive" -C rust/holdback/target/release holdback
+          sha256sum "$archive" > "$archive.sha256"
+          python3 bench/check_install.py "$archive"
       - name: Check detector references and matrix strides without AVX2
         shell: bash
         run: |
@@ -40,6 +53,26 @@ jobs:
           for check in native::tests::matches_onnx_runtime student::tests::matches_pytorch native::tests::sgemm_respects_transposes_and_row_strides; do
             qemu-x86_64 -cpu Haswell,-avx2 "$tests" --exact "$check" | grep -F "1 passed; 0 failed"
           done
+
+  workbench:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web/oversight
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - name: Verify the workbench embedded in the binary
+        run: |
+          npm run build
+          git diff --exit-code --stat -- dist/index.html
 
   # Known advisories in the Rust and npm dependencies, and the licenses and sources that rust/holdback/deny.toml
   # allows. Each check runs even when an earlier one fails.

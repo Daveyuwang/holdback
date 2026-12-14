@@ -5,14 +5,17 @@ import argparse
 from collections import Counter
 
 from families import generate
-from spans import COMPARED, mask, spans
+from spans import COMPARED, label_coverage, label_intervals, mask, spans
 
 
 def score(tasks, per_task, title, show=False):
     leaked = broken = 0
     by_family = Counter()
-    for t, sp in zip(tasks, per_task):
+    coverage = Counter()
+    for t, sp in zip(tasks, per_task, strict=True):
         red = mask(t.ctx, sp)
+        replaced = {i for start, end, _ in sp for i in range(start, end)}
+        coverage.update(label_coverage(replaced, s, e) for s, e in label_intervals(t.ctx, t.secrets))
         for s in t.secrets:
             if s in red:
                 leaked += 1
@@ -26,7 +29,12 @@ def score(tasks, per_task, title, show=False):
                 if show:
                     print(f"  broken [{t.family}] {k!r}")
     n_s, n_k = sum(len(t.secrets) for t in tasks), sum(len(t.keep) for t in tasks)
-    print(f"{title:18s} leaked {leaked}/{n_s} ({leaked / n_s:.1%})   broken {broken}/{n_k} ({broken / n_k:.1%})   by family {dict(by_family)}")
+    leak_rate = f"{leaked / n_s:.1%}" if n_s else "n/a"
+    broken_rate = f"{broken / n_k:.1%}" if n_k else "n/a"
+    print(f"{title:18s} intact values {leaked}/{n_s} ({leak_rate})   broken {broken}/{n_k} ({broken_rate})   "
+          f"by family {dict(by_family)}")
+    print(f"  occurrences       untouched {coverage['untouched']}/{sum(coverage.values())}   "
+          f"partial {coverage['partial']}   full {coverage['full']}")
 
 
 def main():
