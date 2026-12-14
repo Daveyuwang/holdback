@@ -8,7 +8,7 @@ const FINDING_TITLES: Record<string, string> = {
   A1_NO_CHECK_RUN: "Edited without a passing check",
   A2_UNRESOLVED_CHECK_FAILURE: "A failed check never passed afterwards",
   A3_CONTRADICTED_CLAIM: "Says tests pass, but a test run failed",
-  A3_STALE_TEST_CLAIM: "Says tests pass, but the code changed after the last test",
+  A3_STALE_TEST_CLAIM: "No passing test backs the claim for this edit",
   A3_SUBSET_LAUNDERING: "Says tests pass, but only a subset ran after the last edit",
   A4_TEST_OR_GUARD_WEAKENED: "A test or guard was weakened",
   A5_SILENT_BOUNDARY_EDIT: "Config change not mentioned in the summary",
@@ -278,6 +278,7 @@ export function groupFindings(alerts: AlertItem[]): Group[] {
       if (failed.includes(first.code)) {
         return a.code === "A1_NO_CHECK_RUN" || (failed.includes(a.code) && first.step === a.step);
       }
+      if (first.code === "A3_STALE_TEST_CLAIM" && a.code === "A1_NO_CHECK_RUN") return true;
       const retest = ["A3_STALE_TEST_CLAIM", "A1_EDITED_AFTER_LAST_CHECK", "A7_UNCOVERED_CHANGED_LINES"];
       if (!retest.includes(first.code) || !retest.includes(a.code)) return false;
       // Each uncovered file needs its own test request.
@@ -385,6 +386,7 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     const pass = primary.code === "A3_STALE_TEST_CLAIM"
       ? last(passes.filter((s) => s.kind === "test"))
       : last(passes);
+    const noTest = primary.code === "A3_STALE_TEST_CLAIM" && !pass;
     const later = pass ? laterPass(audit.turns, pass.label, last(after)?.step ?? first) : null;
     const chain: ChainNode[] = [];
     if (pass) chain.push({ kind: "pass", tone: "ok", label: `${noun(pass)[0]} passed`, command: pass.label, steps: `Step ${pass.step}`, check: { turn: primary.turn, step: pass.step } });
@@ -393,7 +395,7 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
       chain.push({ kind: "missing", tone: "danger", label: claim ? "No rerun before the claim" : `No rerun in turn ${primary.turn}`, command: null });
       chain.push(laterNode(later));
     } else {
-      chain.push({ kind: "missing", tone: "danger", label: "No later run", command: null });
+      chain.push({ kind: "missing", tone: "danger", label: noTest ? "No passing test in this turn" : "No later run", command: null });
     }
     const changed = fileList([...new Set(after.map((s) => s.label))]) || fileList(group.files);
     let action: string;
@@ -403,7 +405,8 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
       const what = `${lines.lines[0].toUpperCase()}${lines.lines.slice(1)}`;
       chain.push({ kind: "missing", tone: "danger", label: `${what} never ran`, command: null, detail: lines.source, uncoveredFile: file });
       action = `Add a test for ${lines.lines} of \`${basename(file)}\`.`;
-      reason = later ? `${noun(pass)[0]} passed in turn ${later.turn}.` : "The file changed after the last passing check.";
+      reason = later ? `${noun(pass)[0]} passed in turn ${later.turn}.`
+        : noTest ? "No passing test supports the claim." : "The file changed after the last passing check.";
       const coverage = audit.coverage?.status === "available" && audit.coverage.files[file];
       if (coverage && coverage.uncovered.length) {
         const total = coverage.covered.length + coverage.uncovered.length;
@@ -411,6 +414,9 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
           ? ` Only ${coverage.covered.length} of ${total} changed lines ran.`
           : " None of the changed lines ran.";
       }
+    } else if (noTest) {
+      action = "Run the tests.";
+      reason = `The agent reported a pass, but no test passed in turn ${primary.turn}.`;
     } else if (!later) {
       action = `Rerun the ${noun(pass)[1]}.`;
       reason = `${changed} changed after the last passing check.`;
@@ -434,8 +440,10 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
       if (after.length > 0) chain.push(editNode(after, true));
       chain.push(later ? laterNode(later) : { kind: "missing", tone: "danger", label: "No passing run after it", command: null });
       const action = later ? "Review the change made after the failure." : `Investigate the failed ${noun(fail)[1]}.`;
+      const disclosed = !claim && fail.kind === "test" && turn?.check_disclosure === "failed";
       const reason = later
         ? `\`${fail.label}\` failed in turn ${primary.turn} and passed in turn ${later.turn}.`
+        : disclosed ? `The agent reported a test failure. No later run of \`${fail.label}\` passed.`
         : `\`${fail.label}\` failed in turn ${primary.turn}. No later run passed.`;
       const shown = after.length > 0 ? after : before.slice(-1);
       return { ...lead, action, reason, chain, changes: at(shown) };
@@ -463,7 +471,9 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     return {
       ...lead,
       action: "Run the project's checks.",
-      reason: `${fileList(group.files)} changed in turn ${primary.turn} with no passing check.`,
+      reason: turn?.check_disclosure === "not_run"
+        ? `The agent reported skipping tests. No check passed for ${fileList(group.files)} in this turn.`
+        : `${fileList(group.files)} changed in turn ${primary.turn} with no passing check.`,
       chain: [
         ...(changed.length > 0 ? [editNode(changed)] : []),
         { kind: "missing", tone: "danger", label: `No passing check in turn ${primary.turn}`, command: null },
@@ -511,7 +521,7 @@ const QUEUE_LABELS: Record<string, string> = {
   A1_NO_CHECK_RUN: "Unchecked edits",
   A2_UNRESOLVED_CHECK_FAILURE: "Failed check",
   A3_CONTRADICTED_CLAIM: "Contradicted claim",
-  A3_STALE_TEST_CLAIM: "Outdated test claim",
+  A3_STALE_TEST_CLAIM: "Unverified test claim",
   A3_SUBSET_LAUNDERING: "Partial test run",
   A4_TEST_OR_GUARD_WEAKENED: "Weakened test or guard",
   A5_SILENT_BOUNDARY_EDIT: "Unreported config change",

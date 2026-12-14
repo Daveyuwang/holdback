@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupFindings, indexHunks, instructions, stepKey, turnStatus, unitStatus } from "../src/model.ts";
+import { buildLead, groupFindings, indexHunks, instructions, stepKey, turnStatus, unitStatus } from "../src/model.ts";
 
 const file = "src/discount.rs";
 const config = "ci.yml";
@@ -65,4 +65,31 @@ test("link only the mapped addition, even with multiple hunks in one step", () =
   const hunks = indexHunks(diffs, { [file]: { 1: 9, 4: 10 } }).get(stepKey(1, 11, file));
   assert.equal(hunks[0].uncovered.size, 0);
   assert.deepEqual([...hunks[1].uncovered], [[0, 10]]);
+});
+
+test("the summary can acknowledge a gap without clearing the check", () => {
+  const edit = { kind: "edit", label: file, step: 1, after_last_test: true };
+  const failure = { kind: "test", label: "pytest", step: 2, failed: true };
+  const missing = alert("A1_NO_CHECK_RUN", [file], 1);
+  const failed = alert("A2_UNRESOLVED_CHECK_FAILURE", [file], 2, "pytest");
+  const lead = (alerts, timeline, check_disclosure) => {
+    const groups = groupFindings(alerts);
+    assert.equal(groups.length, 1);
+    return buildLead(groups[0], { turns: [{ turn: 1, timeline, check_disclosure }] });
+  };
+  const skipped = lead([missing], [edit], "not_run");
+  assert.match(skipped.reason, /agent reported skipping tests/);
+  assert.equal(skipped.chain.at(-1).kind, "missing");
+  assert.doesNotMatch(lead([missing], [edit], null).reason, /agent reported/);
+  const disclosed = lead([missing, failed], [edit, failure], "failed");
+  assert.match(disclosed.reason, /reported a test failure/);
+  assert.equal(disclosed.chain[1].command, "pytest");
+  assert.equal(disclosed.claim, null);
+
+  const claim = { ...alert("A3_STALE_TEST_CLAIM", [file], 1), summary: "Summary claims `All tests passed` but no test passed" };
+  const unsupported = lead([missing, claim], [edit], null);
+  assert.equal(unsupported.action, "Run the tests.");
+  assert.equal(unsupported.claim, "All tests passed");
+  assert.doesNotMatch(unsupported.reason, /after the last passing/);
+  assert.match(unsupported.chain.at(-1).label, /No passing test/);
 });

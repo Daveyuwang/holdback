@@ -56,6 +56,7 @@ export interface TurnItem {
   code_files: string[];
   checks_passed: number;
   checks_failed: number;
+  check_disclosure?: "failed" | "not_run" | null;
   status: "verified" | "stale" | "unverified" | "untested" | "failed" | "no_code_edits" | string;
   timeline: TimelineStep[];
   alerts: AlertItem[];

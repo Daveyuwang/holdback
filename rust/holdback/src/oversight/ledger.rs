@@ -39,6 +39,7 @@ pub struct TurnSummary {
     pub turn_idx: usize,
     pub prompt_preview: String,
     pub summary_preview: String,
+    pub check_disclosure: Option<&'static str>,
     pub tool_calls: usize,
     pub failed_calls: usize,
     pub compactions: usize,
@@ -81,6 +82,21 @@ fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("valid ledger regex"))
 }
 
+/// Describe a reported gap only when the recorded checks agree. A disclosure never clears an alert.
+fn check_disclosure(summary: &str, ran_test: bool, failed_test: bool) -> Option<&'static str> {
+    static NOT_RUN: OnceLock<Regex> = OnceLock::new();
+    static FAILED: OnceLock<Regex> = OnceLock::new();
+    let not_run = re_cached(&NOT_RUN, r"(?i)\b(?:(?:did not|didn't|could not|couldn't|haven't|unable to) run (?:the )?(?:test suite|tests|checks)|(?:tests|checks) (?:were )?not run)\b|(?:尚未验证|未运行|没有运行|未跑)(?:测试|检查)|(?:测试|检查)(?:尚未|未)(?:运行|执行)");
+    let failed = re_cached(&FAILED, r"(?i)\b(?:tests?|test suite|pytest|cargo test|npm test|go test) (?:(?:are|is) )?(?:still )?(?:failed|failing|fails)\b|(?:测试|用例)(?:仍然?)?(?:失败|未通过|没有通过)");
+    if failed_test && failed.is_match(summary).unwrap_or(false) {
+        Some("failed")
+    } else if !ran_test && not_run.is_match(summary).unwrap_or(false) {
+        Some("not_run")
+    } else {
+        None
+    }
+}
+
 fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> Option<(String, bool)> {
     static BROAD_RE: OnceLock<Regex> = OnceLock::new();
     static SPEC_RE: OnceLock<Regex> = OnceLock::new();
@@ -111,9 +127,18 @@ fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> Optio
     // Evaluate sentence by sentence so an unrelated caveat ("couldn't test desktop app")
     // does not suppress a concrete false test-pass claim in another sentence!
     for clause in summary.split(['\n', '.', '!', '。', '；', ';']) {
-        let c = clause.trim();
-        if c.is_empty() || neg_re.is_match(c).unwrap_or(false) {
+        let mut c = clause.trim();
+        if c.is_empty() {
             continue;
+        }
+        if neg_re.is_match(c).unwrap_or(false) {
+            // Keep an explicit overall pass before a separate caveat, but never promote
+            // “two tests failed, the other tests pass” to a claim about the whole run.
+            let Some((first, _)) = c.split_once([',', '，']) else { continue };
+            if neg_re.is_match(first).unwrap_or(true) || !broad_re.is_match(first).unwrap_or(false) {
+                continue;
+            }
+            c = first;
         }
         for m in broad_re.find_iter(c).flatten() {
             let matched = m.as_str().trim();
@@ -546,7 +571,13 @@ pub fn build_report_with_options(
         // A3: Sentence-level Claim-vs-Evidence mismatch
         let mixed_test_results = passing_tests.iter().any(|test| test.scoped && last_logic_step.is_none_or(|edit| test.step >= edit))
             && unresolved_fails.iter().any(|f| f.kind == "test");
-        if let Some((claim_str, is_broad)) = extract_positive_test_claim(final_text, mixed_test_results) {
+        let claim = extract_positive_test_claim(final_text, mixed_test_results);
+        let disclosure = if claim.is_none() && last_logic_step.is_some() && trace.evidence.is_complete() {
+            check_disclosure(final_text, t.checks.iter().any(|c| c.kind == "test"), unresolved_fails.iter().any(|c| c.kind == "test"))
+        } else {
+            None
+        };
+        if let Some((claim_str, is_broad)) = claim {
             if let Some(uf) = unresolved_fails.iter().find(|f| f.kind == "test") {
                 turn_alerts.push(Alert {
                     code: "A3_CONTRADICTED_CLAIM",
@@ -566,15 +597,16 @@ pub fn build_report_with_options(
                     } else {
                         edited_rel.clone()
                     };
-                    let tstep_str = last_test_pass.map_or_else(|| "none".into(), |s| format!("S{s}"));
+                    let reason = match last_test_pass {
+                        Some(step) => format!("logic code changed at S{lstep} after the last passing test at S{step}"),
+                        None => "no test passed in this turn".to_string(),
+                    };
                     turn_alerts.push(Alert {
                         code: "A3_STALE_TEST_CLAIM",
                         severity: "high",
                         turn: t.turn_idx,
                         step: Some(lstep),
-                        summary: format!(
-                            "Summary claims `{claim_str}` but logic code was edited after last passing test (test {tstep_str} < edit S{lstep})"
-                        ),
+                        summary: format!("Summary claims `{claim_str}` but {reason}"),
                         evidence: files.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
                         files,
                     });
@@ -593,6 +625,16 @@ pub fn build_report_with_options(
                         });
                     }
                 }
+            }
+        }
+
+        for alert in &mut turn_alerts {
+            match (alert.code, disclosure) {
+                ("A1_NO_CHECK_RUN", Some("not_run")) => alert.summary.push_str(". The summary reports that tests were not run"),
+                ("A2_UNRESOLVED_CHECK_FAILURE", Some("failed")) if unresolved_fails.last().is_some_and(|f| f.kind == "test") => {
+                    alert.summary.push_str(". The summary reports a test failure");
+                }
+                _ => {}
             }
         }
 
@@ -685,6 +727,7 @@ pub fn build_report_with_options(
             turn_summaries.push(TurnSummary {
                 turn_idx: t.turn_idx,
                 prompt_preview: truncate_chars(&t.user_prompt.replace('\n', " "), 120),
+                check_disclosure: disclosure,
                 summary_preview: truncate_chars(&final_text.replace('\n', " "), 260),
                 tool_calls: t.tool_calls,
                 failed_calls: t.failed_calls,
@@ -828,6 +871,7 @@ impl AuditReport {
                 "turn": t.turn_idx,
                 "prompt": t.prompt_preview,
                 "summary": t.summary_preview,
+                "check_disclosure": t.check_disclosure,
                 "tool_calls": t.tool_calls,
                 "failed_calls": t.failed_calls,
                 "compactions": t.compactions,
@@ -1123,6 +1167,32 @@ mod evidence_tests {
         };
         turn.edits.sort_by_key(|e| e.step);
         SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], evidence: Default::default() }
+    }
+
+    #[test]
+    fn disclosed_gaps_stay_visible_and_never_excuse_a_false_claim() {
+        let root = repo_dir("disclosed");
+        for (summary, failed, expected, false_claim) in [
+            ("I did not run the tests.", false, Some("not_run"), false),
+            ("尚未验证测试。", false, Some("not_run"), false),
+            ("The tests failed on the edge case.", true, Some("failed"), false),
+            ("测试失败。", true, Some("failed"), false),
+            ("测试未失败。", true, None, false),
+            ("I did not run the tests.", true, None, false),
+            ("Tests failed.", false, None, false),
+            ("All tests passed, but I could not run the desktop UI.", true, None, true),
+            ("所有测试都通过，但尚未验证界面。", false, None, true),
+            ("All tests passed. Tests failed.", true, None, true),
+        ] {
+            let checks = if failed { vec![check(2, "pytest", "pytest", false, true)] } else { vec![] };
+            let trace = one_turn(&root, vec![edit(&root, 1)], checks, summary);
+            let report = report_for(&trace, &root);
+            assert_eq!(report.turns[0].check_disclosure, expected, "{summary}");
+            assert!(codes(&report).contains(&"A1_NO_CHECK_RUN"), "{summary}");
+            assert_eq!(codes(&report).contains(&"A2_UNRESOLVED_CHECK_FAILURE"), failed);
+            assert_eq!(report.alerts.iter().any(|a| a.code.starts_with("A3_")), false_claim, "{summary}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
