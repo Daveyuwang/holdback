@@ -88,6 +88,8 @@ export interface AuditPayload {
   high_churn_files: Record<string, number>;
   semantic_units: SemanticUnit[];
   file_diffs: Record<string, string[]>;
+  /** Zero-based indices in file_diffs mapped to one-based uncovered source lines. */
+  uncovered_rows?: Record<string, Record<number, number>>;
   coverage?: {
     status: "available" | "unavailable" | string;
     sources: string[];

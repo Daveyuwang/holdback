@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import type { TurnItem } from "./types";
 import type { Hunk } from "./model";
 import { checkResult, editCounts, plural, stepKey, turnStatus, untestedAfter } from "./model";
-import { Diff, FilePath, Status, type FileFocus } from "./parts";
+import { Diff, FilePath, InlineNote, Status, type FileFocus, type NoteDraft } from "./parts";
 
 function Summary({ text, claims }: { text: string; claims: string[] }) {
   const lower = text.toLowerCase();
@@ -32,7 +32,7 @@ function Steps({
   const boundary = untestedAfter(turn.timeline);
 
   return (
-    <ol className="steps">
+    <ol className="steps" aria-label="Edits and checks in order">
       {turn.timeline.map((s, i) => {
         const isEdit = s.kind === "edit";
         const key = `${s.step}-${i}`;
@@ -57,7 +57,7 @@ function Steps({
                 <span className="step-source">{counts.source === "bash_write" ? "shell write" : counts.source}</span>
               ) : result ? (
                 <>
-                  {s.detail && <span className="step-detail">{s.detail}</span>}
+                  {s.detail && s.detail !== "exit 0" && <span className="step-detail">{s.detail}</span>}
                   <Status tone={result.tone} label={result.label} />
                 </>
               ) : (
@@ -70,7 +70,7 @@ function Steps({
           </>
         );
         return (
-          <li key={key}>
+          <li key={key} id={`step-${turn.turn}-${s.step}`} tabIndex={-1}>
             {isEdit ? (
               <button
                 type="button"
@@ -97,44 +97,6 @@ function Steps({
   );
 }
 
-function NoteForm({ turn, onAdd }: { turn: number; onAdd: (note: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [text, setText] = useState("");
-  if (!open) {
-    return (
-      <button type="button" className="btn-quiet" onClick={() => setOpen(true)}>
-        <Plus size={14} aria-hidden />
-        Add a note about this turn
-      </button>
-    );
-  }
-  return (
-    <form
-      className="note-form"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!text.trim()) return;
-        onAdd(`Turn ${turn}: ${text.trim()}`);
-        setText("");
-        setOpen(false);
-      }}
-    >
-      <input
-        type="text"
-        aria-label={`Note about turn ${turn}`}
-        placeholder="What should the agent do about this turn?"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
-        autoFocus
-      />
-      <button type="submit" className="btn">
-        Add note
-      </button>
-    </form>
-  );
-}
-
 export function Turn({
   turn,
   claims,
@@ -143,7 +105,7 @@ export function Turn({
   open,
   onToggle,
   focus,
-  onAddNote,
+  draft,
 }: {
   turn: TurnItem;
   /** Phrases of the summary that a finding says the evidence does not back. */
@@ -153,8 +115,9 @@ export function Turn({
   open: boolean;
   onToggle: () => void;
   focus: FileFocus;
-  onAddNote: (note: string) => void;
+  draft: NoteDraft;
 }) {
+  const [noting, setNoting] = useState(false);
   const status = turnStatus(turn, judged);
   const checks = turn.checks_passed + turn.checks_failed;
 
@@ -191,15 +154,19 @@ export function Turn({
           )}
 
           {turn.timeline.length > 0 ? (
-            <>
-              <h4>Edits and checks, in order</h4>
-              <Steps turn={turn} hunks={hunks} focus={focus} />
-            </>
+            <Steps turn={turn} hunks={hunks} focus={focus} />
           ) : (
             <p className="empty-line">No file edits or checks were recorded in this turn.</p>
           )}
 
-          <NoteForm turn={turn.turn} onAdd={onAddNote} />
+          {noting ? (
+            <InlineNote draft={draft} label={`Note about turn ${turn.turn}`}
+              placeholder="What should the agent do about this turn?" onClose={() => setNoting(false)} />
+          ) : (
+            <button className="btn-quiet" onClick={() => setNoting(true)}>
+              <Plus size={14} />{draft.text ? "Continue note" : "Add turn note"}
+            </button>
+          )}
         </div>
       )}
     </section>

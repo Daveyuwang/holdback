@@ -79,6 +79,40 @@ fn resolve_session_and_repo(
     )
 }
 
+/// Link a recorded addition to an uncovered line only when the exact line is
+/// unique in both the recording and the current file. Send positions, never file contents.
+fn uncovered_rows(diff: &[String], source: &str, uncovered: &[usize]) -> HashMap<usize, usize> {
+    struct Addition {
+        row: usize,
+        line: Option<usize>,
+        ambiguous: bool,
+    }
+    let mut additions = HashMap::new();
+    for (index, row) in diff.iter().enumerate() {
+        if let Some(text) = row.strip_prefix('+')
+            && !text.trim().is_empty()
+        {
+            additions
+                .entry(text)
+                .and_modify(|a: &mut Addition| a.ambiguous = true)
+                .or_insert(Addition { row: index, line: None, ambiguous: false });
+        }
+    }
+    for (index, line) in source.lines().enumerate() {
+        if let Some(a) = additions.get_mut(line)
+            && a.line.replace(index + 1).is_some()
+        {
+            a.ambiguous = true;
+        }
+    }
+    additions
+        .into_values()
+        .filter(|a| !a.ambiguous)
+        .filter_map(|a| Some((a.row, a.line?)))
+        .filter(|(_, line)| uncovered.binary_search(line).is_ok())
+        .collect()
+}
+
 fn build_full_payload(
     parsed: &trace::SessionTrace,
     repo: &git::RepoContext,
@@ -90,6 +124,26 @@ fn build_full_payload(
     let locks = steer::load_locks(repo);
     let mut payload = report.to_json();
     if let Some(obj) = payload.as_object_mut() {
+        let mut positions = serde_json::Map::new();
+        for (file, coverage) in &report.coverage.files {
+            if coverage.uncovered.is_empty() {
+                continue;
+            }
+            if let Some(diff) = report.file_diffs.get(file)
+                && let Some(root) = &repo.canon_root
+                && let Ok(path) = repo.root.join(file).canonicalize()
+                && path == root.join(file)
+                && path.starts_with(root)
+                && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 2_000_000)
+                && let Ok(source) = std::fs::read_to_string(path)
+            {
+                let rows = uncovered_rows(diff, &source, &coverage.uncovered);
+                if !rows.is_empty() {
+                    positions.insert(file.clone(), json!(rows));
+                }
+            }
+        }
+        obj.insert("uncovered_rows".into(), Value::Object(positions));
         obj.insert(
             "locks".to_string(),
             json!(locks.iter().map(|l| json!({
@@ -336,6 +390,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn uncovered_links_require_unambiguous_current_additions() {
+        let diff = ["@@ T01 S1 (Edit) @@", "-removed", "+  added", "+again", "+again", "+twice", "+already tested", "+ "].map(String::from);
+        let source = "removed\n  added\nagain\ntwice\nalready tested\ntwice\n \n";
+        assert_eq!(uncovered_rows(&diff, source, &[1, 2, 3, 4, 7]), HashMap::from([(2, 2)]));
+        assert!(uncovered_rows(&diff, "added\n", &[1]).is_empty());
+    }
+
     /// A repository with one source file and a Claude Code transcript that edits it, in a folder of its own: tests
     /// run in parallel, and the clock alone can give two of them the same name. Returns the root and the transcript.
     fn fixture() -> (PathBuf, PathBuf) {
@@ -535,7 +597,7 @@ mod tests {
             .unwrap();
         let steered: Value = serde_json::from_slice(&raw_steer).unwrap();
         let pkt = steered["packet"].as_str().unwrap();
-        assert!(pkt.contains("Locked verified units"));
+        assert!(pkt.contains("Locked file groups"));
         assert!(pkt.contains("A3_STALE_TEST_CLAIM"));
         let _ = std::fs::remove_dir_all(&root);
     }

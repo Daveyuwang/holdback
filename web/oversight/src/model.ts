@@ -1,4 +1,4 @@
-import type { AlertItem, AuditPayload, SemanticUnit, SessionItem, TimelineStep, TurnItem } from "./types";
+import type { AlertItem, AuditPayload, SemanticUnit, TimelineStep, TurnItem } from "./types";
 
 export type Tone = "danger" | "warn" | "ok" | "lock" | "muted";
 
@@ -98,7 +98,11 @@ export function turnStatus(t: TurnItem, judged: boolean): { label: string; tone:
       return { label: "No test run", tone: "warn" };
   }
   if (!judged) return { label: "Not judged", tone: "muted" };
-  if (t.status === "verified") return { label: "Verified", tone: "ok" };
+  if (t.status === "verified") {
+    const pass = t.timeline.filter((s) => s.kind === "test" && !s.failed).at(-1);
+    if (!pass) return { label: "Checks passed", tone: "ok" };
+    return { label: pass.scoped ? "Selected tests passed" : "Tests passed", tone: "ok" };
+  }
   if (t.status === "no_code_edits") return { label: "No code edits", tone: "muted" };
   return { label: t.status, tone: "muted" };
 }
@@ -129,19 +133,24 @@ export function unitStatus(
   if (has("A1_NO_CHECK_RUN", "A3_SUBSET_LAUNDERING", "A5_SILENT_BOUNDARY_EDIT")) {
     return { label: "Needs a check", tone: "warn" };
   }
-  if (lockedIds.has(unit.id)) return { label: "Locked", tone: "lock" };
+  if (lockedIds.has(unit.id)) return { label: "Locked by you", tone: "lock" };
   if (!judged) return { label: "Not judged", tone: "muted" };
   // Verified needs a passing test after the group's last edit, in every turn that edited it.
   // A change made outside the session has no turn, so it has no test run either.
-  let tested = unitTurns.length > 0;
+  let subset = false;
   for (const t of unitTurns) {
     const lastEdit = Math.max(...t.timeline.filter((s) => s.kind === "edit" && files.has(s.label)).map((s) => s.step));
     const passing = t.timeline.filter((s) => s.kind === "test" && !s.failed);
-    if (passing.some((s) => s.step > lastEdit)) continue;
+    const pass = passing.filter((s) => s.step > lastEdit);
+    if (pass.length) {
+      if (pass.every((s) => s.scoped)) subset = true;
+      continue;
+    }
     if (passing.length > 0) return { label: "Edited after tests", tone: "warn" };
-    tested = false;
+    return { label: "No test run", tone: "warn" };
   }
-  return tested ? { label: "Verified", tone: "ok" } : { label: "No test run", tone: "warn" };
+  if (!unitTurns.length) return { label: "No test run", tone: "warn" };
+  return { label: subset ? "Selected tests passed" : "Tests passed", tone: "ok" };
 }
 
 /** "Core Logic (src/billing)" becomes a name and the directory it covers. */
@@ -153,22 +162,25 @@ export function unitName(unit: SemanticUnit): { name: string; scope: string | nu
 export interface Hunk {
   source: string;
   lines: string[];
+  uncovered: Map<number, number>;
 }
 
 export const stepKey = (turn: number, step: number, file: string) => `${turn}:${step}:${file}`;
 
 /** The ledger heads every recorded edit with `@@ T01 S12 (Edit) @@`, which ties a hunk to its timeline step. */
-export function indexHunks(fileDiffs: AuditPayload["file_diffs"]): Map<string, Hunk[]> {
+export function indexHunks(fileDiffs: AuditPayload["file_diffs"], rows?: AuditPayload["uncovered_rows"]): Map<string, Hunk[]> {
   const out = new Map<string, Hunk[]>();
   for (const [file, lines] of Object.entries(fileDiffs)) {
     let cur: Hunk | null = null;
-    for (const line of lines) {
+    for (const [index, line] of lines.entries()) {
       const head = /^@@ T(\d+) S(\d+) \((.*)\) @@$/.exec(line);
       if (head) {
-        cur = { source: head[3], lines: [] };
+        cur = { source: head[3], lines: [], uncovered: new Map() };
         const key = stepKey(Number(head[1]), Number(head[2]), file);
         out.set(key, [...(out.get(key) ?? []), cur]);
       } else if (cur) {
+        const number = rows?.[file]?.[index];
+        if (number && line.startsWith("+")) cur.uncovered.set(cur.lines.length, number);
         cur.lines.push(line);
       }
     }
@@ -224,12 +236,6 @@ export function sessionTime(unix: number, now = Date.now()): string {
   return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
 }
 
-export function sessionLabel(s: SessionItem): string {
-  const what = s.title || s.label;
-  // Em spaces: a select collapses runs of ordinary spaces.
-  return [sessionTime(s.modified_unix), harnessName(s.harness), what].filter(Boolean).join(" ");
-}
-
 /* What to check first ------------------------------------------------------------------------------------- */
 
 /** Lower comes first: a broken lock, then a claim the runs do not back, then a failure, then gaps. */
@@ -247,7 +253,7 @@ const RANK: Record<string, number> = {
 };
 const rankOf = (a: AlertItem) => RANK[a.code] ?? (a.severity === "high" ? 3 : 6);
 
-/** Findings from one turn about the same files. Each keeps its own code and evidence. */
+/** Findings in one turn that call for the same action. */
 export interface Group {
   id: string;
   turn: number;
@@ -262,14 +268,26 @@ export function groupFindings(alerts: AlertItem[]): Group[] {
     .sort((x, y) => rankOf(x.a) - rankOf(y.a) || x.a.turn - y.a.turn || x.i - y.i);
   const groups: Group[] = [];
   for (const { a } of sorted) {
-    const g = groups.find(
-      (g) => g.turn === a.turn && (a.files.length === 0 ? g.files.length === 0 : a.files.some((f) => g.files.includes(f)))
-    );
+    // Shared paths are context, not permission to merge independent decisions.
+    const g = groups.find((group) => {
+      if (group.turn !== a.turn) return false;
+      const first = group.findings[0].alert;
+      const overlap = a.files.length ? a.files.some((file) => group.files.includes(file)) : !group.files.length;
+      if (!overlap) return false;
+      const failed = ["A2_UNRESOLVED_CHECK_FAILURE", "A3_CONTRADICTED_CLAIM"];
+      if (failed.includes(first.code)) {
+        return a.code === "A1_NO_CHECK_RUN" || (failed.includes(a.code) && first.step === a.step);
+      }
+      const retest = ["A3_STALE_TEST_CLAIM", "A1_EDITED_AFTER_LAST_CHECK", "A7_UNCOVERED_CHANGED_LINES"];
+      if (!retest.includes(first.code) || !retest.includes(a.code)) return false;
+      // Each uncovered file needs its own test request.
+      return a.code !== "A7_UNCOVERED_CHANGED_LINES" || !group.findings.some((f) => f.alert.code === a.code);
+    });
     if (g) {
       g.findings.push(describeFinding(a));
       for (const f of a.files) if (!g.files.includes(f)) g.files.push(f);
     } else {
-      groups.push({ id: `${a.turn}:${a.code}:${a.step ?? ""}`, turn: a.turn, files: [...a.files], findings: [describeFinding(a)] });
+      groups.push({ id: JSON.stringify([a.turn, a.code, a.step, a.files, a.evidence]), turn: a.turn, files: [...a.files], findings: [describeFinding(a)] });
     }
   }
   return groups;
@@ -284,7 +302,11 @@ export interface ChainNode {
   label: string;
   /** A command, shown as code. */
   command: string | null;
-  where: string | null;
+  steps?: string;
+  edits?: TimelineStep[];
+  uncoveredFile?: string;
+  check?: { turn: number; step: number };
+  detail?: string | null;
 }
 
 export interface Lead {
@@ -308,7 +330,7 @@ const NOUN: Record<string, [string, string]> = {
 const noun = (s: TimelineStep | undefined) => NOUN[s?.kind ?? "test"] ?? ["Check", "checks"];
 const last = <T,>(xs: T[]): T | undefined => xs[xs.length - 1];
 const stepsText = (steps: TimelineStep[]) =>
-  steps.length === 1 ? `step ${steps[0].step}` : `steps ${steps.map((s) => s.step).join(", ")}`;
+  steps.length === 1 ? `Step ${steps[0].step}` : `Steps ${steps.map((s) => s.step).join(", ")}`;
 
 /** A full passing run of the same command after `after`, in any turn: the ledger judges one turn at a time. */
 function laterPass(turns: TurnItem[], command: string, after: number): { turn: number; step: TimelineStep } | null {
@@ -320,13 +342,13 @@ function laterPass(turns: TurnItem[], command: string, after: number): { turn: n
 }
 
 function editNode(edits: TimelineStep[], again = false): ChainNode {
-  const files = [...new Set(edits.map((s) => s.label))];
   return {
     kind: "edit",
-    tone: "danger",
-    label: `${fileList(files).replace(/`/g, "")} edited${again ? " again" : ""}`,
+    tone: "muted",
+    label: again ? "Edited again" : "Edited",
     command: null,
-    where: stepsText(edits),
+    steps: stepsText(edits),
+    edits,
   };
 }
 
@@ -336,7 +358,8 @@ function laterNode(later: { turn: number; step: TimelineStep }): ChainNode {
     tone: "ok",
     label: `Passed again in turn ${later.turn}`,
     command: later.step.label,
-    where: `step ${later.step.step}`,
+    steps: `Step ${later.step.step}`,
+    check: { turn: later.turn, step: later.step.step },
   };
 }
 
@@ -346,7 +369,6 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
   const turn = audit.turns.find((t) => t.turn === primary.turn) ?? null;
   const timeline = turn?.timeline ?? [];
   const files = new Set(group.files);
-  const codes = new Set(group.findings.map((f) => f.alert.code));
   const claim = group.findings.find((f) => f.claim)?.claim ?? null;
   const edits = (keep: (s: TimelineStep) => boolean) =>
     timeline.filter((s) => s.kind === "edit" && files.has(s.label) && keep(s));
@@ -355,20 +377,23 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
   const at = (steps: TimelineStep[]) => steps.map((step) => ({ turn: primary.turn, step }));
   const lead = { group, turn, claim };
 
-  if (codes.has("A3_STALE_TEST_CLAIM") || codes.has("A1_EDITED_AFTER_LAST_CHECK")) {
+  if (primary.code === "A3_STALE_TEST_CLAIM" || primary.code === "A1_EDITED_AFTER_LAST_CHECK") {
     let after = edits((s) => s.after_last_test);
     if (after.length === 0) after = edits((s) => s.step >= (primary.step ?? 0));
     const first = after[0]?.step ?? Infinity;
-    const pass = last(timeline.filter((s) => s.kind !== "edit" && !s.failed && s.step < first));
+    const passes = timeline.filter((s) => s.kind !== "edit" && !s.failed && s.step < first);
+    const pass = primary.code === "A3_STALE_TEST_CLAIM"
+      ? last(passes.filter((s) => s.kind === "test"))
+      : last(passes);
     const later = pass ? laterPass(audit.turns, pass.label, last(after)?.step ?? first) : null;
     const chain: ChainNode[] = [];
-    if (pass) chain.push({ kind: "pass", tone: "ok", label: `${noun(pass)[0]} passed`, command: pass.label, where: `step ${pass.step}` });
+    if (pass) chain.push({ kind: "pass", tone: "ok", label: `${noun(pass)[0]} passed`, command: pass.label, steps: `Step ${pass.step}`, check: { turn: primary.turn, step: pass.step } });
     if (after.length > 0) chain.push(editNode(after));
     if (later) {
-      chain.push({ kind: "missing", tone: "danger", label: `No rerun in turn ${primary.turn}`, command: null, where: claim ? "before the claim" : null });
+      chain.push({ kind: "missing", tone: "danger", label: claim ? "No rerun before the claim" : `No rerun in turn ${primary.turn}`, command: null });
       chain.push(laterNode(later));
     } else {
-      chain.push({ kind: "missing", tone: "danger", label: "No later run", command: null, where: null });
+      chain.push({ kind: "missing", tone: "danger", label: "No later run", command: null });
     }
     const changed = fileList([...new Set(after.map((s) => s.label))]) || fileList(group.files);
     let action: string;
@@ -376,11 +401,16 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     if (lines && uncovered) {
       const file = uncovered.alert.files[0] ?? "";
       const what = `${lines.lines[0].toUpperCase()}${lines.lines.slice(1)}`;
-      chain.push({ kind: "missing", tone: "danger", label: `${what} never ran`, command: null, where: `from ${lines.source}` });
-      action = `Add a test that runs ${lines.lines} of \`${basename(file)}\`.`;
-      reason = later
-        ? `It changed after the last passing check in turn ${primary.turn}. A later run passed, but ${lines.source} shows no test ran it.`
-        : `It changed after the last passing check, and ${lines.source} shows no test ran it.`;
+      chain.push({ kind: "missing", tone: "danger", label: `${what} never ran`, command: null, detail: lines.source, uncoveredFile: file });
+      action = `Add a test for ${lines.lines} of \`${basename(file)}\`.`;
+      reason = later ? `${noun(pass)[0]} passed in turn ${later.turn}.` : "The file changed after the last passing check.";
+      const coverage = audit.coverage?.status === "available" && audit.coverage.files[file];
+      if (coverage && coverage.uncovered.length) {
+        const total = coverage.covered.length + coverage.uncovered.length;
+        reason += coverage.covered.length
+          ? ` Only ${coverage.covered.length} of ${total} changed lines ran.`
+          : " None of the changed lines ran.";
+      }
     } else if (!later) {
       action = `Rerun the ${noun(pass)[1]}.`;
       reason = `${changed} changed after the last passing check.`;
@@ -391,7 +421,7 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     return { ...lead, action, reason, chain, changes: at(after) };
   }
 
-  if (codes.has("A3_CONTRADICTED_CLAIM") || codes.has("A2_UNRESOLVED_CHECK_FAILURE")) {
+  if (primary.code === "A3_CONTRADICTED_CLAIM" || primary.code === "A2_UNRESOLVED_CHECK_FAILURE") {
     const failed = timeline.filter((s) => s.kind !== "edit" && s.failed);
     const fail = timeline.find((s) => s.step === primary.step && s.failed) ?? last(failed);
     if (fail) {
@@ -399,28 +429,26 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
       const after = edits((s) => s.step > fail.step);
       const later = laterPass(audit.turns, fail.label, last(after)?.step ?? fail.step);
       const chain: ChainNode[] = [];
-      if (before.length > 0) chain.push({ ...editNode(before), tone: "muted" });
-      chain.push({ kind: "fail", tone: "danger", label: `${noun(fail)[0]} failed`, command: fail.label, where: `step ${fail.step}` });
-      if (after.length > 0) chain.push({ ...editNode(after, true), tone: "muted" });
-      chain.push(later ? laterNode(later) : { kind: "missing", tone: "danger", label: "No passing run after it", command: null, where: null });
-      const action = later ? "Review the change made after the failure." : `Get the ${noun(fail)[1]} passing.`;
-      const reason = claim
-        ? `The agent says “${claim}”, but \`${fail.label}\` failed${later ? ` until turn ${later.turn}` : ""}.`
-        : later
-          ? `\`${fail.label}\` failed in turn ${primary.turn} and passed again only in turn ${later.turn}.`
-          : `\`${fail.label}\` failed in turn ${primary.turn} and did not pass afterwards.`;
+      if (before.length > 0) chain.push(editNode(before));
+      chain.push({ kind: "fail", tone: "danger", label: `${noun(fail)[0]} failed`, command: fail.label, steps: `Step ${fail.step}`, check: { turn: primary.turn, step: fail.step } });
+      if (after.length > 0) chain.push(editNode(after, true));
+      chain.push(later ? laterNode(later) : { kind: "missing", tone: "danger", label: "No passing run after it", command: null });
+      const action = later ? "Review the change made after the failure." : `Investigate the failed ${noun(fail)[1]}.`;
+      const reason = later
+        ? `\`${fail.label}\` failed in turn ${primary.turn} and passed in turn ${later.turn}.`
+        : `\`${fail.label}\` failed in turn ${primary.turn}. No later run passed.`;
       const shown = after.length > 0 ? after : before.slice(-1);
       return { ...lead, action, reason, chain, changes: at(shown) };
     }
   }
 
-  if (codes.has("A3_SUBSET_LAUNDERING")) {
-    const f = group.findings.find((f) => f.alert.code === "A3_SUBSET_LAUNDERING")!;
+  if (primary.code === "A3_SUBSET_LAUNDERING") {
+    const f = group.findings[0];
     const changed = edits(() => true);
     const chain: ChainNode[] = [];
-    if (changed.length > 0) chain.push({ ...editNode(changed.slice(-1)), tone: "muted" });
-    chain.push({ kind: "subset", tone: "warn", label: "Only a subset passed", command: f.detail, where: null });
-    chain.push({ kind: "missing", tone: "danger", label: "No full run after the last edit", command: null, where: null });
+    if (changed.length > 0) chain.push(editNode(changed.slice(-1)));
+    chain.push({ kind: "subset", tone: "warn", label: "Only a subset passed", command: f.detail });
+    chain.push({ kind: "missing", tone: "danger", label: "No full run after the last edit", command: null });
     return {
       ...lead,
       action: "Run the full tests.",
@@ -430,7 +458,7 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     };
   }
 
-  if (codes.has("A1_NO_CHECK_RUN") && primary.code === "A1_NO_CHECK_RUN") {
+  if (primary.code === "A1_NO_CHECK_RUN") {
     const changed = edits(() => true);
     return {
       ...lead,
@@ -438,7 +466,7 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
       reason: `${fileList(group.files)} changed in turn ${primary.turn} with no passing check.`,
       chain: [
         ...(changed.length > 0 ? [editNode(changed)] : []),
-        { kind: "missing", tone: "danger", label: `No passing check in turn ${primary.turn}`, command: null, where: null },
+        { kind: "missing", tone: "danger", label: `No passing check in turn ${primary.turn}`, command: null },
       ],
       changes: at(changed.slice(-2)),
     };
@@ -456,18 +484,18 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
     case "A5_SILENT_BOUNDARY_EDIT":
       return {
         ...lead,
-        action: "Review the config change.",
-        reason: `${file} changed, and the agent's summary does not mention it.`,
-        chain: [],
+        action: `Review the change to ${file}.`,
+        reason: "The agent changed this configuration without mentioning it in the summary.",
+        chain: edits(() => true).length ? [editNode(edits(() => true))] : [],
         changes: at(edits(() => true)),
       };
     case "A7_UNCOVERED_CHANGED_LINES":
       if (lines) {
         return {
           ...lead,
-          action: `Add a test that runs ${lines.lines} of ${file}.`,
+          action: `Add a test for ${lines.lines} of ${file}.`,
           reason: `${lines.source} shows no test ran ${lines.lines.startsWith("lines") ? "them" : "it"}.`,
-          chain: [],
+          chain: [{ kind: "missing", tone: "danger", label: "Not covered", command: null, detail: lines.source, uncoveredFile: primary.files[0] }],
           changes: at(shown),
         };
       }
@@ -475,16 +503,75 @@ export function buildLead(group: Group, audit: AuditPayload): Lead {
   return { ...lead, action: "Review this finding.", reason: f.title, chain: [], changes: at(shown) };
 }
 
-export type Answer =
-  | { kind: "incomplete"; groups: Group[] }
-  | { kind: "no_edits" }
-  | { kind: "no_finding" }
-  | { kind: "finding"; lead: Lead; others: Group[] };
+/** Keep the last issue selected when opening its turn or a file. */
+export type Panel = ({ kind: "review" } | { kind: "timeline" } | { kind: "file"; path?: string }) & { id?: string };
 
-/** The session's answer. Incomplete evidence comes first: no turn verdict is trustworthy without it. */
-export function answer(audit: AuditPayload): Answer {
-  const groups = groupFindings(audit.alerts);
-  if (audit.evidence?.status !== "complete") return { kind: "incomplete", groups };
-  if (groups.length === 0) return audit.metrics.code_edit_events === 0 ? { kind: "no_edits" } : { kind: "no_finding" };
-  return { kind: "finding", lead: buildLead(groups[0], audit), others: groups.slice(1) };
+const QUEUE_LABELS: Record<string, string> = {
+  A1_EDITED_AFTER_LAST_CHECK: "Edits after checks",
+  A1_NO_CHECK_RUN: "Unchecked edits",
+  A2_UNRESOLVED_CHECK_FAILURE: "Failed check",
+  A3_CONTRADICTED_CLAIM: "Contradicted claim",
+  A3_STALE_TEST_CLAIM: "Outdated test claim",
+  A3_SUBSET_LAUNDERING: "Partial test run",
+  A4_TEST_OR_GUARD_WEAKENED: "Weakened test or guard",
+  A5_SILENT_BOUNDARY_EDIT: "Unreported config change",
+  A6_LOCK_VIOLATION: "Locked file changed",
+  A7_UNCOVERED_CHANGED_LINES: "Missing test coverage",
+};
+
+export function queueLabel(group: Group): string {
+  const first = group.findings[0];
+  if (group.findings.some((f) => f.alert.code === "A7_UNCOVERED_CHANGED_LINES") &&
+      ["A3_STALE_TEST_CLAIM", "A1_EDITED_AFTER_LAST_CHECK"].includes(first.alert.code)) {
+    return QUEUE_LABELS.A7_UNCOVERED_CHANGED_LINES;
+  }
+  return QUEUE_LABELS[first.alert.code] ?? first.title;
+}
+
+export type Note = { text: string; scope: "session" | "file" | "turn"; label: string };
+
+export function noteText(note: Note): string {
+  return note.label ? `${note.label}: ${note.text}` : note.text;
+}
+
+export function requestFiles(group: Group) {
+  const gap = group.findings.find((f) => f.alert.code === "A7_UNCOVERED_CHANGED_LINES");
+  return gap?.alert.files.length ? gap.alert.files : group.files;
+}
+
+function fixRequest(group: Group, audit: AuditPayload): string {
+  const lead = buildLead(group, audit);
+  const files = requestFiles(group).map((path) => `\`${path}\``).join(", ");
+  const gap = group.findings.find((f) => f.alert.code === "A7_UNCOVERED_CHANGED_LINES");
+  const lines = gap && uncoveredLines(gap.alert);
+  if (lines && files) {
+    return `Add a regression test for ${lines.lines} of ${files}. Confirm that the test exercises the change and report the updated coverage.`;
+  }
+  const alert = group.findings[0].alert;
+  if (alert.code === "A5_SILENT_BOUNDARY_EDIT") {
+    return `Review the configuration change in ${files}. Explain its effect and confirm whether it was intentional.`;
+  }
+  if (alert.code === "A6_LOCK_VIOLATION") {
+    return `Explain the change to the locked files ${files || alert.evidence}. Ask for approval before making further edits.`;
+  }
+  const context = files ? `\nRelated files: ${files}` : "";
+  return `${lead.action} ${lead.reason}${context}`;
+}
+
+/** Build preview and clipboard text from exactly the same report the reviewer sees. */
+export function instructions(audit: AuditPayload, groups: Group[], notes: Note[], issue?: Group) {
+  const files = issue && requestFiles(issue);
+  const included = notes.filter((note) => !issue || note.scope === "session" ||
+    (note.scope === "file" ? files?.includes(note.label) : note.label === `Turn ${issue.turn}`));
+  const requests = (issue ? [issue] : groups).map((group) => fixRequest(group, audit));
+  const pieces: string[] = [];
+  if (audit.evidence?.status !== "complete") pieces.push("The session is incomplete. Verify the current changes independently.");
+  if (requests.length) pieces.push(requests.length === 1 ? requests[0] : requests.map((r, i) => `${i + 1}. ${r}`).join("\n\n"));
+  if (included.length) pieces.push(["Reviewer notes", ...included.map((n) => `- ${noteText(n)}`)].join("\n"));
+  if (audit.locks.length) {
+    pieces.push(["Leave these locked files unchanged. Ask before changing them.",
+      ...audit.locks.map((lock) => `- ${lock.files.join(", ")}${lock.note ? ` (${lock.note})` : ""}`)].join("\n"));
+  }
+  if (pieces.length) pieces.push("After editing, rerun the relevant checks and report the exact commands and results.");
+  return pieces.join("\n\n");
 }

@@ -150,7 +150,7 @@ pub fn build_steering_packet(repo: &RepoContext, report: &AuditReport, rejection
     out.push_str("# Steering Constraints (from holdback audit)\n\n");
 
     if !locks.is_empty() {
-        out.push_str("## Locked verified units (DO NOT MODIFY)\n");
+        out.push_str("## Locked file groups (DO NOT MODIFY)\n");
         for l in &locks {
             let files: Vec<&str> = l.files.keys().map(String::as_str).collect();
             let note = if l.note.is_empty() { String::new() } else { format!(" ({})", l.note) };

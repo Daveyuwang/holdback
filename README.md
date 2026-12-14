@@ -47,9 +47,11 @@ From a Git repository where Claude Code, Codex or OpenCode has run, open the wor
 holdback watch
 ```
 
-The workbench opens at `127.0.0.1:8788` and leads with what to check. In the sample below, the agent said “All 14 tests pass.” The heading names the next step. Below it, the claim sits beside the evidence in order: the tests passed, then `discount.rs` and `ci.yml` changed, nothing reran before the claim, and coverage shows that line 10 never ran. The changed lines are one click away. A session that holdback cannot read in full says it cannot be judged instead of looking clean. `Copy instructions` turns the findings into a prompt for the agent; nothing is sent for you.
+The workbench opens at `127.0.0.1:8788`. In the billing example, **Review** groups six findings into three tasks. Add a missing test, investigate a failed `npm test` run and review a CI configuration change.
 
-![Sample review of a billing change. The heading asks for a test that runs line 10 of discount.rs. Below it, the claim that all 14 tests pass sits beside the evidence: tests passed, discount.rs and ci.yml edited, no rerun in that turn, and line 10 never ran.](docs/oversight-demo.png)
+The agent said “All 14 tests pass” after editing `discount.rs` and `ci.yml` without rerunning the tests. A later run passed, but coverage shows that no test ran line 10 of `discount.rs`. Select **Line 10 never ran** to see that branch in the diff. If holdback cannot read the whole session, it warns you and withholds a verdict.
+
+![The billing review shows a missing test for line 10 of discount.rs. The evidence shows that tests passed in turn 3 but never ran that line.](docs/oversight-demo.png)
 
 For a terminal review, run `holdback audit`. You can also supply coverage, register custom test commands and lock reviewed files to detect later changes. [Session review guide](docs/usage.md#session-review)
 

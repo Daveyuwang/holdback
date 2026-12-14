@@ -1,4 +1,4 @@
-import { CircleAlert, CircleCheck, CircleDashed, Lock, TriangleAlert } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleDashed, FileCode2, FileText, FileCog, Lock, TriangleAlert } from "lucide-react";
 import type { TimelineStep } from "./types";
 import type { Finding, Hunk, Tone } from "./model";
 import { editCounts, severityTone, splitPath } from "./model";
@@ -15,30 +15,62 @@ export function Status({ tone, label }: { tone: Tone; label: string }) {
   );
 }
 
+export function FileIcon({ path }: { path: string }) {
+  const config = /\.(toml|ya?ml|json|ini|env)$/i.test(path);
+  const Icon = config ? FileCog : /\.(md|txt)$/i.test(path) ? FileText : FileCode2;
+  return <Icon size={16} className={config ? "file-config" : /\.rs$/.test(path) ? "file-rust" : "file-source"} aria-hidden />;
+}
+
 export function FilePath({ path }: { path: string }) {
   const { dir, base } = splitPath(path);
   return (
-    <span className="path">
+    <span className="path" title={path}>
       {dir && <span className="path-dir">{dir}</span>}
-      {base}
+      <span className="path-base">{base}</span>
     </span>
+  );
+}
+
+/** Each note editor keeps its draft while the user inspects other evidence. */
+export interface NoteDraft {
+  text: string;
+  setText: (value: string) => void;
+  add: () => void;
+}
+
+export function InlineNote({ draft, label, placeholder, onClose }: {
+  draft: NoteDraft;
+  label: string;
+  placeholder: string;
+  onClose: () => void;
+}) {
+  return (
+    <form className="note-form" onSubmit={(e) => {
+      e.preventDefault();
+      if (!draft.text.trim()) return;
+      draft.add();
+      onClose();
+    }}>
+      <input type="text" aria-label={label} placeholder={placeholder} autoFocus
+        value={draft.text} onChange={(e) => draft.setText(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Escape" && !e.nativeEvent.isComposing) onClose(); }} />
+      <button type="submit" className="btn" disabled={!draft.text.trim()}>Add note</button>
+    </form>
   );
 }
 
 export interface FileFocus {
   file: string | null;
-  toggle: (path: string) => void;
+  show: (path: string) => void;
 }
 
 export function FileLink({ path, focus }: { path: string; focus: FileFocus }) {
-  const on = focus.file === path;
   return (
     <button
       type="button"
       className="file-link"
-      aria-pressed={on}
-      title={on ? "Stop highlighting this file" : "Highlight every edit to this file"}
-      onClick={() => focus.toggle(path)}
+      title={`Review edits to ${path}`}
+      onClick={() => focus.show(path)}
     >
       <FilePath path={path} />
     </button>
@@ -90,30 +122,48 @@ export function FindingList({ findings, focus }: { findings: Finding[]; focus: F
   );
 }
 
+/** Emphasize the changed words only where the edit is an unambiguous one-line replacement. */
+function replacement(lines: string[]) {
+  if (lines.length !== 2 || !lines[0].startsWith("-") || !lines[1].startsWith("+")) return null;
+  const words = lines.map((line) => line.slice(1).split(/([\p{L}\p{N}_]+|\s+)/u));
+  const [a, b] = words;
+  const length = Math.min(a.length, b.length);
+  let start = 0, end = 0;
+  while (start < length && a[start] === b[start]) start++;
+  while (end < length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  if (start + end <= 1) return null;
+  return words.map((w) => (
+    <>{w.slice(0, start).join("")}<strong>{w.slice(start, w.length - end).join("")}</strong>{w.slice(w.length - end).join("")}</>
+  ));
+}
+
 /** The lines one recorded edit changed. Long lines scroll inside the block, never the page. */
-export function Diff({ hunks, step, id }: { hunks: Hunk[] | undefined; step: TimelineStep; id?: string }) {
-  const lines = hunks?.flatMap((h) => h.lines) ?? [];
+export function Diff({ hunks, step }: { hunks: Hunk[] | undefined; step: TimelineStep }) {
+  const rows = hunks?.flatMap((h) => h.lines.map((line, index) => ({ line, number: h.uncovered.get(index) }))) ?? [];
+  const lines = rows.map((r) => r.line);
   if (lines.length === 0) {
     return (
-      <p className="diff-note" id={id}>
+      <p className="diff-note">
         No diff was recorded for this edit. Check the file with git diff.
       </p>
     );
   }
   const counts = editCounts(step);
+  const emphasis = hunks?.length === 1 ? replacement(lines) : null;
   const cut = counts !== null && counts.removed + counts.added > lines.length;
   return (
     <>
-      <div className="diff" id={id} tabIndex={0} role="region" aria-label={`Changed lines in ${step.label}, step ${step.step}`}>
+      <div className="diff" tabIndex={0} role="region" aria-label={`Changed lines in ${step.label}, step ${step.step}`}>
         <div className="diff-lines">
-          {lines.map((line, i) => {
+          {rows.map(({ line, number }, i) => {
             const sign = line[0];
             const kind = sign === "+" ? "add" : sign === "-" ? "del" : null;
             return (
-              <div key={i} className={kind ? `diff-${kind}` : undefined}>
+              <div key={i} className={kind ? `diff-${kind}` : undefined} data-uncovered={number}>
                 <span className="diff-sign">{kind === "add" ? "+" : kind === "del" ? "−" : " "}</span>
                 {kind && <span className="sr-only">{kind === "add" ? "Added: " : "Removed: "}</span>}
-                {line.slice(1) || " "}
+                <span className="diff-text">{emphasis?.[i] ?? (line.slice(1) || " ")}</span>
+                {number && <span className="line-gap" title="No test executed this line"><CircleAlert size={14} />Line {number}<span className="sr-only"> untested</span></span>}
               </div>
             );
           })}

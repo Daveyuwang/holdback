@@ -334,7 +334,13 @@ holdback lock tests/billing_test.rs
 holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-Locking records a file hash so a later audit can detect edits to the approved version. The workbench offers both actions as buttons: `Lock` on a group of changed files and `Copy instructions`. [Workbench design and evaluation](report-oversight.md)
+In **Review**, use the arrows or press `J` and `K` to move between issues. Select the issue number to see the full list. Under **Evidence**, select a check to see its step in **Timeline** or an edit to open its diff. An uncovered line is highlighted only when its text uniquely matches both the recorded addition and the current file. Returning to an issue restores your position and collapsed diffs. Press `?` for keyboard shortcuts.
+
+Select a filename in a diff or search **Files** to see the turns that edited it. Use the lock icon on a diff to record a hash for each file in its group. A later audit can flag changes to these files. Locking does not prevent edits.
+
+Use the comment icon on a diff for a file-specific request. Press `N` to review notes or add a general request. Drafts stay with the session until you reload the page.
+
+**Copy fix request** copies the current issue, relevant notes and all lock restrictions. To include every issue and note, select the eye icon, then **Entire session** and **Copy all instructions**. The preview shows the exact text you can paste into your agent. Nothing is sent automatically. [Workbench design and evaluation](report-oversight.md)
 
 ## Behavior
 
