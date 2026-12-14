@@ -111,6 +111,28 @@ fn payload_key(m: &Map<String, Value>) -> Option<&'static str> {
     matches!(type_of(m), "tool_use" | "server_tool_use" | "mcp_tool_use").then_some("input")
 }
 
+/// A hint for overlapping detection with another request. Only ordinary message text is
+/// eligible. The full walk below still decides which fields to process, including all tools.
+pub(crate) fn newest_text(kind: Kind, body: &Value) -> Option<&str> {
+    let messages = body.get(if kind == Kind::Responses { "input" } else { "messages" })?;
+    if kind == Kind::Responses && messages.is_string() {
+        return messages.as_str();
+    }
+    let message = messages.as_array()?.last()?.as_object()?;
+    if !matches!(type_of(message), "" | "message") {
+        return None;
+    }
+    let content = message.get("content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s);
+    }
+    let block = content.as_array()?.last()?.as_object()?;
+    match type_of(block) {
+        "text" | "input_text" | "output_text" => block.get("text")?.as_str(),
+        _ => None,
+    }
+}
+
 /// One request's redaction: the conversation it belongs to and the placeholders written into it so far. The reply
 /// restores those of them that the sent body holds.
 struct Redaction<'a> {
@@ -130,6 +152,9 @@ impl Redaction<'_> {
                     let parsed = checked_json(s.as_bytes())?;
                     return Ok(Value::String(serde_json::to_string(&self.walk(parsed, None, true, slot, allow_cached)?)?));
                 }
+                if payload && key.is_some_and(|k| crate::precision::credential_argument(k, &s)) {
+                    return Ok(Value::String(self.vault.redact_credential(&s, &self.session, &mut self.wrote)?));
+                }
                 Value::String(self.vault.redact_proxy(&s, &self.session, self.upstream, slot, allow_cached, &mut self.wrote)?)
             }
             Value::Array(a) => Value::Array(
@@ -137,7 +162,7 @@ impl Redaction<'_> {
                     .enumerate()
                     .map(|(i, x)| {
                         let child = slot.map(|p| format!("{p}[{i}]"));
-                        self.walk(x, None, payload, child.as_deref(), allow_cached)
+                        self.walk(x, key.filter(|k| *k != "arguments"), payload, child.as_deref(), allow_cached)
                     })
                     .collect::<Result<_>>()?,
             ),
@@ -675,7 +700,7 @@ impl StreamRewriter {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, NOTE, redact_request, restore_obj};
+    use super::{Kind, NOTE, newest_text, redact_request, restore_obj};
     use crate::models::DISTILLED;
     use crate::vault::{Scope, Vault};
     use serde_json::{Map, Value, json};
@@ -699,6 +724,53 @@ mod tests {
 
     fn first_message() -> Value {
         json!({"role": "user", "content": format!("Contact {PERSON} at {EMAIL} about the refund.")})
+    }
+
+    #[test]
+    fn only_the_last_plain_text_can_be_classified_ahead() {
+        assert_eq!(newest_text(Kind::Responses, &json!({"input":"last"})), Some("last"));
+        assert_eq!(newest_text(Kind::Chat, &json!({"messages":[first_message(), {"content":"last"}]})), Some("last"));
+        for (kind, field, block) in [(Kind::Anthropic, "messages", "text"), (Kind::Chat, "messages", "text"),
+                                     (Kind::Responses, "input", "input_text")] {
+            let mut body = json!({(field): [{"type":"message","content":[{"type":block,"text":"last"}]}]});
+            assert_eq!(newest_text(kind, &body), Some("last"));
+            for other in ["thinking", "redacted_thinking", "tool_use", "tool_result", "image", "file"] {
+                body[field][0]["content"][0]["type"] = json!(other);
+                assert_eq!(newest_text(kind, &body), None);
+            }
+        }
+        assert_eq!(newest_text(Kind::Responses, &json!({"input":[{"type":"function_call","content":"argument"}]})), None);
+    }
+
+    #[test]
+    fn structured_credentials_restore_only_in_the_request_that_sent_them() {
+        for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+            let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+            let args = json!({"password":"tiny","tokens":["09ab892aacbc3321","8b485daab23abc43"],"max_tokens":200,
+                "request_id":"1a23b456-ffff-4fff-aaaa-aaaabbbbcccc","nested":{"apiKey":"short"}});
+            let (body, pointer) = match kind {
+                Kind::Anthropic => (json!({"messages":[{"content":[{"type":"tool_use","input":args}]}]}), "/messages/0/content/0/input"),
+                Kind::Chat => (json!({"messages":[{"tool_calls":[{"function":{"arguments":args.to_string()}}]}]}), "/messages/1/tool_calls/0/function/arguments"),
+                Kind::Responses => (json!({"input":[{"type":"function_call","arguments":args.to_string()}]}), "/input/0/arguments"),
+            };
+            let (sent, scope) = redact_request("test", kind, body.clone(), &mut vault).unwrap();
+            let data = sent.pointer(pointer).unwrap();
+            let parsed: Value = if kind == Kind::Anthropic { data.clone() } else { serde_json::from_str(data.as_str().unwrap()).unwrap() };
+            for path in ["/password", "/tokens/0", "/tokens/1", "/nested/apiKey"] {
+                let ph = parsed.pointer(path).unwrap().as_str().unwrap();
+                assert!(scope.contains(ph) && ph.starts_with("[SECRET_"));
+            }
+            assert_eq!(parsed["request_id"], args["request_id"]);
+            assert_eq!(parsed["max_tokens"], 200);
+            assert_eq!(redact_request("test", kind, body, &mut vault).unwrap().0, sent);
+            let reply = if kind == Kind::Anthropic { json!({"type":"tool_use","input":data}) } else { json!({"arguments":data}) };
+            let actual = restore_obj(reply.clone(), &vault, &Scope::Request(&scope), &mut 0).unwrap();
+            let expected = if kind == Kind::Anthropic { json!({"type":"tool_use","input":args}) } else { json!({"arguments":args.to_string()}) };
+            assert_eq!(actual, expected);
+            assert_eq!(restore_obj(reply.clone(), &vault, &Scope::Request(&Default::default()), &mut 0).unwrap(), reply);
+            let (other, _) = redact_request("other", Kind::Responses, json!({"input":"tiny"}), &mut vault).unwrap();
+            assert_eq!(other["input"], "tiny");
+        }
     }
 
     #[test]

@@ -259,23 +259,47 @@ impl Vault {
         rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context})).collect()
     }
 
-    /// The refined spans of `text`. Counting or evicting a cache entry does not change spread evidence.
-    fn spans(&mut self, text: &str) -> Result<Vec<Span>> {
-        if let Some(hit) = self.cache.get(text) {
-            return Ok(hit.clone());
+    /// A cache hit says only that text classification can be reused, never that a policy decision can.
+    pub(crate) fn classified(&self, text: &str) -> bool {
+        self.cache.contains_key(text)
+    }
+
+    pub(crate) fn worker(&self, concurrent: bool) -> Option<Detector> {
+        match &self.detector {
+            Detector::Student(s) => Some(Detector::Student(Box::new(s.worker(concurrent)))),
+            Detector::Filter(_) => None,
         }
+    }
+
+    /// Pure text analysis only. Lists, session propagation, allocation and restore scope are
+    /// decided by the ordinary request walk, with the vault locked and the current policy.
+    pub(crate) fn classify(detector: &mut Detector, text: &str) -> Result<Vec<Span>> {
         // the rules that need only the text run beside the detector, which stays on this thread: on a rayon worker,
         // `native::sgemm` gives up its own threads off macOS
         let mut rules = None;
         let detected = rayon::in_place_scope(|s| {
             s.spawn(|_| rules = Some(TextRules::of(text)));
-            detect_prose(&mut self.detector, text)
+            detect_prose(detector, text)
         });
-        let spans = refine_with(text, &detected?, rules.context("text rules did not run")?);
+        Ok(refine_with(text, &detected?, rules.context("text rules did not run")?))
+    }
+
+    pub(crate) fn remember(&mut self, text: &str, spans: Vec<Span>) {
+        if self.cache.contains_key(text) {
+            return;
+        }
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
-        self.cache.insert(text.to_string(), spans.clone());
+        self.cache.insert(text.to_string(), spans);
+    }
+
+    fn spans(&mut self, text: &str) -> Result<Vec<Span>> {
+        if let Some(hit) = self.cache.get(text) {
+            return Ok(hit.clone());
+        }
+        let spans = Self::classify(&mut self.detector, text)?;
+        self.remember(text, spans.clone());
         Ok(spans)
     }
 
@@ -636,6 +660,36 @@ impl Vault {
     /// in `sightings.log`: hook mode is about to hand them out, which saves them.
     fn replacements_in(&mut self, text: &str, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
         let spans = self.spans(text)?;
+        self.replace_spans(text, spans, session, log)
+    }
+
+    /// A detector can see only fragments of a credential that this session already knows.
+    /// Prefer its existing placeholder before learning or logging those fragments. Never
+    /// shorten a wider detection, displace a list entry or combine two overlapping matches.
+    fn complete_secrets(&self, text: &str, session: &str, spans: &mut Vec<Span>, out: &mut Vec<(usize, usize, String)>) {
+        let Some(known) = self.active.get(session) else { return };
+        let Some(shortest) = spans.iter().map(|sp| sp.end - sp.start).min() else { return };
+        for value in known {
+            if value.len() <= shortest || !self.to_ph[value].starts_with("[SECRET_") || !self.spreads(value, session) {
+                continue;
+            }
+            for at in whole_matches(text, value) {
+                let end = at + value.len();
+                if out.iter().any(|&(a, b, _)| a < end && at < b) {
+                    continue;
+                }
+                // Refined spans are ordered and disjoint. Only remove proper subranges.
+                let first = spans.partition_point(|sp| sp.end <= at);
+                let last = spans.partition_point(|sp| sp.start < end);
+                if first < last && spans[first..last].iter().all(|sp| at <= sp.start && sp.end <= end && sp.end - sp.start < value.len()) {
+                    spans.drain(first..last);
+                    out.push((at, end, self.to_ph[value].clone()));
+                }
+            }
+        }
+    }
+
+    fn replace_spans(&mut self, text: &str, mut spans: Vec<Span>, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
         let session_key = session.unwrap_or("");
         let text_id = self.cache.hasher().hash_one(text);
         let listed = self.listed(text, &spans);
@@ -644,6 +698,9 @@ impl Vault {
         for &(start, end) in &listed {
             let value = &text[start..end];
             out.push((start, end, self.placeholder_in(value, "private_value", session)?));
+        }
+        if self.spread_enabled() {
+            self.complete_secrets(text, session_key, &mut spans, &mut out);
         }
         for sp in spans {
             let value = &text[sp.start..sp.end];
@@ -703,15 +760,28 @@ impl Vault {
         if text.trim().is_empty() {
             return Ok(text.to_string());
         }
+        let found = self.replacements_in(text, session, log)?;
+        Ok(Self::substitute(text, found, wrote))
+    }
+
+    fn substitute(text: &str, found: Vec<(usize, usize, String)>, wrote: &mut HashSet<String>) -> String {
         let (mut out, mut last) = (String::with_capacity(text.len()), 0);
-        for (start, end, ph) in self.replacements_in(text, session, log)? {
+        for (start, end, ph) in found {
             out.push_str(&text[last..start]);
             out.push_str(&ph);
             wrote.insert(ph);
             last = end;
         }
         out.push_str(&text[last..]);
-        Ok(out)
+        out
+    }
+
+    /// A credential in a structured argument occupies the entire string. Apply normal list and session
+    /// policy, but never cache this field-specific classification under the bare text.
+    pub fn redact_credential(&mut self, text: &str, session: &str, wrote: &mut HashSet<String>) -> Result<String> {
+        let span = Span { start: 0, end: text.len(), label: "secret".into() };
+        let found = self.replace_spans(text, vec![span], Some(session), false)?;
+        Ok(Self::substitute(text, found, wrote))
     }
 
     /// Proxy mode: replace private values in one string of a request, scoping known-value spread to the
@@ -1439,6 +1509,28 @@ mod tests {
     }
 
     #[test]
+    fn preclassified_text_and_tool_values_follow_the_current_lists() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let text = "Send fixture to branch7@example.test.";
+        let mut worker = vault.worker(true).unwrap();
+        let spans = Vault::classify(&mut worker, text).unwrap();
+        assert!(spans.iter().any(|span| &text[span.start..span.end] == "branch7@example.test"));
+        vault.remember(text, spans);
+        assert!(vault.classified(text));
+        assert_eq!(vault.distinct_values(), 0);
+        vault.lists.keep.insert("branch7@example.test".into());
+        vault.lists.replace.insert("fixture".into());
+        let mut wrote = HashSet::new();
+        let out = vault.redact_proxy(text, "test", "up", None, false, &mut wrote).unwrap();
+        assert_eq!(PLACEHOLDER.replace_all(&out, ""), "Send  to branch7@example.test.");
+        assert_eq!(restore_all(&vault, &out), text);
+        assert_eq!(wrote.len(), 1);
+        assert_eq!(vault.redact_credential("branch7@example.test", "test", &mut wrote).unwrap(), "branch7@example.test");
+        assert!(wrote.contains(&vault.redact_credential("fixture", "test", &mut HashSet::new()).unwrap()));
+        assert!(!vault.classified("fixture"));
+    }
+
+    #[test]
     fn counts_each_applied_replacement_in_status_and_review() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         vault.spread = super::Spread::All;
@@ -1462,6 +1554,30 @@ mod tests {
             assert_eq!(row["matched"], matched);
             assert!(row["context"].as_str().unwrap().contains(&format!("«{value}»")));
         }
+    }
+
+    #[test]
+    fn complete_known_secret_beats_fragments_only_in_its_session() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let value = "demo-token-83";
+        let text = format!("log {value}.");
+        let ph = vault.redact_credential(value, "one", &mut HashSet::new()).unwrap();
+        let part = |start, end| crate::detect::Span { start, end, label: "private_person".into() };
+        let fragments = || vec![part(4, 8), part(15, 17)];
+        let found = vault.replace_spans(&text, fragments(), Some("one"), false).unwrap();
+        assert_eq!(found, vec![(4, 17, ph.clone())]);
+        assert_eq!(vault.distinct_values(), 1, "partial detections must not become known values");
+        assert_eq!(vault.seen[value].detected, 1, "a propagated value is not a fresh detection");
+        let exact = vault.replace_spans(&text, vec![part(4, 17)], Some("one"), false).unwrap();
+        assert_eq!(exact, found);
+        assert_eq!(vault.seen[value].detected, 2);
+        let wider = vault.replace_spans(&text, vec![part(0, 17)], Some("one"), false).unwrap();
+        assert_eq!(&text[wider[0].0..wider[0].1], "log demo-token-83");
+        let other = vault.replace_spans(&text, fragments(), Some("two"), false).unwrap();
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().all(|(_, _, p)| *p != ph));
+        vault.lists.keep.insert(value.into());
+        assert_eq!(vault.replace_spans(&text, fragments(), Some("one"), false).unwrap(), other);
     }
 
     #[test]
@@ -1753,7 +1869,9 @@ mod tests {
     fn a_type_or_variable_never_spreads_and_a_repeated_secret_does() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         for text in ["struct Config {\n    api_key: String,\n    token: Option<String>,\n}", "interface Config {\n  apiKey: string;\n}", "struct Login {\n    password: String,\n}",
-            "let line = format!(\"api_key: {secret}\");", "environment:\n  DB_PASSWORD: ${DB_PASSWORD}\n  API_TOKEN: $API_TOKEN\n"] {
+            "let line = format!(\"api_key: {secret}\");", "environment:\n  DB_PASSWORD: ${DB_PASSWORD}\n  API_TOKEN: $API_TOKEN\n",
+            "secret = os.getenv('SERVICE_KEY')", "token = self.token", "token = process.env.API_TOKEN;",
+            "password = config.get('DB_PASSWORD')", "password = read_secret('database')", "password = input('Password: ')"] {
             let (_, found) = sources(&mut vault, text, "code", None, &mut HashSet::new());
             assert_eq!(found, vec![], "{text}");
         }

@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Tokens per window, without the start and end token; the windows the model was trained on.
 const BODY: usize = 254;
@@ -26,8 +26,8 @@ const PARALLEL: usize = 64;
 const SHORT: usize = 2048;
 
 pub struct Student {
-    model: Bert,
-    tok: tokenizers::Tokenizer,
+    model: Arc<Bert>,
+    tok: Arc<tokenizers::Tokenizer>,
     work: Work,
     cls: u32,
     sep: u32,
@@ -52,7 +52,22 @@ impl Student {
         let names = (0..model.classes).map(|i| cfg["id2label"][i.to_string()].as_str().map(String::from)).collect::<Option<Vec<_>>>();
         let names = names.context("config.json has no label names (id2label)")?;
         let id = |t: &str| tok.token_to_id(t).with_context(|| format!("tokenizer has no {t}"));
-        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model, tok, work: Work::default(), names, labelled: HashMap::new(), remembered: REMEMBERED })
+        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model: Arc::new(model), tok: Arc::new(tok), work: Work::default(), names, labelled: HashMap::new(), remembered: REMEMBERED })
+    }
+
+    /// Share the read-only model and tokenizer. Concurrent requests need separate scratch buffers,
+    /// but the proxy already remembers the spans, so these workers keep only a small window cache.
+    pub fn worker(&self, concurrent: bool) -> Self {
+        Self {
+            model: self.model.clone(),
+            tok: self.tok.clone(),
+            work: Work { concurrent, ..Work::default() },
+            cls: self.cls,
+            sep: self.sep,
+            names: self.names.clone(),
+            labelled: HashMap::new(),
+            remembered: 256,
+        }
     }
 
     /// Test-only: forget every labelled window, so the next call classifies all of its windows.
@@ -183,6 +198,7 @@ thread_local! {
 /// Buffers kept from one call to the next.
 #[derive(Default)]
 struct Work {
+    concurrent: bool,
     x: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
@@ -241,7 +257,8 @@ impl Bert {
         let rows: Vec<Vec<u32>> = windows.iter().map(|w| [&[cls][..], w, &[sep][..]].concat()).collect();
         let t: usize = rows.iter().map(Vec::len).sum();
         match &*FAST {
-            Some(pool) if t < SHORT => pool.install(|| self.encode(&rows, t, work)),
+            // Keep the small pool available to the first request. Extra clients use the shared pool.
+            Some(pool) if t < SHORT && !work.concurrent => pool.install(|| self.encode(&rows, t, work)),
             _ => self.encode(&rows, t, work),
         }
     }
@@ -249,7 +266,7 @@ impl Bert {
     fn encode(&self, rows: &[Vec<u32>], t: usize, work: &mut Work) -> Result<Vec<f32>> {
         let (h, nh) = (self.hidden, self.heads);
         let d = h / nh;
-        let Work { x, q, k, v, ctx, tmp, ff } = work;
+        let Work { x, q, k, v, ctx, tmp, ff, .. } = work;
         // Sized once for the largest call, so that the buffers never grow: windows vary in length, and growing the
         // buffers call after call raised peak memory by about 50 MB on an 8,192-token input.
         let most = GROUP * (BODY + 2);
@@ -424,7 +441,9 @@ mod tests {
     #[test]
     fn spans_do_not_depend_on_the_window_cache() {
         let dir = crate::models::DISTILLED.cache_dir();
-        let (mut small, mut full) = (super::Student::load(&dir).unwrap(), super::Student::load(&dir).unwrap());
+        let mut full = super::Student::load(&dir).unwrap();
+        let mut small = full.worker(true);
+        assert!(std::sync::Arc::ptr_eq(&small.model, &full.model));
         small.remembered = 3;
         let line = "Kalo Mitesvel (kalo.mitesvel@example.test) restarted billing-7 on port 5432 after the 03:10 alert.\n";
         let texts = [line.repeat(60), format!("{}Ask Lomi Varnes before the deploy.\n{}", line.repeat(25), line.repeat(30)), line.repeat(60), line.to_string()];
@@ -435,5 +454,7 @@ mod tests {
             found += spans.len();
         }
         assert!(found > 100, "the texts hold private values: {found}");
+        small.forget_windows();
+        assert!(full.remembered_windows() > 0);
     }
 }

@@ -160,18 +160,32 @@ static URL_KEY_AT: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=://)([0-9a-f]{16,
 static QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)[?&](?:code|token|access_token|refresh_token|id_token|key|api_key|apikey|secret|sig|signature|password|pwd|auth)=([^&\s#]+)")
 });
-const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PWD|SECRET|(?:(?<![A-Za-z])TOKEN|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|_KEY|AUTH(?![a-z]))[A-Za-z0-9_.-]*";
+const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PASSPHRASE|PWD|SECRET|(?:(?<![A-Za-z])TOKEN|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|_KEY|AUTH(?![a-z]))[A-Za-z0-9_.-]*";
 /// A key name that says its value is a secret, as `API_KEY`, `apiKey` or `auth`.
 static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)^{SECRET_KEY_NAME}$")));
-static CONFIG_SECRET: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r#"(?im)^\s*(?:export\s+)?(?:"?{SECRET_KEY_NAME}"?)\s*[:=]\s*{VALUE}"#)));
-/// A value after a key: the whole of a quoted one, spaces, `#` and `,` included, or else a bare run. The first group
-/// that took part is the value, see `value_of`.
-const VALUE: &str = r#"(?:"((?:[^"\\\r\n]|\\.){6,})"|'([^'\r\n]{6,})'|["']?([^"'\s#,]{6,}))"#;
-static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)"{SECRET_KEY_NAME}"\s*:\s*"((?:[^"\\]|\\.){{6,}})""#)));
+// Read the key before interpreting the right-hand side. The same text can be a type, a lookup or a literal.
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)(?:^|[ \t,{(])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*([:=])[ \t]*"#));
+static CREDENTIAL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[_.-])(?:pass|password|passphrase|passwd|pwd|secret|token|(?:access|refresh|auth|id)[_-]?token|(?:api|access|private|secret)[_-]?key)$|(?-i:[a-z](?:Token|Password|Secret|ApiKey|PrivateKey))$")
+});
+static QUOTED: LazyLock<Regex> = LazyLock::new(|| re(r#"^(?:"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)')"#));
+// Only recognize the lookup itself. A literal following a comma, `or`, `??` or `.unwrap_or`
+// is a separate value, even if the environment variable or property is harmless.
+static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?x)^ (?:
+        (?:os\.(?:getenv|environ\.get)|getenv|(?:std::)?env::var|System\.getenv|config\.get|get_secret|read_secret)
+            \(\s*["'][A-Za-z_][A-Za-z_0-9]*["']\s*[,)]
+        | (?:os\.environ|process\.env)\[\s*["'][A-Za-z_][A-Za-z_0-9]*["']\s*\]
+        | process\.env\.[A-Za-z_][A-Za-z_0-9]*\b
+        | (?:this|self|settings|config)(?:\.[A-Za-z_]+)+ (?=$|[\s;,)\]|?])
+        | (?:input|getpass(?:\.getpass)?)\(\s*["'](?:[Pp]assword|[Tt]oken):?\s*["']\s*\)
+    )"#)
+});
+static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]{1,64})=[ \t]*"));
+static MASK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\[(?:SECRET|PRIVATE_[A-Z_]+)_\d+\]|\[REDACTED\]|<REDACTED>)$"));
 /// A password on a command line: `--password=...`, `mysql -p...` with the password joined to the flag, `redis-cli -a ...`.
 static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    let value = r#"(?:"((?!\$)[^"\r\n]+)"|'((?!\$)[^'\r\n]+)'|([^\s"'$-][^\s"']*))"#;
+    let value = r#"(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'-][^\s"']*))"#;
     vec![
         re(&format!(r#"(?i)(?:^|[\s"'])--(?:[a-z]+-)?(?:password|passwd)={value}"#)),
         re(&format!(r#"(?m)(?:^|[\s;&|(/])(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)(?=[ \t])[^\n|;&]*?\s-p{value}"#)),
@@ -182,12 +196,10 @@ static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static BLAME_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?m)^\^?[0-9a-f]{7,40}(?:[ \t]+\S+)?[ \t]+\(([^()\n]+?)[ \t]+\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2} [+-]\d{4})?[ \t]+\d+\)")
 });
-// Quoted credential arguments on Python decorator lines. Other calls retain the existing detection rules.
-static DECORATOR_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[ \t]*(?:[0-9]+[ \t]+)?@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*[ \t]*\([^\r\n]*"));
-static CALL_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    ['"', '\''].iter().map(|q| re(&format!(
-        r"(?i)[(,][ \t]*(?:password|passphrase|api_key|client_secret|access_token|refresh_token|token)[ \t]*=[ \t]*{q}((?:\\[^\r\n]|[^{q}\\\r\n]){{6,}}){q}"
-    ))).collect()
+// Only curl's -u/--user option takes a user:password pair. Preserve the login and any colons in the password.
+static CURL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)(?:^|[ \t;&|(/])curl[ \t](?:[^\n;&|"']|"[^"\n]*"|'[^'\n]*')*"#));
+static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?:^|[ \t])(?:-u[ \t]*|--user(?:=|[ \t]+))(?:"[^":\r\n]*:([^"\r\n]+)"|'[^':\r\n]*:([^'\r\n]+)'|[^\s:"']*:([^\s"']+))"#)
 });
 static PATH_USER: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:/Users/|/home/|C:\\Users\\)([^/\\\s"']+)"#));
 /// The owner column of `ls -l`, also with sizes as `ls -lh` writes them.
@@ -290,17 +302,6 @@ const STRIP: &[char] = &[' ', '\t', '\n', ':', '@', '/', '=', ',', ';', '.', '\'
 
 type Range = (usize, usize);
 
-fn decorator_credentials(text: &str) -> Vec<(usize, usize, usize)> {
-    let mut args = Vec::new();
-    for line in DECORATOR_LINE.find_iter(text).flatten() {
-        for cap in CALL_SECRETS.iter().flat_map(|rx| rx.captures_iter(line.as_str()).flatten()) {
-            let value = cap.get(1).unwrap();
-            args.push((line.start() + cap.get(0).unwrap().start(), line.start() + value.start(), line.start() + value.end()));
-        }
-    }
-    args
-}
-
 /// The first group of a match that took part: the value, where a rule has one group per way to quote it.
 fn value_of<'t>(c: &fancy_regex::Captures<'t, str>) -> fancy_regex::Match<'t> {
     (1..c.len()).find_map(|g| c.get(g)).expect("a value group")
@@ -350,7 +351,160 @@ fn type_name(value: &str) -> bool {
     words.peek().is_some() && words.all(|w| TYPE_WORDS.contains(&w))
 }
 
-fn rule_spans(text: &str) -> Vec<Span> {
+/// A field that holds a credential, distinct from fields such as max_tokens or token_type.
+fn credential_field(key: &str) -> bool {
+    CREDENTIAL_FIELD.is_match(key).unwrap_or(false)
+}
+
+fn token_value(value: &str) -> bool {
+    // The plural "tokens" can also describe syntax. Require more evidence for that field.
+    value.len() >= 12 && value.contains(|c: char| c.is_ascii_digit())
+}
+
+fn hex_parameter(value: &str) -> bool {
+    value.len() >= 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Tool arguments arrive as separate keys and values. Apply the same evidence as a quoted assignment,
+/// without ever treating the bare value as a secret in other messages or sessions.
+pub fn credential_argument(field: &str, value: &str) -> bool {
+    !value.trim().is_empty()
+        && (credential_field(field)
+            || (field.eq_ignore_ascii_case("tokens") && token_value(value))
+            || ((field.eq_ignore_ascii_case("nonce") || field.eq_ignore_ascii_case("salt")) && hex_parameter(value)))
+        && !reference(value, 0, value.len())
+}
+
+fn literal(out: &mut Vec<Span>, text: &str, start: usize, end: usize) {
+    if start < end && !reference(text, start, end) {
+        out.push(Span { start, end, label: "secret".into() });
+    }
+}
+
+fn fallback(tail: &str, argument: bool) -> Option<&str> {
+    let tail = tail.trim_start();
+    let value = if argument {
+        tail.strip_prefix("default").and_then(|s| s.trim_start().strip_prefix('=')).unwrap_or(tail)
+    } else {
+        tail.strip_prefix("or ").or_else(|| tail.strip_prefix("||")).or_else(|| tail.strip_prefix("??"))
+            .or_else(|| tail.strip_prefix(".unwrap_or("))?
+    };
+    Some(value.trim_start())
+}
+
+fn credential_list(text: &str, mut rest: &str, plural: bool, out: &mut Vec<Span>) {
+    loop {
+        rest = rest.trim_start();
+        let off = text.len() - rest.len();
+        if let Ok(Some(item)) = QUOTED.captures(rest) {
+            let m = value_of(&item);
+            if !plural || token_value(m.as_str()) {
+                literal(out, text, off + m.start(), off + m.end());
+            }
+            rest = &rest[item.get(0).unwrap().end()..];
+        } else {
+            // A YAML flow sequence can also contain bare tokens. Do not swallow a nested object.
+            let Some(stop) = rest.find([',', ']', '\r', '\n']) else { return };
+            let value = rest[..stop].trim_end();
+            if value.is_empty() || value.contains(['{', '[', ':', '"', '\'']) {
+                return;
+            }
+            if token_value(value) {
+                literal(out, text, off, off + value.len());
+            }
+            rest = &rest[stop..];
+        }
+        let Some(next) = rest.trim_start().strip_prefix(',') else { return };
+        rest = next;
+    }
+}
+
+/// A named credential can contain a short string or an opaque ID that would normally be kept. Preserve
+/// the syntax around the literal, including the quotes, so a tool can still edit the neighbouring field.
+fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
+    for c in ASSIGNMENT.captures_iter(text).flatten() {
+        let key = c.get(1).unwrap();
+        let field = key.as_str();
+        let credential = credential_field(field);
+        let nonce = field.eq_ignore_ascii_case("nonce") || field.eq_ignore_ascii_case("salt");
+        let plural = field.eq_ignore_ascii_case("tokens");
+        let head = &text[..key.start()];
+        let quoted_key = head.ends_with(['"', '\'']);
+        let prefix = head.trim_end_matches(['"', '\'', ' ', '\t']);
+        let prefix = prefix.strip_suffix("export").unwrap_or(prefix).trim_end_matches([' ', '\t']);
+        let config = prefix.is_empty() || prefix.ends_with('\n');
+        if !credential && !nonce && !plural && !((config || quoted_key) && SECRET_KEY.is_match(field).unwrap_or(false)) {
+            continue;
+        }
+        let mut rhs = &text[c.get(0).unwrap().end()..];
+        if rhs.starts_with(['=', ':', '>']) || (field.eq_ignore_ascii_case("pass") && !config && !quoted_key) {
+            continue;
+        }
+        if rhs.starts_with(['\r', '\n']) {
+            let next = rhs.trim_start();
+            // An empty assignment must not take the next field as its value.
+            if next.is_empty() || ASSIGNMENT.find(next).ok().flatten().is_some_and(|m| m.start() == 0) {
+                continue;
+            }
+            rhs = next;
+        }
+        let colon = c.get(2).unwrap().as_str() == ":";
+        if colon && let Ok(Some(cap)) = TYPED_DEFAULT.captures(rhs) && type_name(&cap[1]) {
+            rhs = &rhs[cap.get(0).unwrap().end()..];
+        }
+        if let Ok(Some(read)) = LOOKUP.find(rhs) {
+            let end = text.len() - rhs.len() + read.end();
+            holes.push((key.start(), end));
+            let Some(default) = fallback(&text[end..], read.as_str().ends_with(',')) else { continue };
+            rhs = default;
+        }
+        let mut start = text.len() - rhs.len();
+        if let Some(rest) = rhs.strip_prefix('[') && (credential || plural) {
+            if let Some(end) = rhs.find(']') && MASK.is_match(&rhs[..=end]).unwrap_or(false) {
+                holes.push((key.start(), start + end + 1));
+            } else {
+                credential_list(text, rest, plural, out);
+            }
+            continue;
+        }
+        if plural {
+            continue;
+        }
+        let value = if let Ok(Some(cap)) = QUOTED.captures(rhs) {
+            let m = value_of(&cap);
+            start += m.start();
+            m.as_str()
+        } else if config && !nonce {
+            // Even a truncated quoted config line can contain a credential.
+            let bare = rhs.strip_prefix(['"', '\'']).unwrap_or(rhs);
+            start = text.len() - bare.len();
+            let value = bare.split(|c: char| c.is_whitespace() || "\"'#,".contains(c)).next().unwrap_or("");
+            if (colon && type_name(value)) || matches!(value, "{" | "None" | "null" | "true" | "false") {
+                continue;
+            }
+            value
+        } else {
+            continue;
+        };
+        if (nonce && !hex_parameter(value)) || (!credential && value.chars().count() < 6) {
+            continue;
+        }
+        if MASK.is_match(value).unwrap_or(false)
+            || (field.eq_ignore_ascii_case("token_count") && value.bytes().all(|b| b.is_ascii_digit()))
+        {
+            holes.push((key.start(), start + value.len()));
+            continue;
+        }
+        if field.to_ascii_lowercase().ends_with("_file") && value.starts_with('/') {
+            // Keep explicit path syntax eligible for the normal detector and home-directory rules.
+            continue;
+        }
+        holes.push((key.start(), start));
+        literal(out, text, start, start + value.len());
+    }
+}
+
+fn rule_spans(text: &str, holes: &mut Vec<Range>) -> Vec<Span> {
     let mut out = vec![];
     for rx in SECRET_RE.iter() {
         group_spans(rx, text, 0, "secret", &mut out);
@@ -363,15 +517,17 @@ fn rule_spans(text: &str) -> Vec<Span> {
         }
     }
     group_spans(&URL_KEY_AT, text, 1, "secret", &mut out);
-    for (_, start, end) in decorator_credentials(text) {
-        out.push(Span { start, end, label: "secret".into() });
+    assignments(text, &mut out, holes);
+    for cmd in CURL.find_iter(text).flatten() {
+        for cap in CURL_USER.captures_iter(cmd.as_str()).flatten() {
+            let m = value_of(&cap);
+            literal(&mut out, text, cmd.start() + m.start(), cmd.start() + m.end());
+        }
     }
-    for rx in [&*QUERY_SECRET, &*CONFIG_SECRET, &*JSON_SECRET].into_iter().chain(CLI_SECRET.iter()) {
+    for rx in std::iter::once(&*QUERY_SECRET).chain(CLI_SECRET.iter()) {
         for c in rx.captures_iter(text).flatten() {
             let m = value_of(&c);
-            if !type_name(m.as_str()) && !reference(text, m.start(), m.end()) {
-                out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
-            }
+            literal(&mut out, text, m.start(), m.end());
         }
     }
     for c in BLAME_AUTHOR.captures_iter(text).flatten() {
@@ -422,7 +578,7 @@ pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
         return ranges;
     }
-    let rules = rule_spans(text);
+    let rules = rule_spans(text, &mut vec![]);
     ranges.retain(|&(s, e)| !rules.iter().any(|r| r.start < e && s < r.end));
     ranges.sort();
     let mut merged: Vec<(usize, usize)> = vec![];
@@ -470,7 +626,7 @@ pub fn detect_prose(detector: &mut crate::detect::Detector, text: &str) -> anyho
 /// High-confidence structural secrets (known key prefixes, private keys, JWTs, URL credentials, secret assignments).
 /// Used where NER cannot rewrite text in place, such as guarding user prompts in hook mode.
 pub fn high_confidence_secrets(text: &str) -> Vec<Span> {
-    let mut out: Vec<Span> = rule_spans(text).into_iter().filter(|sp| sp.label == "secret").collect();
+    let mut out: Vec<Span> = rule_spans(text, &mut vec![]).into_iter().filter(|sp| sp.label == "secret").collect();
     out.sort();
     let mut merged: Vec<Span> = vec![];
     for sp in out {
@@ -489,8 +645,7 @@ fn chars_before(text: &str, at: usize, n: usize) -> &str {
     &head[start..]
 }
 
-fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
-    let mut out = source_names(text);
+fn protected(text: &str, rules: &[Span], mut out: Vec<Range>) -> Vec<Range> {
     for (patterns, unless_after) in [(&*DATES, Some(&*BIRTH)), (&*OPAQUE_IDS, Some(&*SECRET_NAME)), (&*STRUCTURE, None)] {
         for rx in patterns {
             let groups = if rx.captures_len() > 1 { 1..rx.captures_len() } else { 0..1 };
@@ -506,11 +661,6 @@ fn protected(text: &str, rules: &[Span]) -> Vec<Range> {
     for c in CONTEXT_ID.captures_iter(text).flatten().chain(NAMED_ID.captures_iter(text).flatten()) {
         let m = c.get(1).or_else(|| c.get(2)).unwrap();
         out.push((m.start(), m.end()));
-    }
-    // the name of a config key is kept even when the detector takes `NAME=value` as one secret
-    out.extend(decorator_credentials(text).into_iter().map(|(key, value, _)| (key, value)));
-    for c in [&*CONFIG_SECRET, &*JSON_SECRET].into_iter().flat_map(|rx| rx.captures_iter(text).flatten()) {
-        out.push((c.get(0).unwrap().start(), value_of(&c).start()));
     }
     // the header of a CSV, such as `name,email,plan`: the first line of a block of lines with the same number of
     // commas, made of field names, one of them a word like name or email
@@ -665,8 +815,9 @@ pub struct TextRules {
 
 impl TextRules {
     pub fn of(text: &str) -> Self {
-        let rules = rule_spans(text);
-        let holes = protected(text, &rules);
+        let mut holes = source_names(text);
+        let rules = rule_spans(text, &mut holes);
+        let holes = protected(text, &rules, holes);
         let paths: Vec<Range> = FILE_PATH.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
         let ibans: Vec<Range> = IBAN.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
         let namespaced: Vec<Range> = NAMESPACED
@@ -1166,6 +1317,31 @@ mod tests {
             "🔐 DATABASE_URL=\"postgres://svc:«Fake-Pw-77x»@‹db.example.test›:‹5432›/app\"",
             "数据库密码：«FakePw-5432-zz»，端口：‹5432›",
             "password='«Fake;Pw,5432»'",
+            "curl -fsS --user 'fixture:«quiet»' https://‹api.example.test›/v1/check",
+            "curl -u fixture:«sim123» --user=\"svc:«short;&:test»\" https://‹api.example.test›/",
+            "db.pass = «a32b9d11fe72cc11aa»\nDB_PORT=‹5432›",
+            "const password = \"«12ab34cd»\";\nlet token = \"«String»\";",
+            "settings = {'password': '«tiny»', 'passphrase': '«test-pass-77»'}",
+            "connect(password=\"«quiet»\", port=‹5432›)",
+            "{\"tokens\":[\"«0a12b3c45d6e789f»\",\"«f1e23a45-6789-44b1-9999-12345ffe6789»\"],\"port\":‹5432›}",
+            "{'access_token': ['«FakeValue13»', '«abcd0123abdef012»'], 'max_tokens': ‹2048›}",
+            "{\"request_id\":\"‹1a23b456-ffff-4fff-aaaa-aaaabbbbcccc›\",\"nonce\":\"«0a12b3c45d6e789f»\"}",
+            "api_key = ‹os.getenv›(\"‹SERVICE_KEY›\", \"«fake-default-7878»\")",
+            "token = ‹process.env.API_TOKEN› || '«demo-1234»';",
+            "password = ‹config.get›('‹DB_PASSWORD›', '«quiet»')",
+            "secret = ‹os.getenv›('‹API_TOKEN›', default='«fake-default-222»')",
+            "auth_token = ‹env::var›(\"‹AUTH_TOKEN›\").unwrap_or(\"«fake-default»\".into());",
+            "token = ‹self.token›\npassword = ‹this.credentials.password›;",
+            "password: ‹Optional[str]› = '«quiet»'",
+            "password:\n  «shortfixture»\nport: ‹5432›",
+            "tokens = [«de11ab45bf0166ba», «91a9c314852b1983»]",
+            "token = '«self.token»'",
+            "api_key_file = ‹/etc/demo/config.env›",
+            "TOKEN_COUNT=‹120000›",
+            "API_KEY=‹[SECRET_222]›",
+            "password = ‹os.environ›[\"‹DB_PASSWORD›\"]\ntoken = ‹std::env::var›(\"‹API_TOKEN›\")?;",
+            "AUTH_TOKEN=\nDB_PORT=‹5432›",
+            "API_KEY=«1234»\nDB_PORT=‹5432›",
             "PASSWORD=\"«abc#def5432»\"",
             "{\"password\": \"«Fake\\\"Pw5432»\", \"port\": ‹5432›}",
         ];
@@ -1216,6 +1392,13 @@ mod tests {
             "mysql -u root -p orders",
             "mysqldump --password=$DB_PASSWORD orders",
             "pip install mysql-connector -pre",
+            "curl --user \"$USER:$PASSWORD\" https://api.example.test/ping",
+            "max_tokens=1024\ntokens = ['public', 'class', 'static']",
+            "AUTH_TOKEN=\nDB_PORT=5432",
+            "api_key = os.getenv(\"API_KEY\")\ntoken = process.env.API_TOKEN",
+            "password: Optional[str] = None",
+            "user.password == \"synthetic\"",
+            "token: String\napi_key: str",
             "00000000 (Not Committed Yet 2026-03-14  12) x = 1",
         ] {
             assert!(super::refine(text, &[]).is_empty(), "{text}");

@@ -11,7 +11,7 @@ exact resends, one-line edits in 13 KB, new 48,000-character sources, a 100 KB i
 memory and proxy CPU.
 
 Usage: python3 bench/latency.py [--bin PATH] [--label NAME] [--seed 7]
-Nothing leaves loopback. The proxy gets a temporary HOME, state and settings folders.
+The detector must already be local. Nothing leaves loopback. The proxy gets a temporary HOME, state and settings folders.
 """
 from __future__ import annotations
 
@@ -143,7 +143,10 @@ class Conn:
         done = time.perf_counter() - t0
         if r.status != 200:
             raise RuntimeError(f"status {r.status}")
-        return (first if first is not None else done), done, b"".join(chunks)
+        raw = b"".join(chunks)
+        if first is None or events(raw) != REPLY:
+            raise RuntimeError("missing or changed event in the stub reply")
+        return first, done, raw
 
 
 def events(raw: bytes) -> list:
@@ -162,7 +165,10 @@ def footprint(pid: int) -> float | None:
 
 
 def cpu_seconds(pid: int) -> float | None:
-    out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    try:
+        out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    except OSError:  # unavailable inside some local sandboxes
+        return None
     if not out:
         return None
     parts = [float(p) for p in out.replace("-", ":").split(":")]
@@ -182,9 +188,10 @@ class Proxy:
         for d in ("home", "state", "config"):
             (work / d).mkdir(exist_ok=True)
         cache = Path.home() / ".cache/holdback"
-        (work / "home/.cache").mkdir(parents=True, exist_ok=True)
-        if not (work / "home/.cache/holdback").exists():
-            (work / "home/.cache/holdback").symlink_to(cache)
+        # Explicit model directories are read-only inputs. A missing file fails locally
+        # instead of fetching a model or changing the user's cache during a timed run.
+        self.env.setdefault("HOLDBACK_STUDENT_DIR", str(cache / "holdback-student"))
+        self.env.setdefault("HOLDBACK_MODEL_DIR", str(cache / "privacy-filter-q4"))
         self.env |= {"HOME": str(work / "home"), "HOLDBACK_STATE_DIR": str(work / "state"),
                      "HOLDBACK_CONFIG_DIR": str(work / "config"),
                      "HOLDBACK_UPSTREAMS": f"stub=http://127.0.0.1:{upstream_port}"}
@@ -195,19 +202,26 @@ class Proxy:
         self.stop()
         self.port = free_port()
         t0 = time.perf_counter()
-        self.proc = subprocess.Popen([self.binary, "serve", "--port", str(self.port)], env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=(self.work / "serve.log").open("w"))
+        with (self.work / "serve.log").open("w") as log:
+            self.proc = subprocess.Popen([self.binary, "serve", "--port", str(self.port)], env=self.env,
+                                         stdout=subprocess.DEVNULL, stderr=log)
         while self.proc.poll() is None:
+            if time.perf_counter() - t0 >= 30:
+                self.stop()
+                raise TimeoutError("holdback serve did not become ready in 30 seconds")
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1)
             try:
-                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1)
                 c.request("GET", "/_holdback/status")
                 r = c.getresponse()
                 r.read()
                 if r.status == 200:
                     return time.perf_counter() - t0
-            except OSError:
-                time.sleep(0.002)
-        raise SystemExit(f"holdback serve exited with {self.proc.returncode}")
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                c.close()
+            time.sleep(0.002)
+        raise RuntimeError(f"holdback serve exited with {self.proc.returncode}. Check the local detector files.")
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -221,7 +235,9 @@ def summary(xs: list[float]) -> dict:
     s = sorted(xs)
     out = {"n": len(s), "median_ms": round(statistics.median(s) * 1000, 2)}
     if len(s) >= 20:
-        out["p95_ms"] = round(s[min(len(s) - 1, int(round(0.95 * (len(s) - 1))))] * 1000, 2)
+        out["p95_ms"] = round(s[round(0.95 * (len(s) - 1))] * 1000, 2)
+    if len(s) >= 100:
+        out["p99_ms"] = round(s[round(0.99 * (len(s) - 1))] * 1000, 2)
     out["max_ms"] = round(s[-1] * 1000, 2)
     return out
 
@@ -245,6 +261,30 @@ def paired(direct: Conn, proxied: Conn, bodies: list[bytes], failures: list) -> 
     return {"added_first_content": summary(first), "added_done": summary(done)}
 
 
+def throughput(px: Proxy, bodies: list[bytes], clients: int) -> dict:
+    """Each condition gets the identical new inputs, a fresh proxy, warmed connections and a common start."""
+    px.start()
+    conns = [Conn(px.port, "/stub/v1/messages") for _ in range(clients)]
+    warm = body_of(short_request(random.Random(1), 1))
+    for conn in conns:
+        conn.send(warm)
+    start = threading.Barrier(clients + 1, timeout=30)
+
+    def worker(i):
+        start.wait()
+        return [conns[i].send(body)[1] for body in bodies[i::clients]]
+
+    with ThreadPoolExecutor(clients) as pool:
+        futures = [pool.submit(worker, i) for i in range(clients)]
+        before = time.perf_counter()
+        start.wait()
+        latencies = [elapsed for f in futures for elapsed in f.result()]
+        wall = time.perf_counter() - before
+    for conn in conns:
+        conn.c.close()
+    return {"rps": round(len(latencies) / wall, 2), "done": summary(latencies), "memory_mb": footprint(px.proc.pid)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=DEFAULT_BIN)
@@ -259,8 +299,8 @@ def main():
     rng = random.Random(args.seed)
     t_all = time.perf_counter()
 
-    stub_port = free_port()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", stub_port), Stub)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    stub_port = srv.server_port
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     work = Path(tempfile.mkdtemp(prefix="hb-latency-"))
     px = Proxy(binary, stub_port, work)
@@ -273,18 +313,19 @@ def main():
         starts, firsts = [], []
         for k in range(3):
             starts.append(px.start())
-            d, p = Conn(stub_port, "/v1/messages"), Conn(px.port, "/stub/v1/messages")
+            p = Conn(px.port, "/stub/v1/messages")
             b = body_of(short_request(random.Random(1000 + k), 1000 + k))
             t = p.send(b)
             firsts.append(t[1])
+            p.c.close()
         res["start_to_ready"] = summary(starts)
         res["first_request_after_start_done"] = summary(firsts)
         time.sleep(0.5)
         res["memory_idle_mb"] = footprint(px.proc.pid)
 
         direct, proxied = Conn(stub_port, "/v1/messages"), Conn(px.port, "/stub/v1/messages")
-        # Warm both connections with one throwaway pair.
-        paired(direct, proxied, [body_of("warm up the connection")], [])
+        # Even the warmup must return a complete reply.
+        paired(direct, proxied, [body_of("warm up the connection")], failures)
 
         new_short = [body_of(short_request(rng, i)) for i in range(40)]
         res["chars_short"] = len(json.loads(new_short[0])["messages"][0]["content"])
@@ -294,6 +335,7 @@ def main():
         res["exact_resend"] = paired(direct, proxied, [resend] * 10, failures)
 
         src = source_text()
+        res["source_sha256"] = hashlib.sha256(src.encode()).hexdigest()
         file13 = src[60_000:73_000]
         paired(direct, proxied, [body_of(file13)], failures)
         lines = file13.split("\n")
@@ -305,7 +347,7 @@ def main():
             edits.append(body_of("\n".join(copy)))
         res["one_line_edit_13kb"] = paired(direct, proxied, edits, failures)
 
-        big = [body_of(src[o:o + 48_000]) for o in (0, 50_000, 100_000)]
+        big = [body_of(src[o:o + 48_000]) for o in (0, 75_000, 125_000)]
         res["new_48000_chars"] = paired(direct, proxied, big, failures)
 
         # A 100 KB inline base64 data URI beside an email; each copy differs so none is a resend.
@@ -314,46 +356,27 @@ def main():
         uris = [body_of(f"{b64} sent by {mail}, copy {k}") for k in range(3)]
         res["data_uri_100kb"] = paired(direct, proxied, uris, failures)
 
-        # Concurrency: the same fresh input set, once sequentially, then over four clients.
-        conc_in = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(32)]
-        seq_set, par_set = conc_in[:16], conc_in[16:]
-        c1 = Conn(px.port, "/stub/v1/messages")
-        t0 = time.perf_counter()
-        seq_lat = []
-        for b in seq_set:
-            try:
-                seq_lat.append(c1.send(b)[1])
-            except Exception as e:  # noqa: BLE001
-                failures.append({"input": "seq", "reason": str(e)[:80]})
-        seq_wall = time.perf_counter() - t0
-
-        def worker(chunk):
-            c = Conn(px.port, "/stub/v1/messages")
-            out = []
-            for b in chunk:
-                try:
-                    out.append(c.send(b)[1])
-                except Exception as e:  # noqa: BLE001
-                    failures.append({"input": "par", "reason": str(e)[:80]})
-            return out
-
-        t0 = time.perf_counter()
-        with ThreadPoolExecutor(4) as ex:
-            par_lat = [x for chunk in ex.map(worker, [par_set[i::4] for i in range(4)]) for x in chunk]
-        par_wall = time.perf_counter() - t0
-        res["concurrency"] = {
-            "inputs_each": 16,
-            "sequential_throughput_rps": round(len(seq_lat) / seq_wall, 2),
-            "four_clients_throughput_rps": round(len(par_lat) / par_wall, 2),
-            "speedup": round((len(par_lat) / par_wall) / (len(seq_lat) / seq_wall), 2) if seq_lat and par_lat else None,
-            "slowest_four_clients_ms": round(max(par_lat) * 1000, 2) if par_lat else None,
-        }
         res["memory_after_mb"] = footprint(px.proc.pid)
         res["proxy_cpu_seconds"] = cpu_seconds(px.proc.pid)
+        direct.c.close()
+        proxied.c.close()
+        # Disjoint from both the warmup and the earlier paired workloads. Do not let a cache hit
+        # masquerade as parallelism, or compare the speed of two different sets of input strings.
+        batch = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(128)]
+        seq, par = throughput(px, batch, 1), throughput(px, batch, 4)
+        res["concurrency"] = {
+            "inputs_each": len(batch),
+            "sequential_throughput_rps": seq["rps"],
+            "four_clients_throughput_rps": par["rps"],
+            "speedup": round(par["rps"] / seq["rps"], 2),
+            "slowest_four_clients_ms": par["done"]["max_ms"],
+            "sequential": seq, "four_clients": par,
+        }
         res["stub_requests"] = Stub.count
     finally:
         px.stop()
         srv.shutdown()
+        srv.server_close()
         shutil.rmtree(work, ignore_errors=True)
     res["failures"] = failures
     res["wall_seconds"] = round(time.perf_counter() - t_all, 1)
@@ -372,6 +395,9 @@ def main():
         print(row(k, res[k]))
     c = res["concurrency"]
     print(f"four clients             {c['four_clients_throughput_rps']} rps vs {c['sequential_throughput_rps']} sequential ({c['speedup']}x), slowest {c['slowest_four_clients_ms']} ms")
+    for k in ("sequential", "four_clients"):
+        d = c[k]["done"]
+        print(f"{k:<24} n={d['n']}  p50/p95/p99 {d['median_ms']}/{d['p95_ms']}/{d['p99_ms']} ms")
     print(f"memory                   idle {res['memory_idle_mb']} MB, after {res['memory_after_mb']} MB; proxy CPU {res['proxy_cpu_seconds']} s")
     print(f"failures {len(failures)}; wall {res['wall_seconds']} s -> {path.relative_to(REPO) if path.is_relative_to(REPO) else path}")
     sys.exit(1 if failures else 0)

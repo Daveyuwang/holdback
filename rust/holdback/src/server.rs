@@ -65,8 +65,14 @@ pub fn upstreams() -> HashMap<String, String> {
     ups
 }
 
+// Bound the number of independent inference buffers. Further clients and larger
+// inputs follow the regular serialized path, which also handles the Privacy Filter.
+const SHORT_WORKERS: usize = 4;
+const SHORT_BYTES: usize = 2048;
+
 struct AppState {
     vault: Arc<Mutex<Vault>>,
+    workers: Vec<Mutex<crate::detect::Detector>>,
     upstreams: HashMap<String, String>,
     client: reqwest::Client,
     usage: Mutex<HashMap<String, usize>>,
@@ -169,6 +175,7 @@ pub fn app(vault: Vault, store: PathBuf, secret: String, port: u16) -> Router {
 fn app_with(vault: Vault, store: PathBuf, upstreams: HashMap<String, String>, secret: String, port: u16) -> Router {
     let detector = vault.detector_name();
     let state = Arc::new(AppState {
+        workers: (0..SHORT_WORKERS).filter_map(|i| vault.worker(i != 0).map(Mutex::new)).collect(),
         vault: Arc::new(Mutex::new(vault)),
         upstreams,
         client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30)).build().expect("http client"),
@@ -398,13 +405,28 @@ struct Redacted {
     scope: HashSet<String>,
 }
 
-fn redact_body(vault: &Mutex<Vault>, upstream: &str, kind: Kind, raw: &[u8]) -> anyhow::Result<Redacted> {
+fn redact_body(st: &AppState, upstream: &str, kind: Kind, raw: &[u8]) -> anyhow::Result<Redacted> {
     let data = checked_json(raw)?;
-    let mut v = vault.lock().unwrap();
+    let mut v = st.vault.lock().unwrap();
+    // The newest short message is often the only new text. Do its inference outside
+    // the vault so clients can stream replies and other messages can start detection.
+    if let Some(text) = crate::protocols::newest_text(kind, &data).filter(|s| s.len() <= SHORT_BYTES && !s.trim().is_empty())
+        && !v.classified(text)
+        && let Some(mut worker) = st.workers.iter().find_map(|w| w.try_lock().ok())
+    {
+        drop(v);
+        let spans = Vault::classify(&mut worker, text)?;
+        drop(worker);
+        v = st.vault.lock().unwrap();
+        v.remember(text, spans);
+    }
     v.refresh()?;
     let (before, known) = (v.stats.clone(), v.distinct_values());
     let (redacted, scope) = redact_request(upstream, kind, data, &mut v)?;
-    Ok(Redacted { body: serde_json::to_vec(&redacted)?, replaced: replaced_since(&v, &before), new_values: v.distinct_values() - known, scope })
+    let replaced = replaced_since(&v, &before);
+    let new_values = v.distinct_values() - known;
+    drop(v);
+    Ok(Redacted { body: serde_json::to_vec(&redacted)?, replaced, new_values, scope })
 }
 
 /// Logs and counts the known placeholders that a reply held but its request did not. Counts only.
@@ -418,6 +440,8 @@ fn left_as_text(st: &AppState, upstream: &str, kind: Kind, kept: usize) {
 /// Appends a redacted request body to the dump file (HOLDBACK_DUMP), one per line, for leak checks.
 fn dump(path: &str, body: &[u8]) {
     use std::io::Write;
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER.lock().unwrap();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(body).and_then(|_| f.write_all(b"\n"));
     }
@@ -545,9 +569,9 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
 
     let (mut body, mut scope) = (body, HashSet::new());
     if let Some(k) = kind {
-        let (vault, raw, t0) = (st.vault.clone(), body.clone(), Instant::now());
+        let (state, raw, t0) = (st.clone(), body.clone(), Instant::now());
         let upstream = name.to_owned();
-        let redacted = tokio::task::spawn_blocking(move || redact_body(&vault, &upstream, k, &raw)).await.map_err(anyhow::Error::from).and_then(|r| r);
+        let redacted = tokio::task::spawn_blocking(move || redact_body(&state, &upstream, k, &raw)).await.map_err(anyhow::Error::from).and_then(|r| r);
         let r = match redacted {
             Ok(r) => r,
             Err(e) => {
