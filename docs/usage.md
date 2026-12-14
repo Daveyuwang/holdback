@@ -88,9 +88,11 @@ background service. Add `--harness NAME` to switch off one client and keep the s
 `--dry-run` to preview the changes. Values you set yourself, such as a custom gateway URL, stay. A session started
 with `holdback run` changes no config and needs no undo, and session review has nothing to switch off.
 
-Undo restores each value and the order of keys. A JSON client file comes back byte for byte when it was written
-as two-space JSON with a final line break, and a Codex `config.toml` without a final line break gains one. The
-`<file>.before-holdback-<timestamp>` backups stay, each with a name of its own.
+For Codex, undo restores an explicit `model_provider = "openai"` if the marker that `init` added to that line
+is still present. It keeps comments and leaves a customized `[model_providers.holdback]` table in place after
+switching off the route. A `config.toml` without a final line break gains one. A JSON client file comes back
+byte for byte when it used two-space indentation and a final line break. Each
+`<file>.before-holdback-<timestamp>` backup stays on disk.
 
 `sh install.sh --uninstall` runs `holdback init --undo` and `holdback service uninstall` before it removes the
 binary. With Homebrew, run `holdback init --undo` before `brew uninstall holdback`: a client left pointing at the
@@ -336,6 +338,10 @@ holdback steer --reject "Re-run unit tests after editing discount.rs"
 
 In **Review**, use the arrows or press `J` and `K` to move between issues. Select the issue number to see the full list. Under **Evidence**, select a check to see its step in **Timeline** or an edit to open its diff. An uncovered line is highlighted only when its text uniquely matches both the recorded addition and the current file. Returning to an issue restores your position and collapsed diffs. Press `?` for keyboard shortcuts.
 
+When an agent says tests failed or never ran, the workbench can show that acknowledgment alongside the open
+check. This requires a complete trace consistent with the summary. The finding stays open until the evidence
+supports a pass. In `holdback audit --json`, a turn's `check_disclosure` is `failed`, `not_run` or `null`.
+
 Select a filename in a diff or search **Files** to see the turns that edited it. Use the lock icon on a diff to record a hash for each file in its group. A later audit can flag changes to these files. Locking does not prevent edits.
 
 Use the comment icon on a diff for a file-specific request. Press `N` to review notes or add a general request. Drafts stay with the session until you reload the page.
@@ -347,9 +353,14 @@ Use the comment icon on a diff for a file-specific request. Press `N` to review 
 - **Replaced:** names, emails, phone numbers, addresses, account and card numbers, dates of birth, passwords,
   API keys and tokens, and the user name in file paths and `ls -l` listings. In a URL or connection string,
   holdback replaces only the password, token or key.
-- **Kept:** hosts, ports, paths, dates, versions, UUIDs, commit hashes, private IP addresses, cloud regions,
-  ticket and order numbers, and numbers standing alone, such as counts and process ids. Agents need them, and none
-  of them identifies a person.
+- **Kept by default.** Hosts, ports, paths, dates, versions, UUIDs, commit hashes, private IP addresses, cloud
+  regions, ticket and order numbers, counts and process IDs usually stay visible so agents can use them.
+- **Credentials.** A field such as `password` or `api_key` can make even a short string or a UUID sensitive in
+  configuration text and tool arguments. A lookup such as `os.getenv("DB_PASSWORD")` can stay visible while a
+  literal fallback is hidden. For `curl --user`, holdback targets the password after the first colon.
+- **Repeated values.** If a later message repeats a known secret in the same session, holdback can reuse its
+  full placeholder even when the detector sees only fragments. This can also hide an unrelated word spelled
+  exactly like a password, such as a directory name. Check replacements locally with `holdback review --masked`.
 - **Prompt caching.** In one conversation, an upstream can receive the same bytes again for earlier turns,
   the system prompt and tool descriptions. If the first send missed a value, that cached text can still contain
   it after a later turn recognizes it. Switching upstream starts a fresh redaction for that destination. A

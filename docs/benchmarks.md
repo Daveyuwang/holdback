@@ -25,12 +25,80 @@ python3 bench/latency.py
 uv run python bench/task_eval.py --runs 1
 ```
 
+## Regression checks after the 1.0 candidate
+
+The comparison starts at [`2c34c22`](https://github.com/Daveyuwang/holdback/commit/2c34c22355dcb5eb07e166ef10438820359f8969).
+The new rules covered more credentials and also hid more surrounding text. These CredData samples have been
+examined before. They measure regressions on familiar data.
+
+| Distilled detector with rules | Labels | Fully covered, before → after | Partly covered | Untouched | Other characters replaced |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reserved files, 400 rows | 713 | 462 → 486 | 103 → 98 | 148 → 129 | 11,117 → 11,200 of 283,295 |
+| 40 of those rows used in the 1.0 study | 73 | 49 → 56 | 7 → 5 | 17 → 12 | 764 → 824 of 19,555 |
+| Public benchmark, 400 rows | 998 | 628 → 641 | 68 → 65 | 302 → 292 | 22,017 → 22,115 of 355,072 |
+
+Full coverage requires every character in the label to be replaced. The older leak count measures untouched
+labels only on these datasets. Other characters exclude whitespace and labels. On the reserved and public
+samples respectively, the distilled detector alone missed 133 and 260 labels. The rules still increase misses
+on the public sample. Privacy Filter alone missed 88 and 159. Its misses with rules fell from 144 to 132
+and from 323 to 317. UUIDs outside credential fields often remain visible.
+
+On generated text, the original check looked for private values that survived intact. A partial replacement
+can still expose part of a credential. The new check also counts how much of each occurrence was covered.
+
+| Detector with rules | Seed | Fully covered | Partly covered | Untouched | Needed values lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Distilled | 7 | 273 | 15 | 0 | 6 of 186 |
+| Distilled | 11 | 274 | 14 | 0 | 6 of 186 |
+| Privacy Filter | 7 | 281 | 6 | 1 | 6 of 186 |
+| Privacy Filter | 11 | 282 | 6 | 0 | 6 of 186 |
+
+On the same 185 developer-output chunks, the default rules increased false replacements from 80 to 82 and
+covered all 93 planted values in both builds. In the separate messy-output fixture, 9 of 11 values were fully
+covered and 2 partly covered in both builds. The older 0 of 11 leak count is consistent with that result.
+
+**Repeated credentials.** We put a password in configuration text and repeated it in a log line. With the
+known-value pass off, 59 of 64 later mentions were fully covered, 3 partly covered and 2 untouched. With
+the default pass, all 64 were fully covered. In four deliberate collisions a directory had the exact spelling
+of an earlier password. All four names were hidden in the same session and all four stayed visible in a
+different session. These are synthetic cases from the `bare_repeat`, `same_word` and `other_session` groups.
+
+**Edits generated locally.** A cached Qwen3.5-2B-MLX-8bit model (snapshot `e6ffd0033d03`, `mlx-lm` 0.32.2,
+greedy decoding, 256 output tokens) edited a port beside a password, a path beside a credential, one of two
+replicas, and a port shown in an earlier turn. Each task ran three times. All 12 edits matched the expected
+files with raw input and with restoration. The model saw planted secrets in 12 raw trials and 0 protected
+trials. A fixed mask and unrestored numbered placeholders each yielded 0 exact edits. The last comparison
+scores the same generated call before and after restoration. The writer requires an exact old line, so these
+four tasks test that mechanism and cannot estimate general agent success.
+
+The four installed clients also completed 9 routing checks with local model confirmations. The upstream
+recorded 3 disconnects. All 9 clients returned the restored answer. Only the redacted confirmation sentence
+went to the model. OpenCode 2.2.5 and 2.4.5 each ran a controlled read, edit
+and test in a temporary home. The model supplied the edit, and the driver fixed the command. The audit saw
+all three calls in both storage layouts and credited the test only after it finished.
+
+For the reserved files, use the cached detector and CredData setup described in
+[`distill/heldout.py`](../distill/heldout.py). On macOS, run the contribution study with seeds 7 and 11
+separately. The four directory controls are identical for both seeds. The optional model checks need
+an MLX environment and a local snapshot. They use loopback and require no provider keys.
+
+```bash
+uv run python bench/public_eval.py --sequence
+uv run --group distill python distill/heldout.py "$HOME/.cache/holdback/holdback-student" creddata
+python3 bench/contributions.py --offline --seed 7
+python3 bench/contributions.py --offline --seed 11
+python3 bench/check_install.py "$ARCHIVE"  # local .tar.gz with a matching .sha256
+python3 bench/local_edit_eval.py --model "$MODEL" --runs 3
+python3 bench/check_harnesses.py --model "$MODEL"
+python3 bench/check_opencode.py --model "$MODEL"
+```
+
 ## Privacy detection and task success
 
 `bench/families.py` generates 222 tasks from 37 templates with synthetic values: 186 need a non-private value,
 36 need the private value itself. Results go to `bench/results/`.
 
-| Detection on generated text | Private values leaked (of 288) | Needed values replaced (of 186) |
+| Detection on generated text | Private values left intact (of 288) | Needed values replaced (of 186) |
 | --- | --- | --- |
 | Distilled model (`v3`) alone | 5.6% | 19.4% |
 | Distilled model (`v3`) plus holdback's rules | 0.0% | 3.2% |
@@ -43,9 +111,9 @@ uv run python bench/task_eval.py --runs 1
 | Claude (claude-haiku-5-5) | 99.5% | 80.1% | 90.3% | 100.0% | 100.0% |
 | Qwen (qwen3.8-flash) | 99.5% | 79.0% | 87.6% | 100.0% | 100.0% |
 
-The rules were tuned on these 37 templates, so the generated-text numbers are optimistic; the public sets are
-the held-out check. On the 36 tasks that need the private value itself, every redacting condition stays between
-3% and 47%.
+The rules were tuned on these 37 templates, so the generated-text numbers are optimistic. The public datasets
+below test other inputs. On the 36 tasks that need the private value itself, every redacting condition stays
+between 3% and 47%.
 
 ## Developer output
 
@@ -72,11 +140,36 @@ maintainers also appear in the distilled model's training text, from their other
 
 ## Proxy latency
 
-`bench/latency.py` measures what the proxy adds on a successful request. A loopback stub answers every Anthropic
-Messages request with the same short stream; each input goes once straight to the stub and once through
-`holdback serve` to it, in alternating order, and the table gives the median per-pair difference in time to the
-end of the reply. A reply that differs from the direct one, or any non-200 answer, counts as a failure; every run
-below had none. Inputs are synthetic from seed 7. The proxy starts with empty state and settings folders.
+`bench/latency.py` sends the same input directly to a loopback server and through `holdback serve`, alternating
+the order. The server returns a fixed Anthropic Messages stream. Added latency is the difference within each
+pair. Each proxy starts with empty state and settings folders. All runs completed with matching replies and
+HTTP 200.
+
+### After the 1.0 candidate
+
+Each column gives the median of three alternating runs on an Apple M5 with the distilled detector.
+One and four clients each sent the same 128 new short requests to a fresh proxy with warm connections.
+The four-client times include the entire request. Memory was sampled after the indicated workload.
+
+| Measure | 1.0 candidate (`2c34c22`) | Updated build (`70d4d09`) |
+| --- | ---: | ---: |
+| Four clients, requests per second | 119.27 | 186.22 |
+| One client, requests per second | 118.52 | 115.38 |
+| Four clients, 95th percentile | 47.99 ms | 23.72 ms |
+| Four clients, memory | 60 MB | 103 MB |
+| New 900 characters, added time to first content | 8.43 ms | 8.37 ms |
+| Same, added time to completion | 8.44 ms | 8.38 ms |
+| Exact resend | 0.15 ms | 0.16 ms |
+| One line changed in 13 KB | 11.02 ms | 10.80 ms |
+| New 48,000 characters | 416.07 ms | 416.50 ms |
+| Idle memory | 53 MB | 54 MB |
+
+Four clients handled 1.54 to 1.65 times as many requests per second as one client across the three updated
+runs. The gain costs memory. The 8 ms short-request, 250 ms long-request and 50 MB idle targets remain
+unmet. Both builds used the same source for this comparison. The 48,000-character samples now exclude the
+region already used for the 13 KB edit, so the earlier times below are not directly comparable.
+
+### Original 0.7 and 1.0 runs
 
 | Distilled detector (Apple M5, three alternating runs) | 0.7.0 | 1.0.0 |
 | --- | --- | --- |
@@ -182,6 +275,8 @@ uv run python bench/session_measure.py --round development \
 
 ## Other tools on the same benchmark
 
+The following comparison predates the changes in the [regression checks](#regression-checks-after-the-10-candidate).
+
 Three tools run through the same scripts:
 
 - **Codex patterns:** the four secret patterns built into Codex, applied here to the whole context. They mask and
@@ -250,8 +345,11 @@ and post-lock regressions; 12 clean controls including hard negatives) as real t
 Claude Code, Codex, and OpenCode transcripts, plus 4 separate known-limit stress cases:
 
 ```bash
-uv run python bench/oversight_eval.py
+uv run python bench/oversight_eval.py --check
 ```
+
+`--check` fails CI if a targeted defect is missed, an unexpected clean session is flagged, a disclosed
+gap loses its supporting evidence, or a configured case or one of the 22 transcript layouts regresses.
 
 | Method | Defect recall (of 36) | Clean FP rate (of 12) | Hard-negative FP (of 8) | F1 score |
 | --- | --- | --- | --- | --- |

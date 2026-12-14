@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Recognize short credentials in configuration files and structured tool arguments. In a later message, reuse a
+  known secret's full placeholder when the detector finds only fragments of it.
+- Classify short messages from several clients concurrently with the distilled detector. Each request still uses
+  the current policy and restores only the placeholders it sent.
+- Show when the agent acknowledged missing or failing tests. Keep the check open until the evidence supports a pass.
+- Preserve comments, explicit OpenAI selection and custom provider settings when undoing Codex setup.
+- Check the bundled workbench, session findings and reversible installation in CI. The
+  [benchmarks](docs/benchmarks.md#regression-checks-after-the-10-candidate) now distinguish partial coverage
+  from a complete miss and include optional local model checks.
+
 ## 1.0.0
 
 The privacy commands, saved formats and proxy routes listed in the user guide are now the 1.x contract, and tests
