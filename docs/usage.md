@@ -413,12 +413,13 @@ Report a failure of the privacy guarantees privately. [Security reporting](../SE
   aggregate leak vs 8.7%, while non-concatenated names improved from 8.6% to 7.5%).
 - In an `authors` list the distilled model keeps a lone first name or a one-word handle: 2 of the 14 names in
   `bench/dev_eval.py --authors`.
-- On [CredData](https://github.com/Samsung/CredData), a set of secrets in source files, holdback misses 30%.
-  More than half of those are UUIDs, which holdback keeps because agents use them as identifiers.
-- A long input takes longest the first time it is sent: a 48,000-character source file adds about 0.43 seconds on an
-  Apple silicon Mac. Later requests reuse the result, a text that differs a little from an earlier one costs only
-  its changed parts (about 25 ms for a 13 KB file), and large inline base64 media payloads are skipped before the
-  detector runs (about 53 ms for a 100 KB data URI with an email beside it).
+- On the public [CredData](https://github.com/Samsung/CredData) sample, the default configuration missed
+  292 of 998 labeled credentials and only partly covered another 65. UUIDs outside credential fields often
+  stay visible. Use `holdback replace` for values you need to hide.
+- On an Apple M5 the proxy added about 0.42 seconds to the first send of 48,000 characters of source.
+  Reusing unchanged text brought a one-line edit in 13 KB down to 10.8 ms. The detector skips large inline
+  base64 media payloads. A 100 KB data URI with an email beside it added about 59 ms.
+  [Measurement conditions](benchmarks.md#proxy-latency)
 - Names of public figures are sometimes replaced.
 - Text-level redaction cannot see data that an agent encodes itself. In testing, one model printed a file with
   `od` to read a password around the redaction. The system line now forbids this, but holdback does not enforce

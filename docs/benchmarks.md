@@ -29,7 +29,8 @@ uv run python bench/task_eval.py --runs 1
 
 The comparison starts at [`2c34c22`](https://github.com/Daveyuwang/holdback/commit/2c34c22355dcb5eb07e166ef10438820359f8969).
 The new rules covered more credentials and also hid more surrounding text. These CredData samples have been
-examined before. They measure regressions on familiar data.
+examined before. They measure regressions on familiar data. The 1.0.0 release uses the code measured at
+[`70d4d09`](https://github.com/Daveyuwang/holdback/commit/70d4d09e550e809c575b8e33b752636ef5f1aa44).
 
 | Distilled detector with rules | Labels | Fully covered, before → after | Partly covered | Untouched | Other characters replaced |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -121,17 +122,17 @@ between 3% and 47%.
 developer output with nothing private in it (this repository's source, its lockfiles, the output of common
 commands), with made-up names, emails and keys planted at known places.
 
-| Developer output | False replacements per 100 KB | Planted values leaked |
+| Developer output | False replacements per 100 KB | Planted values untouched |
 | --- | --- | --- |
-| Held-out corpus, detector alone (`v3`) | 4 | 0 of 42 |
-| Held-out corpus, with holdback's rules (`v3`) | 2 | 0 of 42 |
+| Held-out corpus, detector alone (`v3`) | 6 | 0 of 42 |
+| Held-out corpus, with holdback's rules (`v3`) | 3 | 0 of 42 |
 | Messy daily-output fixture (`--messy`), detector alone (`v3`) | 0 | 0 of 11 |
 | Messy daily-output fixture (`--messy`), with holdback's rules (`v3`) | 0 | 0 of 11 |
 
-The rules were tuned on the first corpus. The held-out corpus is the source of three crates, an npm lockfile and
-other commands; the distilled model alone takes the npm lockfile's integrity hashes for secrets, and the rules
-keep them. With the Privacy Filter the rules leave 3 and 0 false replacements per 100 KB. Command output differs
-from machine to machine and from run to run, so these counts move by one or two.
+The rules were tuned on the first corpus. The held-out corpus includes three crates, an npm lockfile and
+output from other commands. With rules, the distilled detector fully covered all 42 planted values there.
+On the messy fixture it fully covered 9 and partly covered 2. With the Privacy Filter and rules, the two
+corpora had 2 and 0 false replacements per 100 KB. Command output varies by machine and run.
 
 On developer text that does name real people, `bench/dev_eval.py --authors` counts what holdback replaces in the
 `authors` lists of the nine crates that `bench/real_eval.py` uses: 12 of the 14 names and all 12 emails, against 8
@@ -151,7 +152,7 @@ Each column gives the median of three alternating runs on an Apple M5 with the d
 One and four clients each sent the same 128 new short requests to a fresh proxy with warm connections.
 The four-client times include the entire request. Memory was sampled after the indicated workload.
 
-| Measure | 1.0 candidate (`2c34c22`) | Updated build (`70d4d09`) |
+| Measure | 1.0 candidate (`2c34c22`) | 1.0.0 (`70d4d09`) |
 | --- | ---: | ---: |
 | Four clients, requests per second | 119.27 | 186.22 |
 | One client, requests per second | 118.52 | 115.38 |
@@ -162,6 +163,7 @@ The four-client times include the entire request. Memory was sampled after the i
 | Exact resend | 0.15 ms | 0.16 ms |
 | One line changed in 13 KB | 11.02 ms | 10.80 ms |
 | New 48,000 characters | 416.07 ms | 416.50 ms |
+| 100 KB inline base64 data URI with an email | 62.67 ms | 58.50 ms |
 | Idle memory | 53 MB | 54 MB |
 
 Four clients handled 1.54 to 1.65 times as many requests per second as one client across the three updated
@@ -169,9 +171,9 @@ runs. The gain costs memory. The 8 ms short-request, 250 ms long-request and 50 
 unmet. Both builds used the same source for this comparison. The 48,000-character samples now exclude the
 region already used for the 13 KB edit, so the earlier times below are not directly comparable.
 
-### Original 0.7 and 1.0 runs
+### Earlier comparison with the 1.0 candidate
 
-| Distilled detector (Apple M5, three alternating runs) | 0.7.0 | 1.0.0 |
+| Distilled detector (Apple M5, three alternating runs) | 0.7.0 | 1.0 candidate |
 | --- | --- | --- |
 | Start until the status page answers | 44-48 ms | 44-46 ms |
 | First request after start | 26.4 ms | 15.5 ms |
@@ -185,7 +187,7 @@ region already used for the 13 KB edit, so the earlier times below are not direc
 | Slowest request with four clients | 90 ms | 54 ms |
 | Memory, idle and after the workload | 50 and 127 MB | 51-53 and 126-127 MB |
 
-The 1.0.0 gains come from running the attention heads in parallel, reusing repeated windows, computing the text
+The candidate's gains came from running the attention heads in parallel, reusing repeated windows, computing the text
 rules beside detection, and keeping short calls on the performance cores. Logits stay bitwise identical, and the
 spans and rewritten bytes match 0.7.0. Three targets were missed: a new 48,000-character input still costs 374 ms
 against a 250 ms goal, because its matrix products alone take about 250 ms at about 1.4 TFLOPS; four clients reach
@@ -193,7 +195,7 @@ only 1.03 times the sequential throughput, because the matrix unit is already sa
 is shared; idle memory is 1 to 3 MB above 0.7.0's. The data URI row comes from a fourth run of each build, added after the
 other three, and moves by a few ms from run to run.
 
-With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 adds 96 ms to a new 900-character request (0.7.0: 102 ms), 85 ms
+With `HOLDBACK_DETECTOR=privacy-filter`, the candidate adds 96 ms to a new 900-character request (0.7.0: 102 ms), 85 ms
 to a one-line edit (97 ms), 2.7 s to 48,000 characters (2.8 s) and 57 ms to the data URI (76 ms), and serves
 about 10 requests per second.
 

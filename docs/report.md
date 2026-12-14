@@ -1,7 +1,8 @@
 # holdback: reversible, structure-aware redaction for coding agents
 
 Technical report for holdback 0.6 outbound privacy redaction (companion to [report-oversight.md](report-oversight.md)
-for inbound oversight). Every number comes from a script in this repository; section 6 lists them.
+for inbound oversight). Section 6 lists the evaluation scripts. The tables below preserve the original study.
+For the results of the updated credential rules, see the [1.0.0 regression checks](benchmarks.md#regression-checks-after-the-10-candidate).
 
 ## Summary
 
@@ -121,8 +122,9 @@ held-out checks.
 | Claude (claude-haiku-5-5) | 99.5% | 80.1% | 90.3% | 100.0% | 100.0% |
 | Qwen (qwen3.8-flash) | 99.5% | 79.0% | 87.6% | 100.0% | 100.0% |
 
-On the same tasks holdback replaces 3.2% of the needed values and leaks none of the 288 private values. A model
-writes the placeholder it was given, and holdback puts the real value back.
+In the original generated benchmark, holdback replaced 3.2% of the needed values. None of the 288 private
+values remained intact. That check counts a partial replacement as a success. The 1.0.0 check also reports
+partial replacements separately, with 15 on seed 7 and 14 on seed 11.
 
 **Detection on public data.** Leaked labeled values, then false-positive characters, on 400 rows per set:
 
@@ -160,13 +162,11 @@ non-Rust tasks (`bench/real_eval.py --wide`: Python and TypeScript repos with 18
 inline base64 previews), Haiku 5.5 passes 4 of 4 with hook mode on and off, with 0 planted secrets sent and 0 of 4
 saved values wrong.
 
-**Cost.** Measured in 1.0.0 against direct sends to the same loopback stub (`bench/latency.py`, Apple M5), the
-proxy answers about 0.045 seconds after it starts, idles at about 52 MB, and adds 7.8 ms to a new request of about
-900 characters, 0.37 seconds to a new input of 48,000 characters (against 96 ms and 2.7 seconds with the Privacy
-Filter), and about 55 ms to a 100 KB inline base64 data URI with an email beside it (skipped before the detector
-runs). A text that differs a little from an earlier one, such as a file after an edit, costs only its changed
-windows: 10.6 ms for a one-line edit in 13 KB. The [benchmarks](benchmarks.md#proxy-latency) compare these with
-0.7.0.
+**Cost in 1.0.0.** On an Apple M5, the proxy with the distilled detector was ready in 55 ms and used 54 MB
+at idle. Compared with direct requests to a loopback server, it added a median 8.38 ms to a new 900-character
+request, 10.8 ms after a one-line edit in 13 KB, and 416.5 ms for 48,000 new characters. Four clients handled
+186 requests per second. See the [latency measurements](benchmarks.md#proxy-latency) for memory use, test
+conditions and results from the earlier candidate.
 
 ## 5. Where holdback loses
 
@@ -179,8 +179,9 @@ windows: 10.6 ms for a one-line edit in 13 KB. The [benchmarks](benchmarks.md#pr
   `PII Bench ZH` FP to 19.0% (0.0% leaked). On zero-separator back-to-back name rosters in MSRA, sharper token
   boundaries miss more adjacent names than `v2` (14.1% aggregate leak vs 8.7%, while non-concatenated names improved
   from 8.6% to 7.5%).
-- **Secrets in code.** On CredData it misses 30.3% (held-out CredData: 20.8% / 3.9% FP). More than half of the misses
-  are UUIDs, which holdback keeps by policy because agents use them as identifiers.
+- **Secrets in code.** The original study found 30.3% of CredData credentials untouched. In 1.0.0, the
+  default configuration left 292 of 998 untouched and partly covered 65. UUIDs outside credential fields often
+  remain visible because agents use them as identifiers.
 - **Tasks that need the value.** A model cannot reason about a value it never sees: on 36 tasks such as counting
   `.edu` addresses, every redacting condition stays between 3% and 47%.
 - **Names in author lists.** The distilled model keeps a lone first name or a one-word handle in a `Cargo.toml`

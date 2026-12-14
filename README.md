@@ -59,11 +59,11 @@ For a terminal review, run `holdback audit`. You can also supply coverage, regis
 
 | Check | Recorded result |
 | --- | --- |
-| Privacy on developer output | On the held-out corpus, `student-v3` with rules leaked 0 of 42 planted values and made 2 false replacements per 100 KB. |
-| Credentials in source code | The same configuration missed 30.3% of labeled credentials on the public CredData sample and 20.8% on the separate held-out sample. |
+| Privacy on developer output | On the held-out corpus, `student-v3` with rules fully covered all 42 planted values and made 3 false replacements per 100 KB. |
+| Credentials in source code | On the public CredData sample, the same configuration fully covered 641 of 998 credentials, partly covered 65 and missed 292. On a separate sample it missed 129 of 713. |
 | Wrongly saved values in real sessions | In a shortened held-out run, 97/115 judged non-planted values were saved in error in proxy mode and 15/24 in hook mode. Both modes fell short of the 200-value acceptance sample. |
 | Session review | On 48 synthetic sessions, holdback flagged all 36 defective runs and raised alerts on 3 of 12 clean controls. OpenCode sessions stored in its split tables now read in full; 22 synthetic layout cases match. |
-| Local cost | On an Apple M5, the proxy adds 7.8 ms to a new 900-character request and 10.6 ms after a one-line edit in a 13 KB file (0.7.0: 12.8 and 23.4 ms), measured against direct sends to the same local stub. |
+| Local cost | On an Apple M5, the proxy added a median 8.38 ms to a new 900-character request and 10.8 ms after a one-line edit in a 13 KB file, compared with direct requests to the same local server. |
 
 [Benchmark tables and commands](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Oversight report and real-session audit](docs/report-oversight.md)
 
