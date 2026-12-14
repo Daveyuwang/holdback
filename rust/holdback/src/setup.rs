@@ -542,49 +542,33 @@ fn insert_toml_top_level(text: &str, line: &str) -> String {
     }
 }
 
-/// Replace a top-level `key = ...` line before the first `[table]` header.
-fn replace_toml_top_level(text: &str, key: &str, replacement: &str) -> Option<String> {
+// A missing model_provider and an explicit "openai" route behave alike in Codex. Record
+// that distinction on the line we change so undo can restore the user's original setting.
+const RESTORE_OPENAI: &str = " # holdback: restore openai";
+
+/// Change a simple quoted value in place. Preserve spacing, quoting and user comments.
+/// Complex TOML forms are left for a manual edit instead of guessing at their boundaries.
+fn replace_toml_string(text: &str, key: &str, old: &str, new: &str, marker: &str) -> Option<String> {
     let mut offset = 0;
-    for ln in text.split_inclusive('\n') {
-        let trimmed = ln.trim_start();
-        if trimmed.starts_with('[') {
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && offset > 0 {
             break;
         }
-        if !trimmed.starts_with('#')
-            && let Some((lhs, _)) = trimmed.split_once('=')
-            && lhs.trim() == key
-        {
-            let mut out = String::with_capacity(text.len() + replacement.len());
-            out.push_str(&text[..offset]);
-            out.push_str(replacement);
-            out.push('\n');
-            out.push_str(&text[offset + ln.len()..]);
-            return Some(out);
+        if let Some((lhs, rhs)) = line.split_once('=') && lhs.trim() == key {
+            let value = rhs.trim_start();
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let start = offset + line.len() - value.len();
+            let tail = value.strip_prefix(&format!("{quote}{old}{quote}"))?;
+            if !tail.trim().is_empty() && !tail.trim_start().starts_with('#') {
+                return None;
+            }
+            let end = offset + line.len() - tail.len();
+            return Some(format!("{}{quote}{new}{quote}{marker}{}", &text[..start], &text[end..]));
         }
-        offset += ln.len();
+        offset += line.len();
     }
     None
-}
-
-fn replace_toml_section_key(section: &str, key: &str, replacement: &str) -> Option<String> {
-    let mut out = String::with_capacity(section.len() + replacement.len());
-    let mut replaced = false;
-    for ln in section.split_inclusive('\n') {
-        let trimmed = ln.trim_start();
-        if !replaced
-            && !trimmed.starts_with('#')
-            && !trimmed.starts_with('[')
-            && let Some((lhs, _)) = trimmed.split_once('=')
-            && lhs.trim() == key
-        {
-            out.push_str(replacement);
-            out.push('\n');
-            replaced = true;
-        } else {
-            out.push_str(ln);
-        }
-    }
-    replaced.then_some(out)
 }
 
 fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
@@ -593,9 +577,9 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     let text = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
     let parsed: toml::Table = match toml::from_str(&text) {
         Ok(t) => t,
-        Err(e) => {
+        Err(_) => {
             p.status = "manual".into();
-            p.notes.push(format!("{} is not valid TOML ({e}); configure [model_providers.holdback] by hand", path.display()));
+            p.notes.push(format!("{} is not valid TOML; configure [model_providers.holdback] by hand", path.display()));
             return Ok(p);
         }
     };
@@ -645,7 +629,7 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     match existing_provider {
         Some("holdback") => {}
         Some("openai") => {
-            if let Some(replaced) = replace_toml_top_level(&new_text, "model_provider", "model_provider = \"holdback\"") {
+            if let Some(replaced) = replace_toml_string(&new_text, "model_provider", "openai", "holdback", RESTORE_OPENAI) {
                 new_text = replaced;
                 dirty = true;
             } else {
@@ -672,7 +656,7 @@ fn init_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
                 p.notes.push(format!("update base_url to \"{expected_url}\" under [model_providers.holdback] in {}", path.display()));
                 return Ok(p);
             };
-            let Some(updated_sec) = replace_toml_section_key(&new_text[a..b], "base_url", &format!("base_url = \"{expected_url}\"")) else {
+            let Some(updated_sec) = replace_toml_string(&new_text[a..b], "base_url", cur_url, &expected_url, "") else {
                 p.status = "manual".into();
                 p.notes.push(format!("update base_url to \"{expected_url}\" under [model_providers.holdback] in {}", path.display()));
                 return Ok(p);
@@ -1124,6 +1108,12 @@ fn remove_toml_top_level(text: &str, key: &str) -> Option<String> {
             return None;
         }
         if !trimmed.starts_with('#') && trimmed.split_once('=').is_some_and(|(lhs, _)| lhs.trim() == key) {
+            if let Some((before, after)) = ln.split_once(RESTORE_OPENAI)
+                && (before.ends_with("\"holdback\"") || before.ends_with("'holdback'"))
+            {
+                let line = replace_toml_string(&format!("{before}{after}"), key, "holdback", "openai", "")?;
+                return Some(format!("{}{line}{}", &text[..offset], &text[offset + ln.len()..]));
+            }
             let mut end = offset + ln.len();
             if offset > 0
                 && let Some(next) = lines.peek()
@@ -1131,17 +1121,28 @@ fn remove_toml_top_level(text: &str, key: &str) -> Option<String> {
             {
                 end += next.len();
             }
-            return Some(format!("{}{}", &text[..offset], &text[end..]));
+            let comment = ln.find('#').map_or("", |i| &ln[i..]);
+            return Some(format!("{}{comment}{}", &text[..offset], &text[end..]));
         }
         offset += ln.len();
     }
     None
 }
 
-/// Remove `text[a..b]` and the blank line before it, which `init_codex` writes ahead of the table it appends.
+/// The table's byte span includes comments up to the next header, even comments added
+/// later for a different section. Preserve those when removing the generated fields.
 fn remove_toml_span(text: &str, a: usize, b: usize) -> String {
     let start = if text[..a].ends_with("\n\n") { a - 1 } else { a };
-    format!("{}{}", &text[..start], &text[b..])
+    let mut out = text[..start].to_string();
+    for line in text[a..b].split_inclusive('\n') {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            out.push_str(line);
+        } else if let Some(comment) = line.find('#') {
+            out.push_str(&line[comment..]);
+        }
+    }
+    out.push_str(&text[b..]);
+    out
 }
 
 /// Take out what `init_codex` adds: `model_provider = "holdback"` and `[model_providers.holdback]`.
@@ -1162,7 +1163,20 @@ fn undo_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
         return Ok(p);
     }
     let mut new_text = text.clone();
-    if hb.is_some() {
+    // Extra provider options belong to the user. Disconnect the route but retain the
+    // customized table so undo cannot discard settings or nested tables it did not add.
+    let custom = hb.is_some_and(|value| value.as_table().is_none_or(|table| {
+        table.iter().any(|(k, v)| match k.as_str() {
+            "name" => v.as_str() != Some("holdback"),
+            "base_url" => v.as_str().is_none(),
+            "env_key" => v.as_str() != Some(CODEX_KEY_ENV),
+            "wire_api" => v.as_str() != Some("responses"),
+            _ => true,
+        })
+    }));
+    if custom {
+        p.notes.push("kept [model_providers.holdback] because it contains custom settings".into());
+    } else if hb.is_some() {
         let Some((a, b)) = toml_section_span(&new_text, "[model_providers.holdback]") else {
             return Ok(p.manual(routed, by_hand));
         };
@@ -1179,7 +1193,7 @@ fn undo_codex(env: &Env, port: u16, dry_run: bool) -> Result<HarnessPlan> {
     }
     let clean = toml::from_str::<toml::Table>(&new_text).is_ok_and(|t| {
         t.get("model_provider").and_then(toml::Value::as_str) != Some("holdback")
-            && t.get("model_providers").and_then(toml::Value::as_table).is_none_or(|m| !m.contains_key("holdback"))
+            && t.get("model_providers").and_then(toml::Value::as_table).and_then(|m| m.get("holdback")) == hb.filter(|_| custom)
     });
     if !clean {
         return Ok(p.manual(routed, by_hand));
@@ -2387,6 +2401,14 @@ mod tests {
         let p_inline = init_codex(&env, 18787, false).unwrap();
         assert_eq!(p_inline.status, "manual");
 
+        // TOML diagnostics can include the entire offending line, even in a dry run.
+        let invalid = "api_key = 'synthetic-invalid-setting\n";
+        std::fs::write(env.codex_dir.join("config.toml"), invalid).unwrap();
+        let plan = init_codex(&env, 18787, true).unwrap();
+        assert_eq!(plan.status, "manual");
+        assert!(!plan.to_json(true).to_string().contains("synthetic-invalid-setting"));
+        assert_eq!(std::fs::read_to_string(env.codex_dir.join("config.toml")).unwrap(), invalid);
+
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -2547,6 +2569,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "model_provider = \"bailian\"\n");
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn codex_undo_preserves_explicit_defaults_and_later_edits() {
+        let (root, mut env) = temp_env("codex-later-edits");
+        env.set_vars.insert(CODEX_KEY_ENV.into());
+        std::fs::create_dir_all(&env.codex_dir).unwrap();
+        let path = env.codex_dir.join("config.toml");
+        let original = "model_provider  = 'openai'  # my default\nmodel = \"fixture\"\n";
+        std::fs::write(&path, original).unwrap();
+        init_codex(&env, 18787, false).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap().replace("/openai/v1\"\n", "/openai/v1\"  # keep this\n");
+        let extra = "# comment for the next table\n[mcp_servers.demo]\ncommand = 'fixture'\n";
+        text.push_str(extra);
+        std::fs::write(&path, text).unwrap();
+        init_codex(&env, 18788, false).unwrap();
+        assert_eq!(undo_codex(&env, 18788, false).unwrap().status, "removed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{original}# keep this\n{extra}"));
+
+        init_codex(&env, 18787, false).unwrap();
+        let edited = std::fs::read_to_string(&path).unwrap()
+            + "request_max_retries = 3\n[model_providers.holdback.http_headers]\nX-Test = 'fixture'\n";
+        std::fs::write(&path, &edited).unwrap();
+        undo_codex(&env, 18787, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "removed");
+        let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["model_provider"].as_str(), Some("openai"));
+        assert_eq!(parsed["model_providers"]["holdback"]["request_max_retries"].as_integer(), Some(3));
+        assert_eq!(parsed["model_providers"]["holdback"]["http_headers"]["X-Test"].as_str(), Some("fixture"));
+        assert_eq!(undo_codex(&env, 18787, false).unwrap().status, "off");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
