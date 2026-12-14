@@ -20,7 +20,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tiktoken-rs = "0.12.1"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1.54.1", features = ["full"] }
-toml = "0.8"
+toml = "1.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
