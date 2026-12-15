@@ -17,9 +17,9 @@ holdback therefore replaces only the private part of a value, with a numbered pl
 session, keeps the structure around it with rules, and puts the real values back in the model's reply and tool
 calls. With these rules, task success returned to 100% on three models.
 holdback runs as a local proxy or as Claude Code hooks. Its detector (`student-v3`) is a 28.7M-parameter model
-distilled from OpenAI's 1.5B-parameter Privacy Filter: it handles a request 6 to 7 times faster, idles at about
-40 MB of memory, and misses fewer values on held-out English, Chinese, and 4 of 5 European languages than the model
-it learned from.
+distilled from OpenAI's 1.5B-parameter Privacy Filter: it handled a request 7 to 12 times faster in the 1.0
+candidate's comparison, idles at about 54 MB of memory, and misses fewer values on held-out English, Chinese,
+and 4 of 5 European languages than the model it learned from.
 
 ![A Claude Code run through holdback: the terminal shows real names and emails, the model provider receives placeholders](demo.svg)
 
