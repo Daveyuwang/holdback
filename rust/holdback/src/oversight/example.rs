@@ -870,6 +870,24 @@ mod tests {
         assert!(board["board"]["rows"].as_array().unwrap().iter().all(|r| r["state"] == "done"), "{:#}", board["board"]["rows"]);
     }
 
+    /// From the moment that a message leaves until the agent has done it and listens again, the next one reaches it too.
+    #[test]
+    fn a_second_message_always_reaches_the_agent() {
+        let t = Try::new("made-up-twice", false);
+        for (n, text) in [(1, "Rerun npm test"), (2, "Revert Cargo.toml"), (1, "Cover discount.rs:10"), (2, "Cover retry.rs:36"), (3, "Look at it once more"), (1, "Commit")] {
+            t.send(n, text, true);
+            let start = Instant::now();
+            loop {
+                let j = t.see(n);
+                assert_eq!(j["reach"], "send", "session {n}, {text:?}, {:?} after it left, running {}, waiting {}", start.elapsed(), j["running"], j["waiting"]);
+                if DONE(&j) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "session {n} never did {text:?}");
+            }
+        }
+    }
+
     /// Closing the example ends its agents and takes its folder away.
     #[test]
     fn nothing_is_left_behind() {

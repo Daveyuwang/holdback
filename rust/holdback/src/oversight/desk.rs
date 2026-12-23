@@ -2,7 +2,7 @@
 use crate::oversight::config::{OversightConfig, Track};
 use crate::oversight::git::{Commit, RepoContext};
 use crate::oversight::guard::Guard;
-use crate::oversight::mail::{Mailbox, now_ms};
+use crate::oversight::mail::{Mailbox, Post, now_ms};
 use crate::oversight::open::{self, Later, request};
 use crate::oversight::picture::{Shown, View};
 use crate::oversight::trace::{self, SessionInfo, SessionTrace};
@@ -18,6 +18,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 /// A message that woke an agent shows up in its record within this many seconds, or it was lost.
 const ARRIVES: u64 = 25;
+/// When a turn ends, the hook that waits for messages needs a moment to start.
+const SETTLES: u64 = 4;
 /// Settings of a session that nobody opened for this long are dropped.
 const KEEPS: u64 = 60 * 86_400;
 const LONGEST: usize = 20_000;
@@ -181,45 +183,42 @@ impl Desk {
         later
     }
 
-    /// A session judged on the code as it is now. Judged anew only when something it rests on changed.
-    fn view(&self, s: &SessionInfo, trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], commits: &[Commit]) -> Arc<View> {
-        let mail = Mailbox::of(&self.state, &s.path.to_string_lossy());
-        let (sent, now) = (mail.sent(), now_ms() / 1000);
+    /// A session judged on the code as it is now, and whether a message reaches its agent. Judged anew only when
+    /// something it rests on changed.
+    fn view(&self, s: &SessionInfo, trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], commits: &[Commit]) -> (Arc<View>, bool) {
+        let (Post { ear, hooked, sent }, now) = (Mailbox::of(&self.state, &s.path.to_string_lossy()).look(), now_ms() / 1000);
         let later = Self::later(repo, &trace, &s.path, all, commits);
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
         let running = super::picture::is_running(&trace.marks, touched, now, &sent);
+        let reach = match s.harness {
+            "claude" => ear || (hooked && (running || now.saturating_sub(touched) < SETTLES)),
+            "codex" => self.codex().is_some(),
+            _ => false,
+        };
         let files: Vec<Stamp> = trace.turns.iter().flat_map(|t| &t.edits).map(|e| e.path.as_str()).collect::<HashSet<_>>().into_iter().filter_map(|p| repo.repo_relative(p)).collect::<std::collections::BTreeSet<_>>().iter().map(|r| stamp(&repo.root.join(r))).collect();
         let reports: Vec<Stamp> = super::coverage::reports(repo, cfg, self.report.as_deref()).iter().map(|p| stamp(p)).collect();
         let key = hash((Arc::as_ptr(&trace) as usize, running, format!("{sent:?}"), later.passes.len(), later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b), files, reports, stamp(&super::steer::locks_path(repo)), repo.head()));
         if let Some((k, v)) = self.seen.lock().expect("lock").get(&s.path)
             && *k == key
         {
-            return v.clone();
+            return (v.clone(), reach);
         }
         let view = Arc::new(View::new(trace, repo, cfg, self.report.as_deref(), &later, sent, touched, now));
         self.seen.lock().expect("lock").insert(s.path.clone(), (key, view.clone()));
-        view
+        (view, reach)
     }
 
-    fn shown(&self, s: &SessionInfo, view: &View, kept: &Value) -> Shown {
+    fn shown(&self, s: &SessionInfo, view: &View, reach: bool, kept: &Value) -> Shown {
         let id = s.path.display().to_string();
         let mine = &kept["sessions"][&id];
         let mail = Mailbox::of(&self.state, &id);
         Shown {
             title: if s.title.is_empty() { s.label.clone() } else { s.title.clone() },
             off: mine["off"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            reach: if self.reaches(s.harness, &mail, view.running) { "send" } else { "copy" },
+            reach: if reach { "send" } else { "copy" },
             seen: mine["seen"].as_u64(),
             tip: mail.tip(view.trace.marks.ended.unwrap_or(0)),
             id,
-        }
-    }
-
-    fn reaches(&self, harness: &str, mail: &Mailbox, running: bool) -> bool {
-        match harness {
-            "claude" => mail.listening() || (running && mail.hooked()),
-            "codex" => self.codex().is_some(),
-            _ => false,
         }
     }
 
@@ -242,11 +241,11 @@ impl Desk {
             .map(|(s, t)| {
                 // A session may have run in a worktree or a repository inside this one.
                 let other = Some(self.repo_of(t)).filter(|r| r.root != repo.root);
-                let v = match &other {
+                let (v, reach) = match &other {
                     Some(r) => self.view(s, t.clone(), r, &self.config(&r.root), &[], &t.marks.ended.map(|at| r.commits_since(at)).unwrap_or_default()),
                     None => self.view(s, t.clone(), &repo, &cfg, &all, &commits),
                 };
-                let shown = self.shown(s, &v, &kept);
+                let shown = self.shown(s, &v, reach, &kept);
                 json!({
                     "id": shown.id, "harness": s.harness, "who": open::who(s.harness), "title": shown.title,
                     "at": v.trace.marks.ended.unwrap_or(s.modified_unix), "running": v.running, "long": v.long, "asking": v.trace.marks.asking,
@@ -258,7 +257,7 @@ impl Desk {
     }
 
     /// Everything about one session: how it is listed, what it shows, and its repository.
-    fn one(&self, id: &str) -> Result<(SessionInfo, Arc<View>, RepoContext)> {
+    fn one(&self, id: &str) -> Result<(SessionInfo, (Arc<View>, bool), RepoContext)> {
         let path = self.allowed(id)?;
         let first = self.parse(&path, &OversightConfig::default())?;
         let repo = self.repo_of(&first);
@@ -274,11 +273,11 @@ impl Desk {
 
     /// One session for the page. `far` asks for the board or for the steps, `part` for one block of the board.
     pub fn session(&self, id: &str, far: Option<bool>, part: Option<usize>) -> Result<Value> {
-        let (s, view, repo) = self.one(id)?;
+        let (s, (view, reach), repo) = self.one(id)?;
         if let Some(k) = part {
             return view.part(k).context("no such block");
         }
-        let shown = self.shown(&s, &view, &self.saved());
+        let shown = self.shown(&s, &view, reach, &self.saved());
         let mut out = view.json(&shown, far);
         let mail = Mailbox::of(&self.state, id);
         let now = now_ms() / 1000;
@@ -323,7 +322,7 @@ impl Desk {
     }
 
     pub fn file(&self, id: &str, rel: &str) -> Result<Value> {
-        let (_, view, _) = self.one(id)?;
+        let (_, (view, _), _) = self.one(id)?;
         if !view.tree.rows.contains_key(rel) && !view.log.files.iter().any(|f| f == rel) {
             bail!("not a file of this session");
         }
@@ -339,9 +338,9 @@ impl Desk {
         if !crate::precision::high_confidence_secrets(text).is_empty() {
             return Ok(Err(Unsent::Secret));
         }
-        let (s, view, _) = self.one(id)?;
+        let (s, (view, reach), _) = self.one(id)?;
         let mail = Mailbox::of(&self.state, id);
-        if !self.reaches(s.harness, &mail, view.running) {
+        if !reach {
             return Ok(Err(Unsent::Away));
         }
         if s.harness == "codex" {
@@ -354,7 +353,7 @@ impl Desk {
 
     /// Asks a working agent to stop after its current step.
     pub fn stop(&self, id: &str) -> Result<std::result::Result<String, Unsent>> {
-        let (s, view, _) = self.one(id)?;
+        let (s, (view, _), _) = self.one(id)?;
         let mail = Mailbox::of(&self.state, id);
         if s.harness != "claude" || !view.running || !mail.hooked() {
             return Ok(Err(Unsent::Away));
@@ -412,7 +411,7 @@ impl Desk {
 
     /// Records whether a command runs the tests, for this repository and everyone who works in it.
     pub fn answer(&self, id: &str, command: &str, test: bool) -> Result<()> {
-        let (_, view, repo) = self.one(id)?;
+        let (_, (view, _), repo) = self.one(id)?;
         // Only a command that the page asked about.
         if !view.items.iter().any(|i| i.kind == "ask" && i.name.en == command) {
             bail!("nobody asked about this command");
@@ -473,7 +472,7 @@ impl Desk {
 
     /// The values that a followed number had in the newest session.
     pub fn values_of(&self, label: &str) -> Result<Vec<f64>> {
-        let (_, view, _) = self.one(&self.newest()?)?;
+        let (_, (view, _), _) = self.one(&self.newest()?)?;
         let n = self.tracked().iter().position(|t| t.label == label).context("no such number")?;
         Ok(view.trace.turns.iter().flat_map(|t| &t.numbers).filter(|v| v.1 == n).map(|v| v.2).collect())
     }
@@ -481,8 +480,8 @@ impl Desk {
     /// What is open in the newest session, for a terminal or a script.
     pub fn next(&self) -> Result<Value> {
         let id = self.newest()?;
-        let (s, view, _) = self.one(&id)?;
-        let shown = self.shown(&s, &view, &self.saved());
+        let (s, (view, reach), _) = self.one(&id)?;
+        let shown = self.shown(&s, &view, reach, &self.saved());
         let zh = open::is_chinese(&view.trace);
         let left: Vec<open::Item> = view.open(&shown.off).cloned().collect();
         let word = |t: &open::Text| if zh { t.zh.clone() } else { t.en.clone() };
@@ -515,7 +514,7 @@ impl Desk {
         let trace = Arc::new(trace);
         let later = Self::later(&repo, &trace, &path, &[], &commits);
         let view = View::new(trace, &repo, &cfg, self.report.as_deref(), &later, Vec::new(), 0, u64::MAX);
-        let shown = self.shown(&info(&path), &view, &self.saved());
+        let shown = self.shown(&info(&path), &view, false, &self.saved());
         let left: Vec<open::Item> = view.open(&shown.off).cloned().collect();
         let zh = open::is_chinese(&view.trace);
         let about = request(&left, zh);
@@ -816,7 +815,7 @@ mod tests {
         let c = Computer::new("desk-cache");
         let id = c.session("one", 9000, CLEAN);
         let desk = c.desk();
-        let view = || desk.one(&id).unwrap().1;
+        let view = || desk.one(&id).unwrap().1.0;
         let first = view();
         assert!(Arc::ptr_eq(&first, &view()));
         std::fs::create_dir_all(c.repo.join("src")).unwrap();

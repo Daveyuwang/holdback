@@ -28,7 +28,7 @@ pub fn is_running(marks: &Marks, touched: u64, now: u64, sent: &[Sent]) -> bool 
     let quiet = now.saturating_sub(touched);
     let ended = marks.ended.unwrap_or(0);
     // A message was taken, and the record does not show it yet.
-    let woken = sent.last().is_some_and(|s| s.woke && s.taken.is_some_and(|t| now.saturating_sub(t) < 45 && t + 1 >= ended && marks.wakes.last().and_then(|w| w.1).is_none_or(|w| w < t)));
+    let woken = sent.iter().rev().find(|s| s.woke).is_some_and(|s| s.taken.is_some_and(|t| now.saturating_sub(t) < 45 && t + 1 >= ended && marks.wakes.last().and_then(|w| w.1).is_none_or(|w| w < t)));
     !marks.asking && (woken || (marks.unfinished && quiet < if marks.waiting { 45 * 60 } else { 6 * 60 }))
 }
 

@@ -36,6 +36,15 @@ pub fn now_ms() -> u64 {
 #[derive(Debug, Clone)]
 pub struct Mailbox(PathBuf);
 
+/// A mailbox at one moment.
+pub struct Post {
+    /// The agent sits idle with its ear to it.
+    pub ear: bool,
+    /// The hooks run in this session, so that a working agent hears of a message after its next step.
+    pub hooked: bool,
+    pub sent: Vec<Sent>,
+}
+
 impl Mailbox {
     /// The mailbox of a session, by the path of its transcript or its id.
     pub fn of(state: &Path, session: &str) -> Self {
@@ -127,6 +136,13 @@ impl Mailbox {
     /// Records a message that reached the session another way.
     pub fn took(&self, text: &str, items: &[String], woke: bool) -> Result<String> {
         self.put(if woke { WOKE } else { TOLD }, text, items)
+    }
+
+    /// The ear is read first. A hook takes a message before it leaves its place, so where nobody listens any more, the
+    /// message that it took is here.
+    pub fn look(&self) -> Post {
+        let (ear, hooked) = (self.listening(), self.hooked());
+        Post { ear, hooked, sent: self.sent() }
     }
 
     fn wait_file(&self) -> PathBuf {
