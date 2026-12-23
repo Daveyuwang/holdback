@@ -394,6 +394,8 @@ coverage_paths = ["coverage/lcov.info"]
 
 It reads LCOV, coverage.py JSON, LLVM JSON and Go coverprofile files, and looks in the usual places when `coverage_paths` is not set. A report that is older than the code it describes is left out. `holdback watch` and `holdback audit` also take a file with `--coverage`.
 
+A subagent of Claude Code keeps a record of its own, which holdback does not read yet. Its edits and tests do not count.
+
 Lock a file once you have reviewed it. If an agent changes it later, it turns yellow. A lock does not prevent the change.
 
 ```bash

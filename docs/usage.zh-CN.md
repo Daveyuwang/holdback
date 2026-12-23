@@ -310,6 +310,8 @@ coverage_paths = ["coverage/lcov.info"]
 
 它能读 LCOV、coverage.py JSON、LLVM JSON 和 Go coverprofile 格式。没有写 `coverage_paths` 时，它会在常见位置查找。比代码更旧的报告不会使用。`holdback watch` 和 `holdback audit` 也可以用 `--coverage` 指定文件。
 
+Claude Code 的子 agent 有自己单独的记录，holdback 目前还不读，所以它们的改动和测试不计入。
+
 审过的文件可以锁定。之后如果 agent 改了它，它会变成黄色。锁定不会阻止改动。
 
 ```bash
