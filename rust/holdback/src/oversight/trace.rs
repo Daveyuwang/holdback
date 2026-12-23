@@ -2,14 +2,16 @@
 //! Reads native local JSONL transcripts without requiring proxy mode.
 use crate::oversight::checks::{CheckHit, Sep, classify_checks_in_cmd_with_custom, may_check, split_shell, strip_heredocs, tests_ran};
 use crate::oversight::config::OversightConfig;
+use crate::oversight::git::{Stamp, stamp};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -217,63 +219,293 @@ impl std::fmt::Display for UnreadableSession {
 
 impl std::error::Error for UnreadableSession {}
 
-/// The records of a JSONL transcript in order. A line that is not JSON is counted and yields null in its place,
-/// except a last line without its newline, which the agent may still be writing.
-struct JsonlRecords {
-    reader: BufReader<File>,
-    buf: Vec<u8>,
-    malformed: usize,
-    read_failed: bool,
+/// The fields of a record that are read, and those of theirs. The rest is skipped, which is most of a record: the
+/// clients keep copies of whole files in it.
+struct Fields(&'static [(&'static str, Option<&'static Fields>)]);
+
+static RECORD: Fields = Fields(&[
+    ("type", None),
+    ("timestamp", None),
+    ("cwd", None),
+    ("isSidechain", None),
+    ("isMeta", None),
+    ("operation", None),
+    ("content", None),
+    ("attachment", None),
+    ("message", Some(&Fields(&[("content", Some(&BLOCK)), ("stop_reason", None)]))),
+    ("toolUseResult", Some(&Fields(&[("backgroundTaskId", None)]))),
+    ("payload", Some(&PAYLOAD)),
+]);
+/// What Claude Code says or a tool answers. An answer holds blocks as well.
+static BLOCK: Fields = Fields(&[("type", None), ("text", None), ("id", None), ("name", None), ("input", None), ("tool_use_id", None), ("is_error", None), ("content", Some(&BLOCK))]);
+/// Codex puts everything in here.
+static PAYLOAD: Fields = Fields(&[
+    ("type", None),
+    ("cwd", None),
+    ("role", None),
+    ("name", None),
+    ("call_id", None),
+    ("input", None),
+    ("arguments", None),
+    ("action", None),
+    ("last_agent_message", None),
+    ("content", Some(&BLOCK)),
+    ("output", Some(&BLOCK)),
+]);
+
+impl Fields {
+    fn read(&'static self, text: &[u8]) -> serde_json::Result<Value> {
+        let mut from = serde_json::Deserializer::from_slice(text);
+        let record = self.deserialize(&mut from)?;
+        from.end().map(|()| record)
+    }
 }
 
-impl JsonlRecords {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(|e| {
-            let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
-            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", path.display()))
-        })?;
-        Ok(Self { reader: BufReader::new(file), buf: Vec::new(), malformed: 0, read_failed: false })
+impl<'de> DeserializeSeed<'de> for &'static Fields {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &'static Fields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a record")
     }
 
-    fn finish(self, evidence: &mut Evidence) {
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(v) = from.next_element_seed(self)? {
+            list.push(v);
+        }
+        Ok(list.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut read = serde_json::Map::new();
+        while let Some(field) = from.next_key_seed(Field(self))? {
+            let (name, v) = match field {
+                Some((name, Some(fields))) => (name, from.next_value_seed(*fields)?),
+                Some((name, None)) => (name, from.next_value()?),
+                None => {
+                    from.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            read.insert(name.to_string(), v);
+        }
+        Ok(read.into())
+    }
+}
+
+/// The name of a field, looked up among those that are read.
+struct Field(&'static Fields);
+
+impl<'de> DeserializeSeed<'de> for Field {
+    type Value = Option<&'static (&'static str, Option<&'static Fields>)>;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
+        from.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Field {
+    type Value = Option<&'static (&'static str, Option<&'static Fields>)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the name of a field")
+    }
+
+    fn visit_str<E>(self, name: &str) -> Result<Self::Value, E> {
+        Ok(self.0.0.iter().find(|(known, _)| *known == name))
+    }
+}
+
+/// A transcript is read in pieces of about this many bytes.
+const BATCH: u64 = 1 << 18;
+
+/// The records of a transcript from where its reader stands, a batch at a time.
+struct Batches {
+    reader: BufReader<File>,
+    line: Vec<u8>,
+    over: bool,
+}
+
+/// Some records, `null` for one that is not JSON, and how far they go.
+#[derive(Default)]
+struct Batch {
+    records: Vec<Value>,
+    bytes: u64,
+    tail: Vec<u8>,
+    malformed: usize,
+    failed: bool,
+}
+
+impl Iterator for Batches {
+    type Item = Batch;
+
+    fn next(&mut self) -> Option<Batch> {
+        let mut b = Batch::default();
+        while !self.over && b.bytes < BATCH {
+            self.line.clear();
+            let Ok(n) = self.reader.read_until(b'\n', &mut self.line) else {
+                (b.failed, self.over) = (true, true);
+                break;
+            };
+            self.over = n == 0;
+            match self.line.trim_ascii() {
+                [] => {}
+                text => match RECORD.read(text) {
+                    Ok(v) => b.records.push(v),
+                    Err(_) if self.line.ends_with(b"\n") => {
+                        b.malformed += 1;
+                        b.records.push(Value::Null);
+                    }
+                    // The agent is still writing its last line.
+                    Err(_) => {
+                        self.over = true;
+                        break;
+                    }
+                },
+            }
+            if n > 0 {
+                b.tail.clear();
+                b.tail.extend_from_slice(&self.line[n.saturating_sub(4096)..]);
+            }
+            b.bytes += n as u64;
+        }
+        (b.bytes > 0 || b.failed).then_some(b)
+    }
+}
+
+/// A JSONL transcript as far as it was read. An agent writes on at the end of its record, so the next look reads only
+/// what came since.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    path: PathBuf,
+    /// The file that was read, up to which byte, and the last bytes before that.
+    file: u64,
+    at: u64,
+    tail: Vec<u8>,
+    malformed: usize,
+    read_failed: bool,
+    so_far: SoFar,
+}
+
+#[derive(Debug, Clone)]
+enum SoFar {
+    Claude(Box<Claude>),
+    Codex(Box<Codex>),
+}
+
+impl Reading {
+    /// Reads the transcript at `path`. OpenCode keeps no transcript.
+    pub fn of(path: &Path, cfg: &OversightConfig) -> Result<Option<Self>> {
+        let so_far = match harness_of(path) {
+            "claude" => SoFar::Claude(Box::new(Claude { stopped: true, ..Claude::default() })),
+            "codex" => SoFar::Codex(Box::default()),
+            _ => return Ok(None),
+        };
+        let mut new = Self { path: path.to_path_buf(), file: 0, at: 0, tail: Vec::new(), malformed: 0, read_failed: false, so_far };
+        new.go_on(cfg)?;
+        Ok(Some(new))
+    }
+
+    /// Reads what was written since. False when this is not the file that was read before.
+    pub fn go_on(&mut self, cfg: &OversightConfig) -> Result<bool> {
+        let mut file = File::open(&self.path).map_err(|e| {
+            let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
+            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", self.path.display()))
+        })?;
+        let id = file.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m));
+        if self.at > 0 {
+            let mut tail = vec![0; self.tail.len()];
+            let same = id == self.file && file.seek(SeekFrom::Start(self.at - tail.len() as u64)).is_ok() && file.read_exact(&mut tail).is_ok();
+            if !same || tail != self.tail {
+                return Ok(false);
+            }
+        }
+        (self.file, self.read_failed) = (id, false);
+        let ahead = file.metadata().map_or(0, |m| m.len().saturating_sub(self.at));
+        let rows = Batches { reader: BufReader::with_capacity(1 << 18, file), line: Vec::new(), over: false };
+        if ahead < 16 * BATCH {
+            rows.for_each(|b| self.take(b, cfg));
+        } else {
+            // One thread reads a long record while this one makes sense of it, which halves the wait.
+            std::thread::scope(|s| {
+                let (give, get) = std::sync::mpsc::sync_channel(1);
+                s.spawn(move || rows.map(|b| give.send(b)).all(|sent| sent.is_ok()));
+                get.iter().for_each(|b| self.take(b, cfg));
+            });
+        }
+        Ok(true)
+    }
+
+    fn take(&mut self, b: Batch, cfg: &OversightConfig) {
+        for v in &b.records {
+            match &mut self.so_far {
+                SoFar::Claude(s) => s.read(v, cfg),
+                SoFar::Codex(s) => s.read(v, cfg),
+            }
+        }
+        self.at += b.bytes;
+        self.tail = b.tail;
+        self.malformed += b.malformed;
+        self.read_failed |= b.failed;
+    }
+
+    /// What the record says so far.
+    pub fn trace(&self, cfg: &OversightConfig) -> SessionTrace {
+        self.clone().done(cfg)
+    }
+
+    pub fn done(self, cfg: &OversightConfig) -> SessionTrace {
+        let (harness, cwd, turns, marks) = match self.so_far {
+            SoFar::Claude(mut s) => {
+                s.end();
+                ("claude", s.cwd, s.turns, s.marks)
+            }
+            SoFar::Codex(mut s) => {
+                s.end(cfg);
+                ("codex", s.cwd, s.turns, s.marks)
+            }
+        };
+        let mut evidence = Evidence::default();
         if self.malformed > 0 {
             evidence.flag("malformed_record", format!("{} transcript line(s) are not valid JSON", self.malformed));
         }
         if self.read_failed {
             evidence.flag("read_error", "reading the transcript stopped with an I/O error".into());
         }
-    }
-}
-
-impl Iterator for JsonlRecords {
-    type Item = Value;
-
-    fn next(&mut self) -> Option<Value> {
-        loop {
-            self.buf.clear();
-            match self.reader.read_until(b'\n', &mut self.buf) {
-                Ok(0) => return None,
-                Ok(_) => {
-                    let ended = self.buf.ends_with(b"\n");
-                    let line = self.buf.trim_ascii();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_slice::<Value>(line) {
-                        Ok(v) => return Some(v),
-                        Err(_) if ended => {
-                            self.malformed += 1;
-                            return Some(Value::Null);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                Err(_) => {
-                    self.read_failed = true;
-                    return None;
-                }
-            }
-        }
+        check_turns_read(&turns, &mut evidence);
+        SessionTrace { path: self.path, harness, cwd, turns, evidence, marks }
     }
 }
 
@@ -943,11 +1175,7 @@ pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Resul
     {
         return parse_opencode_session(Path::new(db_str), sid, config);
     }
-    if harness_of(path) == "codex" {
-        parse_codex_session(path, config)
-    } else {
-        parse_claude_session(path, config)
-    }
+    Ok(Reading::of(path, config)?.context("not a transcript")?.done(config))
 }
 
 /// The client that wrote the session at `path`: `opencode` for `opencode://ID` and `DB.db#ID`, `codex` for a Codex
@@ -1504,13 +1732,15 @@ fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, cfg: &O
     }
 }
 
-/// A Claude Code tool call, kept until its result arrives.
+/// A Claude Code tool call: what its result and the note of its end are read with.
 #[derive(Debug, Clone)]
 struct ClaudeCall {
     turn: usize,
     step: usize,
     name: String,
-    input: Value,
+    command: String,
+    file: String,
+    background: bool,
     /// The folder the call started in.
     dir: String,
 }
@@ -1526,52 +1756,53 @@ fn note_kept(out: &mut Vec<(usize, String, String)>, seen: &mut HashSet<String>,
     }
     for m in re_cached(&RE, r"\[(?:SECRET|PRIVATE_[A-Z]+|ACCOUNT_NUMBER)_\d+\]").find_iter(text).flatten() {
         if seen.insert(m.as_str().to_string()) {
-            let input = |key: &str| call.input.get(key).and_then(Value::as_str);
-            let from = input("file_path").and_then(|p| p.rsplit('/').next()).or(input("command")).unwrap_or(&call.name);
+            let from = [call.file.rsplit('/').next().unwrap_or(""), &call.command, &call.name].into_iter().find(|s| !s.is_empty()).unwrap_or("");
             out.push((call.step, one_line(from, 60), m.as_str().to_string()));
         }
     }
 }
 
-fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrace> {
-    static EXIT_RE: OnceLock<Regex> = OnceLock::new();
-    let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
+/// A Claude Code record as far as it was read.
+#[derive(Debug, Clone, Default)]
+struct Claude {
+    cwd: String,
+    turns: Vec<Turn>,
+    seen_tool_ids: HashSet<String>,
+    tool_by_id: HashMap<String, ClaudeCall>,
+    /// Claude Code keeps the folder of the last `cd`, and each record says where it was.
+    here: String,
+    step: usize,
+    marks: Marks,
+    clock: Option<u64>,
+    /// Tool calls without a result, in the order they started.
+    waiting: Vec<String>,
+    stopped: bool,
+    /// Whether hook mode covers this session, and the placeholders seen so far.
+    guarded: bool,
+    kept: HashSet<String>,
+}
 
-    let mut records = JsonlRecords::open(path)?;
-    let mut cwd = String::new();
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut seen_tool_ids: HashSet<String> = HashSet::new();
-    let mut tool_by_id: HashMap<String, ClaudeCall> = HashMap::new();
-    // Claude Code keeps the folder of the last `cd`, and each record says where it was.
-    let mut here = String::new();
-    let mut step = 0usize;
-    let mut marks = Marks::default();
-    let mut clock: Option<u64> = None;
-    // Tool calls without a result, in the order they started.
-    let mut waiting: Vec<String> = Vec::new();
-    let mut stopped = true;
-    // Whether hook mode covers this session, and the placeholders seen so far.
-    let mut guarded = false;
-    let mut kept: HashSet<String> = HashSet::new();
-
-    for obj in records.by_ref() {
+impl Claude {
+    fn read(&mut self, obj: &Value, cfg: &OversightConfig) {
+        static EXIT_RE: OnceLock<Regex> = OnceLock::new();
+        let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
         if obj.is_null() {
-            marks.gaps.push(step);
-            continue;
+            self.marks.gaps.push(self.step);
+            return;
         }
         if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-            continue;
+            return;
         }
         if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch) {
-            marks.started.get_or_insert(t);
-            marks.ended = marks.ended.max(Some(t));
-            clock = Some(t);
+            self.marks.started.get_or_insert(t);
+            self.marks.ended = self.marks.ended.max(Some(t));
+            self.clock = Some(t);
         }
         if let Some(c) = obj.get("cwd").and_then(Value::as_str) {
-            if cwd.is_empty() {
-                cwd = c.to_string();
+            if self.cwd.is_empty() {
+                self.cwd = c.to_string();
             }
-            here = c.to_string();
+            self.here = c.to_string();
         }
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         // What the user typed while the agent worked, and notes that a background command has ended.
@@ -1586,46 +1817,46 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
             _ => None,
         };
         // A hook ended the turn, as when the user stops the agent from the workbench.
-        stopped |= kind == "attachment" && obj.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation");
-        if kind == "attachment" && !guarded {
+        self.stopped |= kind == "attachment" && obj.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation");
+        if kind == "attachment" && !self.guarded {
             let hook = obj.get("attachment").filter(|a| a.get("hookEvent").and_then(Value::as_str) == Some("SessionStart"));
-            guarded = hook.is_some_and(|a| a.to_string().contains(HOOK_MODE_NOTE));
+            self.guarded = hook.is_some_and(|a| a.to_string().contains(HOOK_MODE_NOTE));
         }
         if let Some(text) = queued {
             if text.trim_start().starts_with("<task-notification>") {
-                finish_background(&mut turns, &tool_by_id, &text, cfg);
+                finish_background(&mut self.turns, &self.tool_by_id, &text, cfg);
             } else if let Some(typed) = typed_text(Some(&Value::String(text.clone())))
-                && let Some(cur) = turns.last_mut()
+                && let Some(cur) = self.turns.last_mut()
             {
-                cur.notes.push((step, one_line(typed, 200)));
+                cur.notes.push((self.step, one_line(typed, 200)));
             }
-            continue;
+            return;
         }
-        let Some(msg) = obj.get("message").and_then(Value::as_object) else { continue };
+        let Some(msg) = obj.get("message").and_then(Value::as_object) else { return };
 
         if kind == "user" {
             let meta = obj.get("isMeta").and_then(Value::as_bool) == Some(true);
-            stopped &= meta;
+            self.stopped &= meta;
             match msg.get("content") {
                 Some(Value::String(s)) if !s.trim().is_empty() => {
                     let low = s.to_lowercase();
                     if low.contains("continued from a previous conversation") {
-                        if let Some(cur) = turns.last_mut() {
+                        if let Some(cur) = self.turns.last_mut() {
                             cur.compactions += 1;
                         }
                     } else if s.trim_start().starts_with("<task-notification>") {
                         if s.contains("hook blocking error") {
-                            marks.wakes.push((step, clock, s.clone()));
+                            self.marks.wakes.push((self.step, self.clock, s.clone()));
                         }
-                        finish_background(&mut turns, &tool_by_id, s, cfg);
-                        if turns.is_empty() {
-                            turns.push(new_turn(1, truncate_chars(s, 400), step, clock));
+                        finish_background(&mut self.turns, &self.tool_by_id, s, cfg);
+                        if self.turns.is_empty() {
+                            self.turns.push(new_turn(1, truncate_chars(s, 400), self.step, self.clock));
                         }
                     } else {
-                        stopped |= s.trim_start().starts_with("<local-command-");
-                        let idx = turns.len() + 1;
-                        turns.push(new_turn(idx, truncate_chars(s, 400), step, clock));
-                        turns[idx - 1].said.take_if(|_| meta);
+                        self.stopped |= s.trim_start().starts_with("<local-command-");
+                        let idx = self.turns.len() + 1;
+                        self.turns.push(new_turn(idx, truncate_chars(s, 400), self.step, self.clock));
+                        self.turns[idx - 1].said.take_if(|_| meta);
                     }
                 }
                 Some(Value::Array(blocks)) => {
@@ -1634,7 +1865,7 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                         let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
                         if bt == "text" {
                             let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                            stopped |= txt.starts_with("[Request interrupted");
+                            self.stopped |= txt.starts_with("[Request interrupted");
                             if !txt.is_empty()
                                 && !txt.starts_with("<system-reminder>")
                                 && !txt.starts_with("[Request interrupted")
@@ -1644,11 +1875,11 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                             }
                         } else if bt == "tool_result" {
                             let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                            waiting.retain(|w| w != tid);
+                            self.waiting.retain(|w| w != tid);
                             let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             let out_s = extract_text_content(b.get("content"));
-                            if guarded && let Some(call) = tool_by_id.get(tid) {
-                                note_kept(&mut marks.kept, &mut kept, &out_s, call);
+                            if self.guarded && let Some(call) = self.tool_by_id.get(tid) {
+                                note_kept(&mut self.marks.kept, &mut self.kept, &out_s, call);
                             }
                             let head: String = out_s.chars().take(120).collect();
                             let ec = exit_re
@@ -1658,8 +1889,8 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                                 .and_then(|c| c.get(1))
                                 .and_then(|m| m.as_str().parse::<i64>().ok())
                                 .or(if is_err { None } else { Some(0) });
-                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, input: t_inp, dir: t_dir }) = tool_by_id.get(tid).cloned()
-                                && let Some(owner) = turns.get_mut(t_idx)
+                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, command: cmd, background, dir: t_dir, .. }) = self.tool_by_id.get(tid).cloned()
+                                && let Some(owner) = self.turns.get_mut(t_idx)
                             {
                                 let failed = is_err || ec.is_some_and(|c| c != 0);
                                 if failed {
@@ -1671,20 +1902,19 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                                         owner.edits.retain(|e| e.step != t_step);
                                     }
                                     "Bash" => {
-                                        let cmd = t_inp.get("command").and_then(Value::as_str).unwrap_or("");
                                         // A command run in the background, or moved there because it ran long, has no
                                         // result yet, and the output it printed so far proves nothing.
-                                        let background = t_inp.get("run_in_background").and_then(Value::as_bool) == Some(true)
+                                        let background = background
                                             || obj.get("toolUseResult").and_then(|r| r.get("backgroundTaskId")).is_some()
                                             || out_s.starts_with("Command running in background with ID")
                                             || out_s.contains("moved to the background")
                                             || out_s.contains("manually backgrounded");
                                         if background {
                                             // Its result comes with a later note, see `finish_background`.
-                                            push_checks(owner, t_step, cmd, None, "", &t_dir, cfg);
+                                            push_checks(owner, t_step, &cmd, None, "", &t_dir, cfg);
                                         } else {
-                                            push_checks(owner, t_step, cmd, ec, &out_s, &t_dir, cfg);
-                                            push_git(owner, t_step, cmd, ec, &t_dir);
+                                            push_checks(owner, t_step, &cmd, ec, &out_s, &t_dir, cfg);
+                                            push_git(owner, t_step, &cmd, ec, &t_dir);
                                         }
                                     }
                                     _ => {}
@@ -1695,55 +1925,57 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                     if !human_parts.is_empty() {
                         let joined = human_parts.join("\n");
                         if joined.to_lowercase().contains("continued from a previous conversation") {
-                            if let Some(cur) = turns.last_mut() {
+                            if let Some(cur) = self.turns.last_mut() {
                                 cur.compactions += 1;
                             }
                         } else {
-                            let idx = turns.len() + 1;
-                            turns.push(new_turn(idx, truncate_chars(&joined, 400), step, clock));
-                            turns[idx - 1].said.take_if(|_| meta);
+                            let idx = self.turns.len() + 1;
+                            self.turns.push(new_turn(idx, truncate_chars(&joined, 400), self.step, self.clock));
+                            self.turns[idx - 1].said.take_if(|_| meta);
                         }
                     }
                 }
                 _ => {}
             }
         } else if kind == "assistant" {
-            if turns.is_empty() {
-                turns.push(new_turn(1, String::new(), step, clock));
+            if self.turns.is_empty() {
+                self.turns.push(new_turn(1, String::new(), self.step, self.clock));
             }
-            let cur_idx = turns.len() - 1;
+            let cur_idx = self.turns.len() - 1;
             // `end_turn` and the like end the agent's turn; `tool_use` and a message still being written do not.
-            stopped = matches!(msg.get("stop_reason").and_then(Value::as_str), Some(r) if r != "tool_use" && r != "pause_turn");
-            let Some(blocks) = msg.get("content").and_then(Value::as_array) else { continue };
+            self.stopped = matches!(msg.get("stop_reason").and_then(Value::as_str), Some(r) if r != "tool_use" && r != "pause_turn");
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else { return };
             for b in blocks {
                 let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
                 if bt == "text" {
                     let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
                     if !txt.is_empty() {
-                        turns[cur_idx].assistant_texts.push(txt.to_string());
+                        self.turns[cur_idx].assistant_texts.push(txt.to_string());
                     }
                 } else if bt == "tool_use" {
                     let tid = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                    if !tid.is_empty() && !seen_tool_ids.insert(tid.clone()) {
+                    if !tid.is_empty() && !self.seen_tool_ids.insert(tid.clone()) {
                         continue;
                     }
-                    step += 1;
-                    marks.times.extend(clock.map(|t| (step, t)));
-                    turns[cur_idx].tool_calls += 1;
+                    self.step += 1;
+                    self.marks.times.extend(self.clock.map(|t| (self.step, t)));
+                    self.turns[cur_idx].tool_calls += 1;
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                     let inp = b.get("input").cloned().unwrap_or(Value::Null);
-                    if let Some(plan) = plan_after(&name, &inp, marks.plans.last().map(|(_, p)| p)) {
-                        marks.plans.push((step, plan));
+                    if let Some(plan) = plan_after(&name, &inp, self.marks.plans.last().map(|(_, p)| p)) {
+                        self.marks.plans.push((self.step, plan));
                     }
                     if !tid.is_empty() {
-                        waiting.push(tid.clone());
-                        tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), input: inp.clone(), dir: here.clone() });
+                        let said = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+                        let background = inp.get("run_in_background").and_then(Value::as_bool) == Some(true);
+                        self.waiting.push(tid.clone());
+                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step: self.step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone() });
                     }
                     match name.as_str() {
                         "Edit" => {
                             if let Some(fp) = inp.get("file_path").and_then(Value::as_str) {
-                                turns[cur_idx].edits.push(EditEvent {
-                                    step,
+                                self.turns[cur_idx].edits.push(EditEvent {
+                                    step: self.step,
                                     path: fp.to_string(),
                                     source: "Edit",
                                     removed: lines_of(inp.get("old_string").and_then(Value::as_str).unwrap_or("")),
@@ -1753,8 +1985,8 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                         }
                         "Write" => {
                             if let Some(fp) = inp.get("file_path").and_then(Value::as_str) {
-                                turns[cur_idx].edits.push(EditEvent {
-                                    step,
+                                self.turns[cur_idx].edits.push(EditEvent {
+                                    step: self.step,
                                     path: fp.to_string(),
                                     source: "Write",
                                     removed: vec![],
@@ -1767,8 +1999,8 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                                 && let Some(arr) = inp.get("edits").and_then(Value::as_array)
                             {
                                 for e in arr {
-                                    turns[cur_idx].edits.push(EditEvent {
-                                        step,
+                                    self.turns[cur_idx].edits.push(EditEvent {
+                                        step: self.step,
                                         path: fp.to_string(),
                                         source: "MultiEdit",
                                         removed: lines_of(e.get("old_string").and_then(Value::as_str).unwrap_or("")),
@@ -1779,9 +2011,9 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                         }
                         "Bash" => {
                             let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-                            let base = step;
-                            for (wp, offset) in bash_writes_in_order(cmd, "", &here, cfg) {
-                                turns[cur_idx].edits.push(EditEvent {
+                            let base = self.step;
+                            for (wp, offset) in bash_writes_in_order(cmd, "", &self.here, cfg) {
+                                self.turns[cur_idx].edits.push(EditEvent {
                                     step: base + offset,
                                     path: wp,
                                     source: "bash_write",
@@ -1789,36 +2021,27 @@ fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTra
                                     added: vec![],
                                 });
                             }
-                            step = base + command_span(cmd, cfg);
+                            self.step = base + command_span(cmd, cfg);
                         }
                         _ => {}
                     }
                 }
             }
-            if stopped && let Some(i) = turns[cur_idx].assistant_texts.len().checked_sub(1) {
-                turns[cur_idx].closed.push((step, i));
+            if self.stopped && let Some(i) = self.turns[cur_idx].assistant_texts.len().checked_sub(1) {
+                self.turns[cur_idx].closed.push((self.step, i));
             }
         }
     }
 
-    if let Some(call) = waiting.last().and_then(|w| tool_by_id.get(w)) {
-        marks.asking = call.name == "AskUserQuestion" || call.name == "ExitPlanMode";
-        marks.busy = (call.name == "Bash").then(|| call.input.get("command").and_then(Value::as_str).unwrap_or("").to_string());
+    /// Notes how the record stands where it ends now.
+    fn end(&mut self) {
+        if let Some(call) = self.waiting.last().and_then(|w| self.tool_by_id.get(w)) {
+            self.marks.asking = call.name == "AskUserQuestion" || call.name == "ExitPlanMode";
+            self.marks.busy = (call.name == "Bash").then(|| call.command.clone());
+        }
+        self.marks.unfinished = !self.stopped && !self.marks.asking && !self.turns.is_empty();
+        self.marks.waiting = !self.waiting.is_empty();
     }
-    marks.unfinished = !stopped && !marks.asking && !turns.is_empty();
-    marks.waiting = !waiting.is_empty();
-
-    let mut evidence = Evidence::default();
-    records.finish(&mut evidence);
-    check_turns_read(&turns, &mut evidence);
-    Ok(SessionTrace {
-        path: path.to_path_buf(),
-        harness: "claude",
-        cwd,
-        turns,
-        evidence,
-        marks,
-    })
 }
 
 /// A background command has ended: its note names the call that started it and the exit code. The runs of that
@@ -1827,9 +2050,8 @@ fn finish_background(turns: &mut [Turn], tools: &HashMap<String, ClaudeCall>, no
     static ID: OnceLock<Regex> = OnceLock::new();
     static CODE: OnceLock<Regex> = OnceLock::new();
     let first = |re: &Regex| re.captures(note).ok().flatten().and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
-    let Some(ClaudeCall { turn, step, input, dir, .. }) = first(re_cached(&ID, r"<tool-use-id>([^<]+)</tool-use-id>")).and_then(|id| tools.get(&id)) else { return };
+    let Some(ClaudeCall { turn, step, command: cmd, dir, .. }) = first(re_cached(&ID, r"<tool-use-id>([^<]+)</tool-use-id>")).and_then(|id| tools.get(&id)) else { return };
     let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
-    let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
     let Some(owner) = turns.get_mut(*turn) else { return };
     let last = step + command_span(cmd, cfg);
     let known = |s: usize| (*step..=last).contains(&s);
@@ -1969,7 +2191,7 @@ fn record_codex_output(
     target: usize,
     call: &CodexCall,
     out_s: &str,
-    running: &mut HashMap<i64, PendingRun>,
+    running: &mut BTreeMap<i64, PendingRun>,
     cwd: &str,
     cfg: &OversightConfig,
 ) {
@@ -2073,66 +2295,69 @@ fn record_codex_output(
     }
 }
 
-fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrace> {
-    let mut records = JsonlRecords::open(path)?;
-    let mut cwd = String::new();
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut calls: HashMap<String, CodexCall> = HashMap::new();
-    // Code-mode scripts that yielded before finishing: cell id -> (the exec call's id, its output so far).
-    let mut cells: HashMap<String, (String, String)> = HashMap::new();
-    // The `wait` calls that poll those scripts: call id -> cell id.
-    let mut waits: HashMap<String, String> = HashMap::new();
-    let mut running: HashMap<i64, PendingRun> = HashMap::new();
-    let mut step = 0usize;
-    let mut marks = Marks::default();
-    let mut clock: Option<u64> = None;
-    let mut waiting: Vec<String> = Vec::new();
+/// A Codex record as far as it was read.
+#[derive(Debug, Clone, Default)]
+struct Codex {
+    cwd: String,
+    turns: Vec<Turn>,
+    calls: HashMap<String, CodexCall>,
+    /// Code-mode scripts that yielded before finishing: cell id -> (the exec call's id, its output so far).
+    cells: HashMap<String, (String, String)>,
+    /// The `wait` calls that poll those scripts: call id -> cell id.
+    waits: HashMap<String, String>,
+    running: BTreeMap<i64, PendingRun>,
+    step: usize,
+    marks: Marks,
+    clock: Option<u64>,
+    waiting: Vec<String>,
+}
 
-    for obj in records.by_ref() {
+impl Codex {
+    fn read(&mut self, obj: &Value, cfg: &OversightConfig) {
         if obj.is_null() {
-            marks.gaps.push(step);
-            continue;
+            self.marks.gaps.push(self.step);
+            return;
         }
         if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch) {
-            marks.started.get_or_insert(t);
-            marks.ended = marks.ended.max(Some(t));
-            clock = Some(t);
+            self.marks.started.get_or_insert(t);
+            self.marks.ended = self.marks.ended.max(Some(t));
+            self.clock = Some(t);
         }
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let pl = obj.get("payload");
 
         if kind == "session_meta" {
             if let Some(c) = pl.and_then(|v| v.get("cwd")).and_then(Value::as_str) {
-                cwd = c.to_string();
+                self.cwd = c.to_string();
             }
         } else if kind == "compacted" {
-            if let Some(cur) = turns.last_mut() {
+            if let Some(cur) = self.turns.last_mut() {
                 cur.compactions += 1;
             }
         } else if kind == "event_msg" {
             let pt = pl.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("");
             if matches!(pt, "task_complete" | "turn_aborted") {
-                marks.unfinished = false;
+                self.marks.unfinished = false;
             }
             if pt == "task_started" {
-                marks.unfinished = true;
-                let idx = turns.len() + 1;
-                turns.push(new_turn(idx, String::new(), step, clock));
+                self.marks.unfinished = true;
+                let idx = self.turns.len() + 1;
+                self.turns.push(new_turn(idx, String::new(), self.step, self.clock));
             } else if pt == "task_complete"
-                && let Some(cur) = turns.last_mut()
+                && let Some(cur) = self.turns.last_mut()
                 && let Some(msg_txt) = pl.and_then(|v| v.get("last_agent_message")).and_then(Value::as_str)
                 && !msg_txt.trim().is_empty()
             {
                 cur.assistant_texts.push(msg_txt.trim().to_string());
             }
         } else if kind == "response_item" {
-            let Some(pobj) = pl.and_then(Value::as_object) else { continue };
+            let Some(pobj) = pl.and_then(Value::as_object) else { return };
             let pt = pobj.get("type").and_then(Value::as_str).unwrap_or("");
             if pt == "message" {
                 let role = pobj.get("role").and_then(Value::as_str).unwrap_or("");
                 let txt = extract_text_content(pobj.get("content"));
                 if !txt.trim().is_empty()
-                    && let Some(cur) = turns.last_mut()
+                    && let Some(cur) = self.turns.last_mut()
                 {
                     if role == "user" {
                         if let Some(typed) = typed_text(pobj.get("content")) {
@@ -2140,7 +2365,7 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                                 cur.said = typed_message(typed);
                                 cur.user_prompt = truncate_chars(typed, 400);
                             } else {
-                                cur.notes.push((step, one_line(typed, 200)));
+                                cur.notes.push((self.step, one_line(typed, 200)));
                             }
                         }
                     } else if role == "assistant" {
@@ -2148,11 +2373,11 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                     }
                 }
             } else if matches!(pt, "custom_tool_call" | "function_call" | "local_shell_call") {
-                if turns.is_empty() {
-                    turns.push(new_turn(1, String::new(), step, clock));
+                if self.turns.is_empty() {
+                    self.turns.push(new_turn(1, String::new(), self.step, self.clock));
                 }
-                let cur_idx = turns.len() - 1;
-                turns[cur_idx].tool_calls += 1;
+                let cur_idx = self.turns.len() - 1;
+                self.turns[cur_idx].tool_calls += 1;
                 let cid = pobj.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let (name, inp) = if pt == "local_shell_call" {
                     // local_shell carries its command as an action, not as arguments.
@@ -2168,17 +2393,17 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                 };
                 let plan = if name == "exec" { code_mode_plan(&inp) } else { serde_json::from_str(&inp).ok() };
                 let plan_tool = if name == "exec" { "update_plan" } else { name };
-                if let Some(plan) = plan.and_then(|p| plan_after(plan_tool, &p, marks.plans.last().map(|(_, p)| p))) {
-                    marks.plans.push((step + 1, plan));
+                if let Some(plan) = plan.and_then(|p| plan_after(plan_tool, &p, self.marks.plans.last().map(|(_, p)| p))) {
+                    self.marks.plans.push((self.step + 1, plan));
                 }
-                let (subcalls, plain) = match name {
+                let (mut subcalls, plain) = match name {
                     "exec" => (extract_codex_subcalls(&inp), false),
                     "wait" => {
                         let cell = serde_json::from_str::<Value>(&inp)
                             .ok()
                             .and_then(|a| a.get("cell_id").map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string)));
                         if let Some(cell) = cell {
-                            waits.insert(cid.clone(), cell);
+                            self.waits.insert(cid.clone(), cell);
                         }
                         (vec![], true)
                     }
@@ -2188,22 +2413,22 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                 // A command that checks and writes in turn keeps the next steps free for them (`segment_offsets`).
                 let steps: Vec<usize> = (0..subcalls.len().max(1))
                     .map(|i| {
-                        step += 1;
-                        marks.times.extend(clock.map(|t| (step, t)));
-                        let s = step;
+                        self.step += 1;
+                        self.marks.times.extend(self.clock.map(|t| (self.step, t)));
+                        let s = self.step;
                         if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i) {
-                            step += command_span(cmd, cfg);
+                            self.step += command_span(cmd, cfg);
                         }
                         s
                     })
                     .collect();
-                for (sc, &s) in subcalls.iter().zip(&steps) {
+                for (sc, &s) in subcalls.iter_mut().zip(&steps) {
                     match sc {
                         CodexSubCall::ApplyPatch(body) => {
-                            for (fp, rem, add) in parse_apply_patch(body, &cwd) {
-                                turns[cur_idx].edits.push(EditEvent {
+                            for (fp, rem, add) in parse_apply_patch(&std::mem::take(body), &self.cwd) {
+                                self.turns[cur_idx].edits.push(EditEvent {
                                     step: s,
-                                    path: resolve_path(&cwd, &fp),
+                                    path: resolve_path(&self.cwd, &fp),
                                     source: "apply_patch",
                                     removed: rem,
                                     added: add,
@@ -2211,8 +2436,8 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                             }
                         }
                         CodexSubCall::ExecCommand { cmd, workdir } => {
-                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &cwd, cfg) {
-                                turns[cur_idx].edits.push(EditEvent {
+                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &self.cwd, cfg) {
+                                self.turns[cur_idx].edits.push(EditEvent {
                                     step: s + offset,
                                     path: wp,
                                     source: "bash_write",
@@ -2225,70 +2450,63 @@ fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrac
                     }
                 }
                 if !cid.is_empty() {
-                    waiting.push(cid.clone());
-                    calls.insert(cid, CodexCall { turn: cur_idx, steps, subcalls, plain });
+                    self.waiting.push(cid.clone());
+                    self.calls.insert(cid, CodexCall { turn: cur_idx, steps, subcalls, plain });
                 }
             } else if pt == "custom_tool_call_output" || pt == "function_call_output" {
                 let cid = pobj.get("call_id").and_then(Value::as_str).unwrap_or("");
-                waiting.retain(|w| w != cid);
+                self.waiting.retain(|w| w != cid);
                 let out_s = extract_text_content(pobj.get("output"));
                 // A code-mode script's status is its first line; what it printed follows.
                 let status = out_s.lines().next().unwrap_or("").trim();
-                if let Some(cell) = waits.get(cid) {
+                if let Some(cell) = self.waits.get(cid) {
                     // A yielded script's results arrive through `wait`; read them once it has finished.
-                    if let Some((_, so_far)) = cells.get_mut(cell) {
+                    if let Some((_, so_far)) = self.cells.get_mut(cell) {
                         so_far.push('\n');
                         so_far.push_str(&out_s);
                     }
                     if (status.starts_with("Script completed") || status.starts_with("Script failed"))
-                        && let Some((exec_cid, all)) = cells.remove(cell)
-                        && let Some(call) = calls.get(&exec_cid)
+                        && let Some((exec_cid, all)) = self.cells.remove(cell)
+                        && let Some(call) = self.calls.get(&exec_cid)
                     {
-                        let target = calls.get(cid).map_or(call.turn, |w| w.turn);
-                        record_codex_output(&mut turns, target, call, &all, &mut running, &cwd, cfg);
+                        let target = self.calls.get(cid).map_or(call.turn, |w| w.turn);
+                        record_codex_output(&mut self.turns, target, call, &all, &mut self.running, &self.cwd, cfg);
                     }
-                    continue;
+                    return;
                 }
-                let Some(call) = calls.get(cid) else { continue };
+                let Some(call) = self.calls.get(cid) else { return };
                 if !call.plain
                     && let Some(cell) = status
                         .strip_prefix("Script running with cell ID")
                         .and_then(|rest| rest.split_whitespace().next())
                 {
-                    cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s.clone()));
-                    continue;
+                    self.cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s.clone()));
+                    return;
                 }
-                record_codex_output(&mut turns, call.turn, call, &out_s, &mut running, &cwd, cfg);
+                record_codex_output(&mut self.turns, call.turn, call, &out_s, &mut self.running, &self.cwd, cfg);
             }
         }
     }
 
-    // A process that never reported how it ended leaves its checks without a result.
-    for run in running.into_values() {
-        let turn = turns.iter().rposition(|t| t.after_step < run.step);
-        if let Some(turn) = turn.and_then(|i| turns.get_mut(i)) {
-            push_checks(turn, run.step, &run.cmd, None, "", &run.dir, cfg);
+    /// Notes how the record stands where it ends now.
+    fn end(&mut self, cfg: &OversightConfig) {
+        // A process that never reported how it ended leaves its checks without a result.
+        let mut left: Vec<PendingRun> = std::mem::take(&mut self.running).into_values().collect();
+        left.sort_by_key(|run| run.step);
+        for run in left {
+            let turn = self.turns.iter().rposition(|t| t.after_step < run.step);
+            if let Some(turn) = turn.and_then(|i| self.turns.get_mut(i)) {
+                push_checks(turn, run.step, &run.cmd, None, "", &run.dir, cfg);
+            }
         }
+        self.marks.waiting = !self.waiting.is_empty();
+        self.marks.busy = self.waiting.last().and_then(|w| self.calls.get(w)).and_then(|c| {
+            c.subcalls.iter().find_map(|sc| match sc {
+                CodexSubCall::ExecCommand { cmd, .. } => Some(cmd.clone()),
+                _ => None,
+            })
+        });
     }
-    marks.waiting = !waiting.is_empty();
-    marks.busy = waiting.last().and_then(|w| calls.get(w)).and_then(|c| {
-        c.subcalls.iter().find_map(|sc| match sc {
-            CodexSubCall::ExecCommand { cmd, .. } => Some(cmd.clone()),
-            _ => None,
-        })
-    });
-
-    let mut evidence = Evidence::default();
-    records.finish(&mut evidence);
-    check_turns_read(&turns, &mut evidence);
-    Ok(SessionTrace {
-        path: path.to_path_buf(),
-        harness: "codex",
-        cwd,
-        turns,
-        evidence,
-        marks,
-    })
 }
 
 /// The plan in a code-mode script's `tools.update_plan({plan: [{step: "...", status: "..."}]})`, as JSON.
@@ -2313,103 +2531,146 @@ pub struct SessionInfo {
     pub modified_unix: u64,
 }
 
-/// Discover Claude Code and Codex transcripts matching `repo_root`, newest first.
-pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
-    std::env::var("HOME").map(|home| list_sessions_in(Path::new(&home), repo_root)).unwrap_or_default()
+/// The size of a session's record, and the time of its last change.
+pub fn stamp_of(path: &Path) -> Stamp {
+    stamp(path).unwrap_or_else(|| {
+        // An OpenCode session lives in a database, whose newest changes are in the file beside it.
+        let whole = path.to_string_lossy();
+        let db = whole.split_once('#').map(|(db, _)| PathBuf::from(db)).or_else(default_opencode_db);
+        let parts = db.into_iter().flat_map(|db| [PathBuf::from(format!("{}-wal", db.display())), db]).filter_map(|p| stamp(&p));
+        parts.fold((0, 0), |a, b| (a.0 + b.0, a.1.max(b.1)))
+    })
 }
 
-/// The same for the clients of the user whose folder is `home`.
-pub fn list_sessions_in(home: &Path, repo_root: &Path) -> Vec<SessionInfo> {
-    let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
-    let repo_str = canonical.to_string_lossy().to_string();
-    let mut candidates: Vec<(SystemTime, &'static str, PathBuf, String)> = Vec::new();
+/// Finds the sessions of a repository. The folder that a session started in and what it is about stay as they are, so
+/// each record is looked into once.
+#[derive(Default)]
+pub struct Finder {
+    folders: Heads,
+    titles: Heads,
+    opencode: Mutex<Option<Rows>>,
+}
 
-    // 1. Claude Code: ~/.claude/projects/<folder>/*.jsonl, where the folder is the path the session started in with
-    // every character but letters and digits written as a dash. A session may start below the root.
-    let encoded: String = repo_str.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let below = format!("{encoded}-");
-    for dir in std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten() {
-        let name = dir.file_name().to_string_lossy().to_string();
-        if name != encoded && !name.starts_with(&below) {
-            continue;
-        }
-        for p in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().map(|e| e.path()) {
-            if p.extension().is_some_and(|e| e == "jsonl")
-                && let Ok(mt) = p.metadata().and_then(|m| m.modified())
-            {
-                candidates.push((mt, "claude", p, String::new()));
+/// What OpenCode's database said about a repository, and how the database was then.
+type Rows = ((Stamp, String), Vec<Value>);
+
+/// What was found about each record, and how much of its start was there then.
+type Heads = Mutex<HashMap<PathBuf, (u64, Option<String>)>>;
+
+/// This much of a record's start is read for its folder and its title.
+const START: u64 = 1024 * 1024;
+
+/// What `look` finds for `path`. It looks again only when it found nothing and the record's start has grown since.
+fn once(known: &Heads, path: &Path, look: impl FnOnce() -> Option<String>) -> Option<String> {
+    let start = || path.metadata().map_or(0, |m| m.len().min(START));
+    if let Some((then, found)) = known.lock().expect("lock").get(path)
+        && (found.is_some() || *then == start())
+    {
+        return found.clone();
+    }
+    let now = start();
+    let found = look();
+    known.lock().expect("lock").insert(path.to_path_buf(), (now, found.clone()));
+    found
+}
+
+impl Finder {
+    /// The sessions that the clients of the user whose folder is `home` had in `repo_root`, newest first.
+    pub fn list(&self, home: &Path, repo_root: &Path) -> Vec<SessionInfo> {
+        let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
+        let repo_str = canonical.to_string_lossy().to_string();
+        let mut candidates: Vec<(SystemTime, &'static str, PathBuf, String)> = Vec::new();
+
+        // 1. Claude Code: ~/.claude/projects/<folder>/*.jsonl, where the folder is the path the session started in with
+        // every character but letters and digits written as a dash. A session may start below the root.
+        let encoded: String = repo_str.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let below = format!("{encoded}-");
+        for dir in std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten() {
+            let name = dir.file_name().to_string_lossy().to_string();
+            if name != encoded && !name.starts_with(&below) {
+                continue;
             }
-        }
-    }
-
-    // 2. Codex: newest 30 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
-    let codex_root = home.join(".codex").join("sessions");
-    let mut codex_files = Vec::new();
-    collect_jsonl_recursive(&codex_root, &mut codex_files);
-    codex_files.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (mt, p) in codex_files.into_iter().take(30) {
-        if codex_session_cwd(&p).is_some_and(|c| c == repo_str || c.starts_with(&format!("{repo_str}/"))) {
-            candidates.push((mt, "codex", p, String::new()));
-        }
-    }
-
-    // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
-    if let Some(db) = default_opencode_db().filter(|db| db.starts_with(home)) {
-        let escaped = repo_str.replace('\'', "''");
-        let sql = format!(
-            "SELECT id, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
-             FROM session_v2 WHERE directory = '{escaped}' OR directory LIKE '{escaped}/%' \
-             ORDER BY time_updated DESC LIMIT 15;"
-        );
-        if let Ok(rows) = sqlite_json(&db, &sql) {
-            for r in rows {
-                if let Some(id) = r.get("id").and_then(Value::as_str)
-                    && valid_session_id(id)
+            for p in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.extension().is_some_and(|e| e == "jsonl")
+                    && let Ok(mt) = p.metadata().and_then(|m| m.modified())
                 {
-                    let upd = r.get("updated").and_then(Value::as_u64).unwrap_or(0);
-                    // OpenCode stores ms timestamps; normalize to seconds
-                    let secs = if upd > 10_000_000_000 { upd / 1000 } else { upd };
-                    let mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                    let title = r.get("title").and_then(Value::as_str).filter(|t| *t != id).unwrap_or("");
-                    candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}")), one_line(title, 80)));
+                    candidates.push((mt, "claude", p, String::new()));
                 }
             }
         }
-    }
 
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    // `/work/app-2` looks like a folder below `/work/app` once both are written with dashes.
-    let inside = |p: &Path| claude_session_cwd(p).is_none_or(|c| c == repo_str || c.starts_with(&format!("{repo_str}/")));
-    candidates
-        .into_iter()
-        .filter(|(_, harness, p, _)| *harness != "claude" || inside(p))
-        .take(25)
-        .map(|(mt, harness, path, title)| {
-            let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
-                id.to_string()
-            } else {
-                path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string()
-            };
-            let title = if harness == "opencode" { title } else { session_title(&path) };
-            SessionInfo {
-                path,
-                harness,
-                label: truncate_chars(&label, 36),
-                title,
-                modified_unix,
+        // 2. Codex: newest 30 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
+        let codex_root = home.join(".codex").join("sessions");
+        let mut codex_files = Vec::new();
+        collect_jsonl_recursive(&codex_root, &mut codex_files);
+        codex_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (mt, p) in codex_files.into_iter().take(30) {
+            if once(&self.folders, &p, || codex_session_cwd(&p)).is_some_and(|c| c == repo_str || c.starts_with(&format!("{repo_str}/"))) {
+                candidates.push((mt, "codex", p, String::new()));
             }
-        })
-        .collect()
+        }
+
+        // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
+        if let Some(db) = default_opencode_db().filter(|db| db.starts_with(home)) {
+            let escaped = repo_str.replace('\'', "''");
+            let sql = format!(
+                "SELECT id, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
+                 FROM session_v2 WHERE directory = '{escaped}' OR directory LIKE '{escaped}/%' \
+                 ORDER BY time_updated DESC LIMIT 15;"
+            );
+            let now = (stamp_of(Path::new("opencode://")), repo_str.clone());
+            let mut known = self.opencode.lock().expect("lock");
+            if known.as_ref().is_none_or(|(then, _)| *then != now) {
+                *known = sqlite_json(&db, &sql).ok().map(|rows| (now, rows));
+            }
+            if let Some((_, rows)) = known.as_ref() {
+                for r in rows {
+                    if let Some(id) = r.get("id").and_then(Value::as_str)
+                        && valid_session_id(id)
+                    {
+                        let upd = r.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                        // OpenCode stores ms timestamps; normalize to seconds
+                        let secs = if upd > 10_000_000_000 { upd / 1000 } else { upd };
+                        let mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+                        let title = r.get("title").and_then(Value::as_str).filter(|t| *t != id).unwrap_or("");
+                        candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}")), one_line(title, 80)));
+                    }
+                }
+            }
+        }
+
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        // `/work/app-2` looks like a folder below `/work/app` once both are written with dashes.
+        let inside = |p: &Path| once(&self.folders, p, || claude_session_cwd(p)).is_none_or(|c| c == repo_str || c.starts_with(&format!("{repo_str}/")));
+        candidates
+            .into_iter()
+            .filter(|(_, harness, p, _)| *harness != "claude" || inside(p))
+            .take(25)
+            .map(|(mt, harness, path, title)| {
+                let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
+                    id.to_string()
+                } else {
+                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string()
+                };
+                let title = if harness == "opencode" { title } else { once(&self.titles, &path, || Some(session_title(&path)).filter(|t| !t.is_empty())).unwrap_or_default() };
+                SessionInfo {
+                    path,
+                    harness,
+                    label: truncate_chars(&label, 36),
+                    title,
+                    modified_unix,
+                }
+            })
+            .collect()
+    }
 }
 
 /// The first prompt the user typed in a Claude Code or Codex transcript, on one line.
 /// Reads only the head of the file, so a long session costs no more than a short one.
 pub fn session_title(path: &Path) -> String {
-    use std::io::Read;
-    const HEAD_BYTES: u64 = 1024 * 1024;
     let Ok(file) = File::open(path) else { return String::new() };
-    for line in BufReader::new(file.take(HEAD_BYTES)).lines().map_while(Result::ok) {
+    for line in BufReader::new(file.take(START)).lines().map_while(Result::ok) {
         let Ok(obj) = serde_json::from_str::<Value>(&line) else { continue };
         let content = match obj.get("type").and_then(Value::as_str) {
             Some("user") if obj.get("isSidechain").and_then(Value::as_bool) != Some(true) => {
@@ -2457,7 +2718,8 @@ fn one_line(s: &str, max_chars: usize) -> String {
 
 /// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
 pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
-    list_sessions(repo_root).into_iter().next().map(|s| s.path)
+    let home = std::env::var("HOME").ok()?;
+    Finder::default().list(Path::new(&home), repo_root).into_iter().next().map(|s| s.path)
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
@@ -2546,6 +2808,81 @@ mod tests {
         ] {
             assert_eq!(typed_message(row).as_deref(), typed, "{row}");
         }
+    }
+
+    /// What a session reads as, for comparing.
+    fn said(t: &SessionTrace) -> String {
+        format!("{:?} {:?} {:?} {:?}", t.evidence, t.cwd, t.turns, t.marks)
+    }
+
+    /// An agent's record is read on as it grows. Wherever a look falls, it must say what reading it anew says.
+    #[test]
+    fn a_record_read_on_as_it_grows_says_the_same() {
+        let dir = crate::oversight::open::tests::folder("grows");
+        let cfg = OversightConfig::default();
+        let play = "p *One|Two; e src/a.rs; - cargo test; e src/a.rs; + cargo test; n And the docs; b cargo test; x; w Go on; r src/a.rs; > cargo build; t Now commit; c Done; s All done.";
+        crate::oversight::open::tests::act(&dir.join("claude"), &dir, 1_790_000_000, play);
+        let mut rows = codex_start();
+        rows.extend([
+            codex_call("custom_tool_call", "exec", "c1", "const r = await tools.exec_command({cmd: \"cargo test\"});".into()),
+            codex_output("custom_tool_call_output", "c1", "Script running with cell ID 3\n"),
+            codex_call("function_call", "wait", "c2", serde_json::json!({"cell_id": 3}).to_string()),
+            codex_output("function_call_output", "c2", "Script completed\n{\"exit_code\":0,\"output\":\"test result: ok. 4 passed; 0 failed\"}\n"),
+        ]);
+        let codex: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        for (name, text) in [("grows.jsonl", std::fs::read(dir.join("claude")).unwrap()), ("rollout-grows.jsonl", codex.into_bytes())] {
+            let path = dir.join(name);
+            for (bytes, every) in [(1, 53), (61, 1), (1009, 1)] {
+                std::fs::write(&path, "").unwrap();
+                let mut reading = Reading::of(&path, &cfg).unwrap().unwrap();
+                for (i, part) in text.chunks(bytes).enumerate() {
+                    std::io::Write::write_all(&mut File::options().append(true).open(&path).unwrap(), part).unwrap();
+                    assert!(reading.go_on(&cfg).unwrap());
+                    let at = i * bytes + part.len();
+                    if i % every == 0 || at == text.len() {
+                        assert_eq!(said(&reading.trace(&cfg)), said(&parse_session_with_config(&path, &cfg).unwrap()), "{name} at byte {at}, {bytes} at a time");
+                    }
+                }
+                assert!(!reading.trace(&cfg).turns.is_empty());
+            }
+            // The client can write another record under the same name, or write this one anew.
+            let mut reading = Reading::of(&path, &cfg).unwrap().unwrap();
+            std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+            assert!(!reading.clone().go_on(&cfg).unwrap(), "it is shorter");
+            std::fs::write(&path, [&b"{}\n"[..], &text, b"{}\n"].concat()).unwrap();
+            assert!(!reading.clone().go_on(&cfg).unwrap(), "it was written over");
+            std::fs::write(dir.join("new"), [&text[..], b"{}\n"].concat()).unwrap();
+            std::fs::rename(dir.join("new"), &path).unwrap();
+            assert!(!reading.go_on(&cfg).unwrap(), "it is another file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One thread reads a long record while another makes sense of it.
+    #[test]
+    fn a_long_record_says_the_same_as_its_parts() {
+        let dir = crate::oversight::open::tests::folder("long");
+        let (path, cfg) = (dir.join("long.jsonl"), OversightConfig::default());
+        let mut w = crate::oversight::scribe::Scribe::new(&path, &dir, 1_790_000_000, 0);
+        w.user("Go");
+        for i in 0..12 {
+            w.edit("src/a.rs", &format!("old {i}"), &format!("new {i}"));
+            w.run("cargo test", i % 2, &"noise ".repeat(100_000));
+        }
+        w.raw("{broken");
+        w.says("Done.");
+        let text = std::fs::read(&path).unwrap();
+        assert!(text.len() as u64 > 20 * BATCH);
+        let whole = Reading::of(&path, &cfg).unwrap().unwrap();
+        std::fs::write(&path, "").unwrap();
+        let mut parts = Reading::of(&path, &cfg).unwrap().unwrap();
+        for part in text.chunks(1_000_003) {
+            std::io::Write::write_all(&mut File::options().append(true).open(&path).unwrap(), part).unwrap();
+            assert!(parts.go_on(&cfg).unwrap());
+        }
+        assert_eq!((whole.at, &whole.tail, said(&whole.trace(&cfg))), (text.len() as u64, &parts.tail, said(&parts.trace(&cfg))));
+        assert_eq!(whole.trace(&cfg).turns[0].checks.len(), 12);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

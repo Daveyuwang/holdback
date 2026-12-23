@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.1
+
+The workbench is faster and quieter, and holdback has a new logo. [Measured before and after](docs/benchmarks.md#session-review)
+
+- **Changes show at once.** A step of the agent reaches the page in about a quarter of a second. It took up to
+  4 seconds. The page now waits for news in place of asking again and again.
+- **Almost no work while nothing happens.** An open page used 31 seconds of processor time per minute on a project with
+  25 sessions, one of them long. It now uses 0.1 seconds. holdback reads on where it stopped in a growing session and
+  asks git again only when the repository changed.
+- **Faster start.** On the same project the list of sessions appears after 0.3 seconds, down from 0.8, and holdback uses
+  less memory.
+- **A new logo.** The yellow in the `h` is what is still open. It leaves the page and the icon of the browser tab once
+  everything is done.
+- **Fixes.** Text that you type while a message is on its way stays in the box. A suggestion that the agent made before
+  your message no longer returns for a moment after you send it. The list of sessions no longer lags behind the open
+  session. After you choose another session on a small screen, the keyboard focus moves to its title. Test runs that
+  never finished now always appear in the same order.
+
 ## 1.1.0
 
 holdback now opens with what your coding agent left open and sends it back to the agent. The proxy and its

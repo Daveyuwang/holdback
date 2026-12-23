@@ -8,6 +8,9 @@ const capital = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 const small = (t: string) => (/^[A-Z][a-z]* /.test(t) ? t.charAt(0).toLowerCase() + t.slice(1) : t);
 const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** The agent works, or it is about to: a message is on its way. */
+export const going = (s: Session) => s.running || s.waiting.length > 0;
+
 /** What the text in the box asks about. */
 export const named = (open: Item[], text: string, zh: boolean) => open.filter((i) => !i.off && !i.busy && i.say.en && text.includes(zh ? i.name.zh : i.name.en));
 
@@ -30,7 +33,7 @@ export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; 
   // The session's own language, not the page's: this text becomes part of the conversation.
   const auto = s.chinese ? s.request.zh : s.request.en;
   const text = draft ?? auto;
-  const next = s.running || s.asking ? [] : s.next;
+  const next = going(s) || s.asking ? [] : s.next;
   const one = !hushed && next.length === 1 ? next[0] : "";
   const ghost = !one ? "" : !text ? capital(one) : text === auto ? (s.chinese ? `，然后${one}` : `, then ${small(one)}`) : "";
   const picks = !text && next.length > 1 ? next : [];
@@ -103,7 +106,7 @@ export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; 
             value={text}
             aria-label={L("Next step", "下一步")}
             aria-describedby={ghost ? hint : undefined}
-            placeholder={ghost ? "" : s.asking ? L("It is waiting for your answer there", "它在等你回去回答") : s.running ? L("Add a word", "插一句") : L("Next step", "下一步")}
+            placeholder={ghost ? "" : s.asking ? L("It is waiting for your answer there", "它在等你回去回答") : going(s) ? L("Add a word", "插一句") : L("Next step", "下一步")}
             onChange={(e) => write(e.target.value)}
             onKeyDown={keys}
           />

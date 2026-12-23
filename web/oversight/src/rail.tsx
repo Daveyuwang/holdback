@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Icon, Logo } from "./icons";
+import { Icon } from "./icons";
+import { Logo } from "./logo";
 import { useSteady } from "./picture";
 import type { List, Listed } from "./types";
 import { L, choose, useChoice, when } from "./words";
 
 /** Those with something open first, then the newest. */
 export const byNeed = (a: Listed, b: Listed) => Number(b.open > 0) - Number(a.open > 0) || b.at - a.at;
+
+/** Something is open, or there was nothing to look at yet. */
+export const pending = ({ sessions }: List) => sessions.length === 0 || sessions.some((s) => s.open > 0);
 
 /** The same picture, four pixels high. */
 const Mini = ({ s }: { s: Listed }) => (
@@ -90,8 +94,7 @@ export function Rail({ list, current, kept, pick, open, keys, leave }: { list: L
   return (
     <aside className={`rail${open ? " open" : ""}`}>
       <div className="brand">
-        <Logo />
-        holdback
+        <Logo open={pending(list)} />
         {keys}
       </div>
       <p className="proj mono" title={list.repo}>

@@ -108,9 +108,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." holdback-*.tar.gz*
+      # The notes are the section of this version in the changelog, with links that also work outside the repository.
+      - run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v start="## $version" '/^## / { on = $0 == start; next } on' CHANGELOG.md |
+            sed -E "s#\]\(([A-Za-z][^):]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" > notes.md
+          grep -q . notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "holdback $version" --notes-file notes.md holdback-*.tar.gz*
         env:
           GH_TOKEN: ${{ github.token }}

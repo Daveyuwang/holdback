@@ -107,7 +107,7 @@ function Numbers({ series, item, deeds }: { series: Series; item?: Item; deeds: 
 /** One block of the board, opened in place: the same picture as for a short session. */
 function Opened({ s, k, deeds }: { s: Session; k: number; deeds: Deeds }) {
   const url = `/api/session?session=${encodeURIComponent(s.id)}&view=board&part=${k}`;
-  const { data, refresh } = useFeed<Part>(url, () => 60_000);
+  const { data, refresh } = useFeed<Part>(url);
   const box = useRef<HTMLElement>(null);
   useEffect(() => void refresh(), [s, refresh]);
   useEffect(() => {

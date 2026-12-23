@@ -56,6 +56,17 @@ export function Notes() {
   );
 }
 
+let jumped = false;
+/** After a jump, the keyboard and the screen reader go on at the heading of the page, as soon as it is there. */
+export const jump = () => {
+  jumped = true;
+};
+export const land = (heading: HTMLElement | null) => {
+  if (!heading || !jumped) return;
+  jumped = false;
+  heading.focus({ preventScroll: true });
+};
+
 /** Instead of what was asked for: why it is not there, and the command that helps when there is one. */
 export function Trouble({ problem }: { problem: Problem }) {
   const title = { key: L("Open holdback again", "请重新打开 holdback"), gone: L("holdback isn't running", "holdback 没在运行"), refused: L("Can't read this session", "读不出这个会话") }[problem.kind];

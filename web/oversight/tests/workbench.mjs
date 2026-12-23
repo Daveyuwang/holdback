@@ -78,8 +78,9 @@ export async function workbench({ pace = 30, args = ["demo"], lang = "zh" } = {}
     for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) if (done(await see(name))) return;
     throw new Error(`the session ${name} never got there`);
   };
-  /** What reached the agent of a session, word for word as its client recorded it. */
-  const heard = async (name) => {
+  /** What reached the agent of a session, word for word as its client recorded it. Waits for `n` messages. */
+  const heard = async (name, n = 0) => {
+    for (const end = Date.now() + 10_000; n && Date.now() < end && (await heard(name)).length < n; ) await sleep(50);
     const rows = readFileSync(await record(name), "utf8").trim().split("\n").filter((l) => !l.startsWith("{broken")).map((l) => JSON.parse(l));
     return rows.filter((r) => r.type === "user").map((r) => `${r.message.content}`.match(/from command "Stop": ([^]*)\n<\/system-reminder>/)?.[1]).filter(Boolean);
   };

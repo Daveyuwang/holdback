@@ -181,7 +181,6 @@ pub fn build_steering_packet(repo: &RepoContext, report: &AuditReport, rejection
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn lock_detects_post_lock_modification() {
@@ -189,13 +188,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hb-lock-test-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join("lib.rs"), "fn ok() -> i32 { 1 }\n").unwrap();
-        let repo = RepoContext {
-            root: root.clone(),
-            canon_root: root.canonicalize().ok(),
-            git_dir: Some(root.join(".git")),
-            tracked_files: HashSet::from(["lib.rs".to_string()]),
-            dirty_files: HashSet::new(),
-        };
+        let repo = RepoContext::made_up(&root, Some(root.join(".git")), &["lib.rs"]);
 
         lock_files(&repo, "core:lib", &["lib.rs".into()], "verified unit").unwrap();
         assert!(check_lock_violations(&repo).is_empty());

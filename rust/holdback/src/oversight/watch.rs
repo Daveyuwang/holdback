@@ -1,6 +1,6 @@
 //! The workbench: a page on this computer that shows what each agent session left open, and takes the user's answer
 //! back to the session. `/api/*` needs this start's token.
-use crate::oversight::desk::{Desk, Unsent};
+use crate::oversight::desk::{Desk, Eye, Unsent};
 use crate::oversight::example::{self, Example};
 use crate::oversight::trace;
 use anyhow::{Context, Result, bail};
@@ -17,12 +17,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("../../../../web/oversight/dist/index.html");
 /// The page is one file. It loads nothing, talks to this server only, and nothing may frame it.
 const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const PORT: u16 = 8788;
+/// An answer says in this header which state it shows, so that the page can ask for what came after.
+const MARK: &str = "x-holdback-mark";
+/// How long a request waits for news, how soon it looks again at first, and how soon when nothing has happened for long.
+const PATIENCE: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_millis(250);
+const SLOW: Duration = Duration::from_secs(1);
 /// A workbench in the background ends when no page asked for anything for this many seconds.
 const IDLE: u64 = 30 * 60;
 
@@ -58,7 +64,11 @@ impl Bench {
 /// Runs a request of the page off the async threads, since it reads files and asks git.
 async fn answer(st: Arc<Bench>, f: impl FnOnce(&Bench) -> Result<Value> + Send + 'static) -> Response {
     match tokio::task::spawn_blocking(move || f(&st)).await {
-        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Ok(mut v)) => {
+            // The text stays the same as long as it says the same, whatever the mark is.
+            let mark = v.as_object_mut().and_then(|o| o.remove("mark"));
+            ([(MARK, mark.as_ref().and_then(Value::as_str).unwrap_or_default().to_string())], Json(v)).into_response()
+        }
         Ok(Err(e)) => {
             let mut body = json!({"error": e.to_string()});
             // A session that cannot be read says so, so that the page can tell it from a refused request.
@@ -84,6 +94,31 @@ async fn session(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
         b.at(id, |d| d.session(id, far, q.get("part").and_then(|p| p.parse().ok())))
     })
     .await
+}
+
+/// Answers with the marks of the list of `repo` and of `session`, as soon as one of them is not the one that the page
+/// has. A page that asked again and again instead would show news later and keep the computer busy.
+async fn news(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    let q = Arc::new(q);
+    let until = Instant::now() + PATIENCE;
+    let (mut eye, mut rest) = (Eye::default(), TICK);
+    loop {
+        let (b, asked) = (st.clone(), q.clone());
+        let looked = tokio::task::spawn_blocking(move || {
+            let of = |k: &str| asked.get(k).map(String::as_str);
+            let (list, one) = b.at(of("session").or(of("repo")).unwrap_or(""), |d| d.news(of("repo"), of("session"), &mut eye));
+            let answer = json!({"list": list.to_string(), "one": one.to_string()});
+            let same = ["list", "one"].iter().all(|k| of(k).is_none_or(|had| answer[k] == had));
+            (eye, answer, same)
+        });
+        let Ok((seen, answer, same)) = looked.await else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        eye = seen;
+        if !same || Instant::now() > until {
+            return Json(answer).into_response();
+        }
+        tokio::time::sleep(rest).await;
+        rest = (rest * 6 / 5).min(SLOW);
+    }
 }
 
 async fn file(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
@@ -199,6 +234,7 @@ fn router_noting(desk: Desk, token: String, pace: Duration, asked: Arc<AtomicU64
     let api = Router::new()
         .route("/api/sessions", get(sessions))
         .route("/api/session", get(session))
+        .route("/api/news", get(news))
         .route("/api/file", get(file))
         .route("/api/kept", get(kept))
         .route("/api/value", get(value))
@@ -297,6 +333,9 @@ pub async fn demo_cmd(args: &[String]) -> Result<()> {
 }
 
 pub async fn watch_cmd(args: &[String]) -> Result<()> {
+    // Each thread that reads sessions keeps memory for every pattern it met, and more than three are hardly faster.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(3));
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
     let o = options(args)?;
     let desk = Desk::at(o.repo.clone(), None, o.report.clone());
     let session = o.session.as_deref().map(|s| desk.find(s)).transpose()?;
@@ -435,7 +474,7 @@ mod tests {
 
         fn routes(&self) -> Vec<(&'static str, String)> {
             let id = &self.id;
-            vec![("GET", "/api/sessions".into()), ("GET", format!("/api/session?session={id}")), ("GET", format!("/api/file?session={id}&path=src/app.py")), ("GET", format!("/api/kept?session={id}")), ("GET", format!("/api/value?session={id}&item={}", self.item)), ("GET", "/api/version".into()), ("POST", "/api/do".into())]
+            vec![("GET", "/api/sessions".into()), ("GET", format!("/api/session?session={id}")), ("GET", format!("/api/news?session={id}&one=0")), ("GET", format!("/api/file?session={id}&path=src/app.py")), ("GET", format!("/api/kept?session={id}")), ("GET", format!("/api/value?session={id}&item={}", self.item)), ("GET", "/api/version".into()), ("POST", "/api/do".into())]
         }
     }
 
@@ -485,6 +524,31 @@ mod tests {
         let plain = reqwest::Client::new().post(format!("http://{}/api/do", s.addr)).header(crate::server::SECRET_HEADER, &s.token).header("content-type", "text/plain");
         assert_eq!(plain.body("{}").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(std::fs::read_dir(s.dir.join("state")).unwrap().count(), 1);
+    }
+
+    /// A page waits at `/api/news`. It hears nothing while nothing happens, and soon when something does.
+    #[tokio::test]
+    async fn a_waiting_page_hears_of_what_changed_and_of_nothing_else() {
+        let s = serve("news").await;
+        let mark = async |path: String| {
+            let r = s.ask("GET", &path).header(crate::server::SECRET_HEADER, &s.token).send().await.unwrap();
+            r.headers()[MARK].to_str().unwrap().to_string()
+        };
+        let session = format!("/api/session?session={}", s.id);
+        let (list, one) = (mark("/api/sessions".into()).await, mark(session.clone()).await);
+        let news = |list: &str, one: &str| format!("/api/news?session={}&list={list}&one={one}", s.id);
+        let within = async |ms: u64, path: String| tokio::time::timeout(Duration::from_millis(ms), s.get(&path)).await.ok();
+        assert_eq!(within(1500, news(&list, &one)).await, None, "nothing happened");
+        assert_eq!(within(1500, news(&list, "1")).await, Some(json!({"list": list, "one": one})), "the page shows something else");
+        let (heard, ()) = tokio::join!(within(3000, news(&list, &one)), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Scribe::new(Path::new(&s.id), &s.dir, crate::oversight::mail::now_ms() / 1000, 2000).user("Go on");
+        });
+        let heard = heard.expect("the page hears that the session went on");
+        assert!(heard["list"] != list.as_str() && heard["one"] != one.as_str(), "{heard}");
+        assert_eq!((heard["list"].as_str().unwrap(), heard["one"].as_str().unwrap()), (mark("/api/sessions".into()).await.as_str(), mark(session).await.as_str()));
+        std::fs::remove_file(&s.id).unwrap();
+        assert_eq!(within(3000, news("1", heard["one"].as_str().unwrap())).await.unwrap()["one"], "0", "the record is gone");
     }
 
     /// What an agent wrote is shown as text. Should any of it get into the page as code, it finds nothing to load,

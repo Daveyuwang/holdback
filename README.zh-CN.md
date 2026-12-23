@@ -1,4 +1,9 @@
-# holdback：提交前，知道 agent 还有什么没做完
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+  <img alt="holdback" src="docs/logo.svg" height="52">
+</picture>
+
+# 提交前，知道 agent 还有什么没做完
 
 [![最新版本](https://img.shields.io/github/v/release/Daveyuwang/holdback?label=release)](https://github.com/Daveyuwang/holdback/releases/latest)
 [![Linux CI](https://github.com/Daveyuwang/holdback/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Daveyuwang/holdback/actions/workflows/ci.yml)

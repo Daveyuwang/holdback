@@ -3,8 +3,9 @@ import { type Problem, act, remember, start, useFeed } from "./api";
 import { Empty } from "./empty";
 import { HeldPage } from "./held";
 import { Icon } from "./icons";
-import { Notes, Tips, Trouble } from "./notes";
-import { Keys, Rail, byNeed } from "./rail";
+import { Sign, icon } from "./logo";
+import { Notes, Tips, Trouble, jump, land } from "./notes";
+import { Keys, Rail, byNeed, pending } from "./rail";
 import { SessionPage } from "./session";
 import type { List } from "./types";
 import { L, useChoice } from "./words";
@@ -70,7 +71,7 @@ export function Workbench() {
   const example = useExample();
   const repo = example.wanted ? example.made?.repo : start.repo;
   const url = repo === undefined ? null : `/api/sessions${repo && `?repo=${encodeURIComponent(repo)}`}`;
-  const { data, problem: missing, refresh } = useFeed<List>(url, (l) => (l?.sessions.some((s) => s.running) ? 4_000 : 15_000));
+  const { data, problem: missing, refresh } = useFeed<List>(url, "list");
   const problem = example.problem ?? missing;
   // While the example is made, what was there before stays.
   const last = useRef<List | null>(null);
@@ -90,9 +91,11 @@ export function Workbench() {
   const id = there || first.current;
   const total = list?.sessions.reduce((n, s) => n + s.open, 0) ?? 0;
 
+  const door = !list || pending(list);
   useEffect(() => {
     document.title = `${total ? `(${total}) ` : ""}holdback`;
-  }, [total]);
+    document.querySelector<HTMLLinkElement>("link[rel=icon]")!.href = icon(door);
+  }, [total, door]);
   useEffect(() => {
     remember(id, example.wanted);
   }, [id, example.wanted]);
@@ -107,13 +110,14 @@ export function Workbench() {
   if (!list) return <main className="main" aria-busy="true" />;
 
   const go = (toKept: boolean, to = id) => {
+    if (slim || toKept) jump();
+    if (toKept === kept && to === id) land(document.querySelector("h1"));
     showKept(toKept);
     pick(to);
     setMenu(false);
     requestAnimationFrame(() => {
       scrollTo(0, 0);
       document.querySelector(".main")?.scrollTo(0, 0);
-      if (slim || toKept) document.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
     });
   };
   const keys = <Keys guarded={list.guarded} here={kept} openKept={() => go(!kept)} />;
@@ -124,6 +128,7 @@ export function Workbench() {
       {slim && (
         <div className="topbar">
           <button className="cur" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            <Sign open={door} />
             <span>{kept ? L("Kept here", "留在本机") : title}</span>
             {total > 0 && <i className="n">{total}</i>}
             <Icon name="down" />

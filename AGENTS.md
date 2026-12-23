@@ -26,7 +26,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `oversight/scribe.rs`, `example.rs` | Writes transcripts for tests and for the made-up project of `holdback demo` |
 | `oversight/ledger.rs`, `steer.rs` | The finding codes `A0` to `A7` of `holdback audit`, and locks |
 | `rust/holdback/tests/next.rs` | The built program and the plugin's scripts with a pretend client |
-| `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
+| `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `src/logo.tsx` draws the logo; `docs/logo.svg` and `docs/logo-dark.svg` are the same shapes. `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |
@@ -36,11 +36,11 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `rust/holdback/src/hooks.rs` | Hook mode: Claude Code hook events in, hook answers out |
 | `rust/holdback/src/service.rs` | Background proxy service (`holdback service install\|uninstall\|status`): LaunchAgent on macOS, `systemd --user` on Linux |
 | `rust/holdback/src/setup.rs` | Multi-harness `holdback init`, `holdback setup`, and `holdback doctor [--json]` across Claude Code, Codex, OpenCode, `dsh`, Antigravity (unsupported), and generic |
-| `install.sh`, `.github/workflows/release.yml` | The install script; the tag-triggered build, clean-machine check and draft release |
+| `install.sh`, `.github/workflows/release.yml` | The install script; the tag-triggered build, clean-machine check and draft release, whose notes are the section of the version in `CHANGELOG.md` |
 | `rust/holdback/src/protocols.rs` | Anthropic Messages, OpenAI Chat Completions and Responses payload walking |
 | `rust/holdback/src/server.rs` | axum proxy, streaming rewrite, status page at `/_holdback` |
 | `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, carries messages from the workbench (`hooks/next.sh`), and adds `/holdback:status`, `/holdback:next` and `/holdback:board` |
-| `bench` | Python benchmarks and checks that need no provider key. They call the `holdback` binary |
+| `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `speed.mjs` times the workbench on a made-up project with long sessions |
 | `bench/manual` | Checks that call a model or need a signed-in client. Run them when the detector, a rule or a client changes |
 | `distill` | The distilled student's training data from pinned public sources, its training, and test sets beyond the benchmarks; see `distill/README.md` |
 
@@ -61,7 +61,7 @@ to `~/.cache/holdback/holdback-student`, and `HOLDBACK_DETECTOR=privacy-filter h
 `HOLDBACK_STUDENT_DIR` or `HOLDBACK_MODEL_DIR` is set, because their fixtures belong to the pinned files.
 `models.rs` pins both models' revisions and SHA-256 sums; a new published model means new pins there and a new
 fixture from `distill/fixture.py`. CI runs the same steps on
-Linux on every push. The release workflow builds all four targets and checks macOS
+Linux for every pull request. The release workflow builds all four targets and checks macOS
 and Linux on clean runners; it runs on a tag and on request, because macOS minutes cost more. Check macOS
 locally before a normal push.
 
@@ -105,7 +105,7 @@ Run the checks that cover what changed.
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
 | `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/manual/check_proxy.py`, then `bench/manual/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
-| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if the page changed, then `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, `(cd web/oversight && npm test)` and `uv run python bench/oversight_eval.py --check`. `PAGE=dist/index.html npm test` tests a page that is not in the binary yet. When the page looks different, run `node record.mjs` in `web/oversight` |
+| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if the page changed, then `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, `(cd web/oversight && npm test)`, `uv run python bench/oversight_eval.py --check` and `node bench/speed.mjs --check`. To compare with an earlier program, pass `--bin OLD --bin NEW`. `PAGE=dist/index.html npm test` tests a page that is not in the binary yet. When the page looks different, run `node record.mjs` in `web/oversight` |
 | `hooks.rs`, `hook.sh` | `bench/manual/check_hooks.py` and `bench/manual/real_eval.py`, on more than one model |
 | `mail.rs`, `next.sh` | `cargo test --release --test next`. After a change of the client's hook format, also try it in a real session |
 | A rule that changes what hook mode saves | `bench/manual/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |

@@ -540,7 +540,7 @@ fn tree(trace: &SessionTrace, log: &Log, repo: &RepoContext, cfg: &OversightConf
     let started = trace.marks.started;
     let changes = started.map_or_else(|| repo.head(), |t| repo.commit_before(t)).and_then(|b| repo.changes_since(&b, &files));
     let known = changes.is_some() && started.is_some();
-    let mut rows = changes.unwrap_or_default();
+    let mut rows = changes.map(Arc::unwrap_or_clone).unwrap_or_default();
     let ended = trace.marks.ended.unwrap_or(u64::MAX);
     for rel in &log.files {
         // Once someone has committed the file after the session, the difference holds their work too.
@@ -758,7 +758,7 @@ mod tests {
         std::fs::write(dir.join("src/total.rs"), code.replace("items.iter().sum()", "0 // rewritten by hand")).unwrap();
         git(&dir, START + 50_000, &["commit", "-qam", "By hand"]);
         let repo = RepoContext::discover(&dir);
-        let later = Later { commits: repo.commits_since(START + 40).into_iter().flat_map(|c| c.files.into_iter().map(move |f| (f, c.at))).collect(), ..Default::default() };
+        let later = Later { commits: repo.commits_since(START + 40).iter().flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
         let v = View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &later, vec![], START, START + 90_000);
         assert!(v.lines("src/total.rs", true)["lines"].as_array().unwrap().iter().any(|l| l[2].as_str().unwrap().contains("min(900)")));
         assert!(v.items.is_empty(), "{:?}", v.items);
@@ -851,7 +851,7 @@ mod tests {
         let repo = RepoContext::discover(Path::new(&dir));
         let cfg = OversightConfig::load(&repo.root);
         let t = Instant::now();
-        let list = crate::oversight::trace::list_sessions(&repo.root);
+        let list = crate::oversight::trace::Finder::default().list(Path::new(&std::env::var("HOME").unwrap()), &repo.root);
         eprintln!("{} sessions listed in {:?}", list.len(), t.elapsed());
         let all = Instant::now();
         for s in &list {

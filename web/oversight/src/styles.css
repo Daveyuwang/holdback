@@ -34,8 +34,8 @@ code, .mono { font-family: var(--mono); font-size: 13px; letter-spacing: -.01em;
 /* frame */
 .app { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 .rail { display: flex; flex-direction: column; padding: 16px 10px 10px; background: var(--side); overflow: auto; }
-.brand { display: flex; align-items: center; gap: 9px; padding: 0 4px 0 10px; color: var(--ink); font-size: 15px; font-weight: 700; letter-spacing: -.02em; }
-.brand > svg { width: 20px; height: 17px; }
+.brand { display: flex; align-items: center; padding: 0 4px 0 10px; color: var(--ink); }
+.logo { width: 131px; height: 25px; }
 .brand .keys { margin-left: auto; }
 .keys.off { color: var(--ink); }
 .keys.off::after { content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 4px; background: var(--pen); box-shadow: 0 0 0 2px var(--side); }
@@ -272,8 +272,10 @@ kbd { display: inline-block; height: 20px; margin-left: 9px; padding: 0 7px; bor
 .picks { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .pick { height: 34px; padding: 0 14px; border-radius: 10px; background: var(--raise); box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink); font-size: 13.5px; font-weight: 550; }
 .pick:hover { background: var(--hover); }
-.pulse { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--pass); animation: pulse 1.6s ease-out infinite; }
-@keyframes pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--pass) 60%, transparent); } 70%, to { box-shadow: 0 0 0 7px transparent; } }
+.pulse { position: relative; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--pass); }
+/* Only the scale and the opacity move, which costs the page nothing while it stays open. */
+.pulse::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: inherit; animation: pulse 1.6s ease-out infinite; }
+@keyframes pulse { from { opacity: .55; } 70%, to { scale: 2.7; opacity: 0; } }
 .turn.mine { background: var(--muted); }
 .turn.mine b { position: absolute; top: -12px; left: 0; width: 13px; height: 11px; background: var(--ink); clip-path: polygon(0 0, 100% 50%, 0 100%); pointer-events: auto; }
 .turn.wait { background: repeating-linear-gradient(180deg, var(--muted) 0 3px, transparent 3px 7px); }
@@ -324,9 +326,10 @@ kbd { display: inline-block; height: 20px; margin-left: 9px; padding: 0 7px; bor
   .main { overflow: visible; }
   .page { padding: 18px 24px 60px; }
   .topbar { position: sticky; z-index: 15; top: 0; display: flex; align-items: center; height: 52px; padding: 0 8px 0 16px; background: var(--bg); border-bottom: 1px solid var(--line); color: var(--ink); }
-  .topbar .cur { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; height: 52px; font-weight: 600; }
+  .topbar .cur { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; height: 52px; margin-left: -8px; padding: 0 8px; outline-offset: -4px; font-weight: 600; }
   .topbar .cur span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .topbar .cur .n { flex: none; }
+  .topbar .cur .n, .topbar .sign { flex: none; }
+  .topbar .sign { width: 17px; height: 22px; margin-right: 4px; }
   .topbar .keys.off::after { box-shadow: 0 0 0 2px var(--bg); top: 9px; right: 9px; }
   .rail { display: none; position: fixed; z-index: 14; inset: 52px 0 0; }
   .rail.open { display: flex; }
