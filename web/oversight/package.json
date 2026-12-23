@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test --test-force-exit --test-concurrency=1 tests/",
+    "test": "node --test --test-force-exit --test-concurrency=1 tests/*.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
