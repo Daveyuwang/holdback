@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { type Problem, act, get, useFeed } from "./api";
-import { Icon } from "./icons";
-import { Trouble, land, tell } from "./notes";
+import { Icon, Spin } from "./icons";
+import { Trouble, Wait, land, tell } from "./notes";
 import type { Guard, Held } from "./types";
 import { L } from "./words";
 
@@ -100,15 +100,17 @@ function Wall({ session, values, through }: { session: string; values: Held[]; t
   );
 }
 
+/** Where that page comes from. */
+export const guards = (repo: string, session: string) => `/api/kept?repo=${encodeURIComponent(repo)}${session && `&session=${encodeURIComponent(session)}`}`;
+
 /** What stayed on this computer in a session, and the switches of the protection. */
 export function HeldPage({ session, repo, changed }: { session: string; repo: string; changed: (on: boolean) => void }) {
-  const url = `/api/kept?repo=${encodeURIComponent(repo)}${session && `&session=${encodeURIComponent(session)}`}`;
-  const { data, problem, refresh } = useFeed<Guard>(url, 60_000);
+  const { data, problem, refresh } = useFeed<Guard>(guards(repo, session), 60_000);
   const last = useRef<Guard | null>(null);
   if (data) last.current = data;
   const [busy, setBusy] = useState("");
   const g = data ?? last.current;
-  if (!g) return problem ? <Trouble problem={problem} /> : <div className="page" aria-busy="true" />;
+  if (!g) return problem ? <Trouble problem={problem} /> : <Wait />;
 
   const failed = (e: unknown) => tell((e as Problem).kind === "gone" ? L("holdback isn't running", "holdback 没在运行") : (e as Problem).text, { bad: true });
   const change = async (what: string, more: object, then?: (r: { note?: string | null }) => void) => {
@@ -146,7 +148,7 @@ export function HeldPage({ session, repo, changed }: { session: string; repo: st
                 </div>
                 {c.able ? (
                   busy.startsWith("switch") && busy.includes(`"${c.id}"`) ? (
-                    <Icon name="spin" />
+                    <Spin />
                   ) : (
                     <Switch
                       on={c.on}

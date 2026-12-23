@@ -3,7 +3,6 @@ const PATHS = {
   check: <path d="m5 12.5 4.5 4.5L19 7.5" />,
   cross: <path d="m6.5 6.5 11 11m0-11-11 11" />,
   ask: <path d="M8.5 9a3.5 3.5 0 1 1 5 3.2c-1 .5-1.5 1.2-1.5 2.3M12 18.5v.1" />,
-  spin: <path d="M12 4a8 8 0 1 1-8 8" />,
   copy: <><rect x="9" y="9" width="11" height="11" rx="2.5" /><path d="M5 15H4V4h11v1" /></>,
   undo: <path d="M4 9h10a5.5 5.5 0 0 1 0 11H9M4 9l4.5-4.5M4 9l4.5 4.5" />,
   next: <path d="m9 6 6 6-6 6" />,
@@ -25,10 +24,11 @@ const PATHS = {
   near: <><path d="M4 12h16" /><circle cx="9" cy="12" r="2.6" fill="var(--bg)" /><path d="M16 8v8" /></>,
 } as const;
 
-export type Name = keyof typeof PATHS;
-
-export const Icon = ({ name }: { name: Name }) => (
-  <svg className={name === "spin" ? "i spin" : "i"} viewBox="0 0 24 24" aria-hidden="true">
+export const Icon = ({ name }: { name: keyof typeof PATHS }) => (
+  <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
     {PATHS[name]}
   </svg>
 );
+
+/** Something is under way. A box and not a drawing, because browsers turn a box without repainting it. */
+export const Spin = () => <i className="i spin" aria-hidden="true" />;

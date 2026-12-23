@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { Icon } from "./icons";
+import { useRef } from "react";
+import { Icon, Spin } from "./icons";
 import { Asked, Block, type Deeds, Tag, order } from "./items";
+import { useLeave, useNew } from "./motion";
 import type { Check, File, Item, Picture, Result } from "./types";
 import { L, count, say } from "./words";
 
@@ -16,16 +17,6 @@ export function useSteady(keys: string[]): string[] {
   const was = useRef<string[]>([]);
   for (const k of keys) if (!was.current.includes(k)) was.current.push(k);
   return [...keys].sort((a, b) => was.current.indexOf(a) - was.current.indexOf(b));
-}
-
-/** True for a moment after the first drawing, in which the picture plays from left to right. */
-export function usePlay(): string {
-  const [on, set] = useState(true);
-  useEffect(() => {
-    const timer = window.setTimeout(() => set(false), 1400);
-    return () => clearTimeout(timer);
-  }, []);
-  return on ? " play" : "";
 }
 
 /** One check: a thick line while its result holds, a dashed one once the code changed. */
@@ -60,7 +51,7 @@ export function CheckRow({ check, item, deeds, dense, busy }: { check: Check; it
       ) : item && !item.off ? (
         <Asked item={item} deeds={deeds} />
       ) : (
-        <span className="state">{busy && <Icon name="spin" />}</span>
+        <span className="state">{busy && <Spin />}</span>
       )}
       <span className="sr">{words}</span>
     </li>
@@ -74,6 +65,9 @@ export const Counts = ({ file }: { file: File }) =>
       {file.minus > 0 && <span className="minus"> −{file.minus}</span>}
     </span>
   );
+
+/** From the last change of a file to what is open about it. */
+const Thread = ({ x }: { x: number }) => <i ref={useLeave<HTMLElement>()} className="thread" style={at(x)} />;
 
 function FileRow({ file, item, deeds, flat }: { file: File; item?: Item; deeds: Deeds; flat?: boolean }) {
   const hot = item && !item.off;
@@ -90,7 +84,7 @@ function FileRow({ file, item, deeds, flat }: { file: File; item?: Item; deeds: 
         </button>
       )}
       <div className="track">
-        {hot && end !== undefined && <i className="thread" style={at(end)} />}
+        {hot && end !== undefined && <Thread x={end} />}
         {file.ticks.map((x, i) => (
           <i key={i} className={`tick${hot && x === end ? " hot" : ""}`} style={at(x)} />
         ))}
@@ -151,7 +145,7 @@ export function Kept({ p, n, open, guard }: { p: Pick<Picture, "kept">; n: numbe
 /** A session, or one block of its board: a row per check, a row per file, and what stayed on this computer. */
 export function Tape({ p, open, deeds, kept, busy, more, setMore }: { p: Picture; open: Item[]; deeds: Deeds; kept?: React.ReactNode; busy?: string | null; more: boolean; setMore?: (more: boolean) => void }) {
   const flat = !setMore;
-  const play = usePlay();
+  const fresh = useNew();
   const of = (key: string) => open.find((i) => i.key === key);
   const lane = (c: Check) => open.find((i) => i.lane === c.key);
   const inFile = (f: File) => open.find((i) => i.file === f.path);
@@ -172,7 +166,7 @@ export function Tape({ p, open, deeds, kept, busy, more, setMore }: { p: Picture
   const drop = old >= 0 && !p.gaps.length && { ...at(checks[old].from), top: old * LANE + 38, height: rows * LANE + 24 + (row < 0 ? shown.length : row) * LANE - (old * LANE + 38) };
 
   return (
-    <section className={`tape${p.dense ? " dense" : ""}${play}`} aria-label={L("What happened", "经过")}>
+    <section className={`tape${p.dense ? " dense" : ""}${fresh}`} aria-label={L("What happened", "经过")}>
       <Around p={p} />
       {drop && <i className="drop-line" style={drop} />}
       {rows > 0 && (

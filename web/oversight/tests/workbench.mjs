@@ -30,11 +30,11 @@ const free = () =>
   });
 
 /** Starts `holdback demo`. `pace` is the time the pretend agent takes for a step. */
-export async function workbench({ pace = 30, args = ["demo"], lang = "zh" } = {}) {
-  if (!existsSync(BINARY)) throw new Error(`no ${BINARY}; run cargo build --release first`);
+export async function workbench({ pace = 30, args = ["demo"], lang = "zh", bin = BINARY } = {}) {
+  if (!existsSync(bin)) throw new Error(`no ${bin}; run cargo build --release first`);
   const home = mkdtempSync(join(tmpdir(), "holdback-page-"));
   const env = { PATH: process.env.PATH, HOME: home, HOLDBACK_STATE_DIR: join(home, "state"), HOLDBACK_CONFIG_DIR: join(home, "config"), HOLDBACK_NO_BROWSER: "1", HOLDBACK_NO_SERVICE_CTL: "1", HOLDBACK_PORT: "9" };
-  const child = spawn(BINARY, [...args, "--no-open", "--port", `${await free()}`, "--pace", `${pace}`], { env, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(bin, [...args, "--no-open", "--port", `${await free()}`, "--pace", `${pace}`], { env, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
   // A test that ran out of time leaves nothing behind either.
   process.once("exit", () => {
     child.kill("SIGKILL");
@@ -116,7 +116,7 @@ export async function visit(chrome, bench, options = {}) {
     go: async (name) => {
       await page.js(`(() => { const e = [...document.querySelectorAll(".ses")].find((e) => ${q(SESSIONS[name].title)}.some((t) => e.title.startsWith(t))); if (!e) throw new Error("no session ${name}"); e.click(); })()`);
       await page.until(`document.querySelector(".ses[aria-current=page]") && document.querySelector(".who, h1")`, `the session ${name}`);
-      await page.until(`document.querySelector("#say")`, `the box of ${name}`);
+      await page.until(`document.querySelector(".main[aria-busy=false] #say")`, `the box of ${name}`);
     },
     /** How many things are open here, as the list says. */
     open: () => page.js(`parseInt(document.querySelector(".ses[aria-current] .n")?.textContent ?? "0")`),

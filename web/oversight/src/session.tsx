@@ -5,7 +5,8 @@ import { Dock, going, named } from "./dock";
 import { Files } from "./files";
 import { Icon } from "./icons";
 import type { Deeds } from "./items";
-import { Trouble, copy, land, tell } from "./notes";
+import { leave, still, useChange, useNew } from "./motion";
+import { Trouble, Wait, copy, land, tell } from "./notes";
 import { Kept, Tape } from "./picture";
 import type { Item, Lines, Session } from "./types";
 import { L, say, span, when } from "./words";
@@ -15,8 +16,6 @@ const TAKES = 5_000;
 
 type Sent = { id?: string; unsent?: "secret" | "away" | "empty" };
 
-const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-
 function flash(e: Element | null | undefined) {
   if (!e) return;
   e.classList.remove("flash");
@@ -24,9 +23,39 @@ function flash(e: Element | null | undefined) {
   e.classList.add("flash");
 }
 
-/** What the agent said, with the words marked that the record does not bear out. */
+/** Words that the record does not bear out. The pen draws over them when that is new here, and wipes off once it is settled.
+ * They are a button that breaks over lines as text does, which a <button> cannot. */
+function Mark({ item, dash, find, drawn, children }: { item?: Item; dash: boolean; find: () => void; drawn: boolean; children: string }) {
+  const [pen] = useState(drawn ? " pen" : "");
+  return item ? (
+    <a
+      role="button"
+      tabIndex={0}
+      className={`mark${dash ? " dash" : ""}${pen}`}
+      data-tip={say(item.why)}
+      onClick={find}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        find();
+      }}
+    >
+      {children}
+    </a>
+  ) : (
+    <span className="was">{children}</span>
+  );
+}
+
+/** What the agent said. Words that were marked here are told apart for as long as it stands, so that the yellow can go. */
 function Told({ s, item }: { s: Session; item?: Item }) {
-  if (!s.said.length) return <h1 tabIndex={-1} ref={land}>{s.title}</h1>;
+  const now = { said: s.said.length ? s.said : [[s.title, false] as const], dash: s.partial, marked: !!item };
+  const text = now.said.map(([words]) => words).join("");
+  const last = useRef({ text, ...now });
+  if (item || last.current.text !== text) last.current = { text, ...now };
+  const { said, dash, marked } = last.current;
+  const h1 = useChange<HTMLHeadingElement>(text, { opacity: [0, 1], translate: ["0 8px", "0 0"] });
+  const drawn = useNew() !== " new";
   const find = () => {
     const e = document.querySelector<HTMLElement>(`[data-open="${CSS.escape(item!.key)}"]`);
     e?.scrollIntoView({ block: "nearest" });
@@ -34,23 +63,32 @@ function Told({ s, item }: { s: Session; item?: Item }) {
     e?.focus();
   };
   return (
-    <h1 tabIndex={-1} ref={land}>
-      {s.said.map(([text, marked], i) =>
-        marked && item ? (
-          <button key={i} className={`mark${s.partial ? " dash" : ""}`} data-tip={say(item.why)} onClick={find}>
-            {text}
-          </button>
+    <h1
+      tabIndex={-1}
+      ref={(e) => {
+        h1.current = e;
+        land(e);
+      }}
+    >
+      {said.map(([words, open], i) =>
+        open && (item || (marked && !dash)) ? (
+          <Mark key={i} item={item} dash={dash} find={find} drawn={drawn}>
+            {words}
+          </Mark>
         ) : (
-          text
+          words
         ),
       )}
     </h1>
   );
 }
 
+/** Where the page of a session comes from. */
+export const page = (id: string) => `/api/session?session=${encodeURIComponent(id)}`;
+
 export function SessionPage({ id, board, draft, setDraft, guard, showKept, changed }: { id: string; board: boolean; draft: string | undefined; setDraft: (text: string | undefined) => void; guard: boolean | "next" | null; showKept: () => void; changed: () => void }) {
   const [view, setView] = useState<"" | "board" | "steps">(board ? "board" : "");
-  const url = `/api/session?session=${encodeURIComponent(id)}${view && `&view=${view}`}`;
+  const url = `${page(id)}${view && `&view=${view}`}`;
   const { data, problem, refresh } = useFeed<Session>(url, "one");
   // Changing the view asks anew. Until the answer is here, the old picture stays.
   const last = useRef<Session | null>(null);
@@ -121,7 +159,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
     lost.current = s?.lost ?? null;
   }, [s]);
 
-  if (!s) return problem ? <Trouble problem={problem} /> : <div className="page" aria-busy="true" />;
+  if (!s) return problem ? <Trouble problem={problem} /> : <Wait />;
   const open = s.open.filter((i) => !i.off);
   const lang = (t: { en: string; zh: string }) => (s.chinese ? t.zh : t.en);
   const canSend = s.reach === "send" && !problem;
@@ -134,7 +172,10 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
       if (r.id) {
         waiting.current = { id: r.id, text, at: Date.now() };
         setTimeout(() => void refresh().then(check), TAKES + 100);
-        if (whole && box.current === draft) setDraft(undefined);
+        if (whole && box.current === draft) {
+          leave(document.querySelector<HTMLElement>(".mirror > span"), "sent");
+          setDraft(undefined);
+        }
         tell(L("Sent", "已送出"));
       } else if (r.unsent === "secret") tell(L("Not sent. There is a key or password in it", "没有送出，里面有密钥或密码"), { bad: true });
       else if (r.unsent === "away") missed(text);

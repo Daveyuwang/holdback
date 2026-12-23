@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+/** SLOW=6 makes the page as slow as on a busy computer, where a test that does not wait for something fails. */
+const SLOW = Number(process.env.SLOW ?? 1);
 
 function find() {
   const names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"];
@@ -79,6 +81,7 @@ export async function browser() {
     // What the page copies is kept, and the clipboard of the computer stays as it is.
     const copy = `window.COPIED = null; Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.COPIED = t; } } }); Object.defineProperty(navigator, "language", { value: ${JSON.stringify(lang)} });`;
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: copy + before });
+    if (SLOW > 1) await cdp("Emulation.setCPUThrottlingRate", { rate: SLOW });
     // With PAGE=dist/index.html the tests look at that file in place of the page inside the binary.
     if (process.env.PAGE) await cdp("Fetch.enable", { patterns: [{ urlPattern: "http://127.0.0.1:*/", requestStage: "Response" }] });
     await cdp("Page.navigate", { url });
@@ -100,10 +103,11 @@ export async function browser() {
         const { result } = await cdp("Page.captureScreenshot", { format: file.endsWith(".png") ? "png" : "jpeg", ...(file.endsWith(".png") ? {} : { quality: 88 }) });
         writeFileSync(file, Buffer.from(result.data, "base64"));
       },
-      /** Waits until `expression` is true in the page. */
+      /** Waits until `expression` is true in the page. A page that is being loaded has nothing to read yet. */
       async until(expression, what = expression, ms = 15_000) {
-        for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) if (await js(`!!(${expression})`)) return;
-        throw new Error(`never came: ${what}`);
+        let why;
+        for (const end = Date.now() + ms * SLOW; Date.now() < end; await sleep(25)) if (await js(`!!(${expression})`).catch((e) => void (why = e))) return;
+        throw new Error(`never came: ${what}`, { cause: why });
       },
     };
   }

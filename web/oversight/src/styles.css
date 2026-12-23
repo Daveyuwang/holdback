@@ -9,6 +9,7 @@
   --pop: 0 0 0 1px rgb(16 18 22 / .08), 0 12px 32px rgb(16 18 22 / .14);
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(.2, .8, .2, 1);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -28,14 +29,17 @@ code, .mono { font-family: var(--mono); font-size: 13px; letter-spacing: -.01em;
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.spin { animation: spin .8s linear infinite; }
-@keyframes spin { to { rotate: 360deg; } }
+/* Ten turns in one go: the page has nothing to do until they are over. */
+.spin { display: inline-block; border: 1.7px solid; border-right-color: transparent; border-radius: 50%; animation: spin 8s linear infinite; }
+@keyframes spin { to { rotate: 3600deg; } }
 
 /* frame */
 .app { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 .rail { display: flex; flex-direction: column; padding: 16px 10px 10px; background: var(--side); overflow: auto; }
 .brand { display: flex; align-items: center; padding: 0 4px 0 10px; color: var(--ink); }
 .logo { width: 131px; height: 25px; }
+.door { transition: translate .28s var(--ease); }
+.door.out { translate: 0 68px; }
 .brand .keys { margin-left: auto; }
 .keys.off { color: var(--ink); }
 .keys.off::after { content: ""; position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 4px; background: var(--pen); box-shadow: 0 0 0 2px var(--side); }
@@ -72,7 +76,8 @@ code, .mono { font-family: var(--mono); font-size: 13px; letter-spacing: -.01em;
 h1 { margin: 14px 0 24px; max-width: 27em; color: var(--ink); font-size: 30px; font-weight: 600; line-height: 1.36; letter-spacing: -.018em; text-wrap: balance; }
 h1.plain { margin-top: 2px; }
 h1:focus-visible { outline: none; }
-.mark { padding: .02em .14em .05em; margin: 0 -.05em; border-radius: .26em .12em .3em .14em; background: var(--mark); color: #101216; font: inherit; letter-spacing: inherit; box-decoration-break: clone; -webkit-box-decoration-break: clone; cursor: pointer; }
+.mark, .was { padding: .02em .14em .05em; margin: 0 -.05em; border-radius: .26em .12em .3em .14em; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.mark { background: var(--mark); color: #101216; cursor: pointer; }
 .mark:hover { background: var(--pen-hot); color: #101216; }
 .mark.dash { background: none; color: inherit; text-decoration: underline dashed var(--thread) 3px; text-underline-offset: 7px; border-radius: 0; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 14px; border-radius: 9px; box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink); font-size: 13.5px; font-weight: 600; white-space: nowrap; }
@@ -122,7 +127,7 @@ button.name:hover { text-decoration: underline; text-underline-offset: 3px; text
 .state .ok, .plus { color: var(--ok); }
 .minus { color: var(--bad); }
 .state .i { width: 17px; height: 17px; stroke-width: 2.4; }
-.state:has(.tag) { padding: 0; background: none; }
+.state:has(.tag:not(.gone)) { padding: 0; background: none; }
 .tag { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 8px; background: var(--pen); color: #101216; font-size: 13px; font-weight: 600; }
 button.tag:hover { background: var(--pen-hot); }
 .tag button { display: grid; place-items: center; width: 24px; height: 24px; margin-right: -7px; border-radius: 6px; }
@@ -137,9 +142,9 @@ button.tag:hover { background: var(--pen-hot); }
 .go:hover, .skip:hover { background: var(--pen-hot); }
 .go .i { width: 15px; height: 15px; stroke-width: 2.4; }
 .skip .i { width: 15px; height: 15px; stroke-width: 2.4; }
-.go:disabled::before { animation: march .5s linear infinite; }
+.go:disabled::before { margin-left: -21px; animation: march .6s linear infinite; }
 .hole :focus-visible, .tag:focus-visible { outline-offset: -3px; outline-color: #101216; }
-@keyframes march { to { background-position: 9px 0; } }
+@keyframes march { to { translate: 9px 0; } }
 .hole.set { background: var(--bg); box-shadow: inset 0 0 0 1px var(--edge); color: var(--muted); font-weight: 500; }
 .hole.set .go:hover { background: var(--hover); }
 .hole.set .go::before { background: repeating-linear-gradient(90deg, var(--edge) 0 3px, transparent 3px 9px); }
@@ -150,31 +155,57 @@ button.tag:hover { background: var(--pen-hot); }
 .turn { position: absolute; top: 0; bottom: 0; left: calc(var(--a) * 100%); width: 1px; background: var(--line); }
 .gap { position: absolute; z-index: 1; top: -4px; bottom: -4px; left: calc(var(--a) * 100%); width: calc((var(--b) - var(--a)) * 100%); border-radius: 8px; background: repeating-linear-gradient(135deg, var(--line) 0 1.5px, var(--bg) 1.5px 7px); display: grid; place-items: center; }
 .gap span { padding: 3px 9px; border-radius: 7px; background: var(--bg); color: var(--ink); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-.track > *, .over > *, .hole { transition: left .42s cubic-bezier(.3, .7, .2, 1), width .42s cubic-bezier(.3, .7, .2, 1); }
+.seg { transform-origin: left; }
+
+/* Motion shows what just changed. The picture comes in from the left once. After that, a new mark grows where something
+   happened, the others make room, and what is no longer open turns green and goes. */
+.tape.play { animation: wipe .3s cubic-bezier(.35, .1, .3, 1) backwards; }
+@keyframes wipe { from { clip-path: inset(-20px 100% -20px -20px); } to { clip-path: inset(-20px); } }
+.track > *, .over > *, .turn b, .hole, .tag { transition: left .24s var(--ease), width .24s var(--ease), height .24s var(--ease), scale .24s var(--ease), translate .24s var(--ease), opacity .24s, clip-path .28s var(--ease), background-color .2s; }
+.tape.new :is(.track > *, .over > *, .turn b, .hole, .tag, .dot .i) { transition: none; }
+.hole { clip-path: inset(-8px round 16px); }
+.dot.last .i { stroke-dasharray: 24; transition: stroke-dashoffset .22s .06s ease-out; }
+@starting-style {
+  .tape .seg { scale: 0 1; }
+  .tape .dot { scale: 0; }
+  .tape .dot.last .i { stroke-dashoffset: 24; }
+  .tape :is(.tick, .kept, .job, .thread, .line, .tag), .over > * { opacity: 0; }
+  .tape .turn b { translate: 0 12px; }
+  .tape .hole { clip-path: inset(-8px 100% -8px -8px round 16px); }
+}
+.pen { animation: pen .28s var(--ease); }
+.was { animation: rub .28s var(--ease); }
+@keyframes pen { from { background: linear-gradient(var(--mark) 0 0) 0 / 0 100% no-repeat; color: var(--ink); } to { background: linear-gradient(var(--mark) 0 0) 0 / 100% 100% no-repeat; } }
+@keyframes rub { from { background: linear-gradient(var(--mark) 0 0) 100% / 100% 100% no-repeat; color: #101216; } to { background: linear-gradient(var(--mark) 0 0) 100% / 0 100% no-repeat; } }
+/* A copy of what is no longer open. It turns green where the work was under way or the last run passed. */
+.gone { transition: none; animation: fade .16s ease-in both; }
+.tag.gone { position: absolute; right: 0; }
+.gone:has(.spin), .lane:has(.dot.pass.last) > .hole.gone { animation: shut .28s cubic-bezier(.5, 0, .2, 1) both; }
+.hole.gone > *, .gone .spin { visibility: hidden; }
+.thread.gone { transform-origin: right; animation: thin .2s ease-in both; }
+.n.gone { animation: shrink .2s ease-in both; }
+.toast.gone { animation: sink .16s ease-in both; }
+.mirror > .sent { position: absolute; inset: 0 0 auto; padding: inherit; animation: lift .22s ease-in both; }
+.box:has(.sent) textarea::placeholder { color: transparent; }
+@keyframes shut { 30% { background: var(--pass); clip-path: inset(0 round 9px); } to { background: var(--pass); clip-path: inset(0 0 0 100% round 9px); } }
+@keyframes fade { to { opacity: 0; } }
+@keyframes thin { to { scale: 0 1; } }
+@keyframes shrink { to { scale: 0; } }
+@keyframes sink { to { opacity: 0; translate: -50% 8px; } }
+@keyframes lift { to { opacity: 0; translate: 0 -22px; } }
+/* Where the user should look, after they asked. */
 .flash { animation: flash .9s ease-out; }
 @keyframes flash { 25% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--pen) 45%, transparent); } }
-/* New marks grow in where they happen. The first time, they do so from left to right. */
-.seg { animation: grow .42s cubic-bezier(.3, .7, .2, 1) both; transform-origin: left; }
-.dot { animation: pop .34s cubic-bezier(.3, 1.5, .5, 1) both; }
-.tick, .kept, .job, .thread, .line, .over > *, .state > .tag { animation: appear .22s ease-out both; }
-.hole { animation: open .46s cubic-bezier(.2, .8, .2, 1) both; }
-.play .seg, .play .dot, .play .tick, .play .kept, .play .job, .play .thread, .play .over > *, .play .state > .tag { animation-delay: calc(var(--a, .95) * 620ms); }
-.play .hole { animation-delay: 640ms; }
-@keyframes appear { from { opacity: 0; } }
-@keyframes grow { from { scale: 0 1; } }
-@keyframes pop { from { scale: 0; } }
-@keyframes open { from { clip-path: inset(0 100% 0 0 round 9px); } to { clip-path: inset(0 round 9px); } }
 
 /* the code */
 .files { margin-top: 26px; }
 .file { border: 1px solid var(--line); border-radius: 11px; overflow: clip; scroll-margin: 20px; }
 .file + .file { margin-top: 10px; }
-.file.flash { animation: flash .9s ease-out; }
 .file > header { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 7px 8px 7px 0; }
 .file > header .path { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding-left: 14px; color: var(--ink); }
 .path code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .path .dim { color: var(--muted); }
-.path .i { color: var(--muted); width: 14px; height: 14px; }
+.path .i { color: var(--muted); width: 14px; height: 14px; transition: rotate .16s var(--ease); }
 .path[aria-expanded="true"] .i { rotate: 90deg; }
 .file .count { font: 12.5px var(--mono); padding-right: 8px; }
 .rest { margin-top: 10px; }
@@ -210,10 +241,13 @@ button.tag:hover { background: var(--pen-hot); }
 .wall .rest { margin: 10px 0 0 178px; }
 .wire { position: relative; display: flex; align-items: center; min-width: 0; }
 .wire::after { content: ""; flex: 1; height: 1px; margin-left: 10px; background: var(--track); }
-.wire.go2::after { height: 2px; margin-right: -56px; background: var(--thread); position: relative; z-index: 1; }
+.wire.go2::after { height: 2px; margin-right: -56px; background: var(--thread); position: relative; z-index: 1; transform-origin: left; animation: cross .28s var(--ease); }
+@keyframes cross { from { scale: 0 1; } }
 .past2 { width: calc(var(--n) * 1ch + 18px); max-width: 100%; font: 13px var(--mono); height: 24px; border-radius: 4px; box-shadow: inset 0 0 0 2px var(--thread); background: var(--bg); }
-.held { position: relative; flex: 0 1 auto; width: calc(var(--n) * 1ch + 18px); height: 24px; padding: 0 9px; text-align: left; border-radius: 4px; background: var(--bar); font: 13px/24px var(--mono); touch-action: none; user-select: none; -webkit-user-select: none; }
-.held.peek { background: none; box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink); }
+.held { position: relative; flex: 0 1 auto; width: calc(var(--n) * 1ch + 18px); height: 24px; padding: 0 9px; text-align: left; border-radius: 4px; font: 13px/24px var(--mono); touch-action: none; user-select: none; -webkit-user-select: none; }
+.held::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--bar); transform-origin: right; transition: scale .14s var(--ease); }
+.held.peek { box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink); }
+.held.peek::before { scale: 0 1; }
 .held span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .held::after { content: ""; position: absolute; inset: -9px 0; }
 .sets { display: grid; grid-template-columns: 1fr 1fr; gap: 0 56px; margin-top: 40px; }
@@ -237,13 +271,18 @@ button.tag:hover { background: var(--pen-hot); }
 .segs button:hover { background: var(--hover); }
 .segs [aria-pressed="true"] { background: var(--ink); color: var(--bg); }
 .segs [aria-pressed="true"]:hover { background: var(--ink); }
-.toast { position: fixed; z-index: 30; left: 50%; bottom: 98px; translate: -50% 0; display: flex; align-items: center; gap: 9px; width: max-content; max-width: calc(100vw - 32px); min-height: 42px; padding: 0 16px; border-radius: 11px; background: var(--ink); color: var(--bg); font-size: 13.5px; font-weight: 550; box-shadow: 0 10px 30px rgb(0 0 0 / .22); animation: rise .2s ease-out; }
+.toast { position: fixed; z-index: 30; left: 50%; bottom: 98px; translate: -50% 0; display: flex; align-items: center; gap: 9px; width: max-content; max-width: calc(100vw - 32px); min-height: 42px; padding: 0 16px; border-radius: 11px; background: var(--ink); color: var(--bg); font-size: 13.5px; font-weight: 550; box-shadow: 0 10px 30px rgb(0 0 0 / .22); animation: rise .2s var(--ease); }
 .toast button { flex: none; height: 42px; margin-right: -8px; padding: 0 8px; text-decoration: underline; text-underline-offset: 3px; }
-@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes rise { from { opacity: 0; translate: -50% 8px; } }
 .tip { position: fixed; z-index: 40; max-width: 300px; padding: 6px 10px; border-radius: 8px; background: var(--ink); color: var(--bg); font-size: 12.5px; line-height: 1.45; pointer-events: none; opacity: 0; transition: opacity .1s; }
 .tip.on { opacity: 1; }
 .sheet { display: grid; gap: 10px; margin: 0 0 22px; }
 .sheet textarea { width: 100%; height: 130px; padding: 12px 14px; border: 1px solid var(--edge); border-radius: 10px; background: var(--side); color: var(--ink); font: 13px/1.6 var(--sans); resize: vertical; }
+.loading { display: grid; place-items: center; min-height: 62vh; color: var(--ink); animation: rest .2s .6s backwards; }
+.loading .sign { width: 31px; height: 40px; }
+.loading .door { animation: breathe .9s ease-in-out infinite alternate; }
+@keyframes rest { from { opacity: 0; } }
+@keyframes breathe { to { opacity: .25; } }
 .empty { display: grid; justify-items: start; gap: 26px; padding-top: 40px; }
 .empty .tape { --name: 0px; --tag: 0px; width: 100%; opacity: .45; }
 /* the line that goes back to the session */
@@ -403,4 +442,14 @@ kbd { display: inline-block; height: 20px; margin-left: 9px; padding: 0 7px; bor
   .more .name { width: 44px; height: 44px; }
   .part { padding: 14px 12px; }
 }
+/* What the user opens slides in, what they press gives way, and the two themes blend. */
+.diff, .part, .sheet, .menu, .rail.open, .picks, .ghost { transition: opacity .16s, translate .16s var(--ease); }
+.btn, .send, .pick, .chip, .ses, .switch, .go, .skip { transition: background-color .12s, color .12s, scale .12s; }
+:is(.btn, .send, .pick, .chip):active:not(:disabled) { scale: .96; }
+@starting-style {
+  .diff, .part, .sheet, .menu, .rail.open { opacity: 0; translate: 0 -6px; }
+  .picks, .ghost { opacity: 0; }
+}
+::view-transition { pointer-events: none; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: .2s; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0s !important; transition: none !important; } }

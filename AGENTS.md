@@ -26,7 +26,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `oversight/scribe.rs`, `example.rs` | Writes transcripts for tests and for the made-up project of `holdback demo` |
 | `oversight/ledger.rs`, `steer.rs` | The finding codes `A0` to `A7` of `holdback audit`, and locks |
 | `rust/holdback/tests/next.rs` | The built program and the plugin's scripts with a pretend client |
-| `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `src/logo.tsx` draws the logo; `docs/logo.svg` and `docs/logo-dark.svg` are the same shapes. `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
+| `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `src/motion.ts` and `styles.css` show what just changed, within 0.3 s. `src/logo.tsx` draws the logo; `docs/logo.svg` and `docs/logo-dark.svg` are the same shapes. `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |

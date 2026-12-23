@@ -87,10 +87,24 @@ async function listen() {
 }
 document.addEventListener("visibilitychange", () => (document.hidden ? ear?.abort() : void listen()));
 
+type Answer = Awaited<ReturnType<typeof ask>>;
+let ahead: { url: string; answer: Promise<Answer>; got?: Answer } | null = null;
+/** Asks for a page before it is shown, so that one follows the other without a gap. A late answer is not waited for: the
+ * page is shown and takes it when it comes. */
+export function prepare(url: string, most = 150) {
+  const mine: typeof ahead = (ahead = { url, answer: ask(url) });
+  return Promise.race([mine.answer.then((got) => void (mine.got = got), () => {}), sleep(most)]);
+}
+/** What was asked for ahead, if it is this. */
+const prepared = (url: string | null) => (ahead?.url === url ? ahead : null);
+
 /** The answer to `url`. The list and the open session are kept up to date, anything else is asked for again after
  * `keep` ms or not at all. `data` changes only when the answer does, and stays when an answer fails. */
 export function useFeed<T>(url: string | null, keep?: "list" | "one" | number): Feed<T> {
-  const [got, set] = useState<{ url: string | null; text: string; data: T | null; problem: Problem | null }>({ url: null, text: "", data: null, problem: null });
+  const [got, set] = useState<{ url: string | null; text: string; data: T | null; problem: Problem | null }>(() => {
+    const here = prepared(url)?.got;
+    return { url: here ? url : null, text: here?.text ?? "", data: here ? (JSON.parse(here.text) as T) : null, problem: null };
+  });
   const again = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -102,7 +116,9 @@ export function useFeed<T>(url: string | null, keep?: "list" | "one" | number): 
       const mine = ++turn;
       let problem: Problem | null = null;
       try {
-        const answer = await ask(url);
+        const asked = prepared(url)?.answer ?? ask(url);
+        ahead = null;
+        const answer = await asked;
         // An answer to an older request than the newest says nothing new.
         if (mine !== turn) return;
         if (answer.text !== text) last = JSON.parse(answer.text) as T;

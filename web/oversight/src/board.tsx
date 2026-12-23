@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useFeed } from "./api";
 import { Icon } from "./icons";
 import { Block, type Deeds, Tag, order } from "./items";
-import { Around, CheckRow, Tape, usePlay } from "./picture";
+import { still, useNew } from "./motion";
+import { Around, CheckRow, Tape } from "./picture";
 import type { Board as Data, Item, Job, Part, Row, Series, Session } from "./types";
 import { L, clock, count, say } from "./words";
 
@@ -111,7 +112,7 @@ function Opened({ s, k, deeds }: { s: Session; k: number; deeds: Deeds }) {
   const box = useRef<HTMLElement>(null);
   useEffect(() => void refresh(), [s, refresh]);
   useEffect(() => {
-    if (data) box.current?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    if (data) box.current?.scrollIntoView({ block: "nearest", behavior: still() ? "auto" : "smooth" });
   }, [!data]);
   if (!data) return null;
   return (
@@ -129,7 +130,7 @@ function Opened({ s, k, deeds }: { s: Session; k: number; deeds: Deeds }) {
 
 /** The same session from further away: a row per step of the agent's plan, clock time from left to right. */
 export function Board({ s, board, deeds, block, setBlock, follow, kept }: { s: Session; board: Data; deeds: Deeds; block: number | null; setBlock: (k: number | null) => void; follow: () => void; kept: React.ReactNode }) {
-  const play = usePlay();
+  const fresh = useNew();
   const axis = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState(700);
   // Measured before the first drawing, so that the hours never jump.
@@ -145,7 +146,7 @@ export function Board({ s, board, deeds, block, setBlock, follow, kept }: { s: S
   const checks = s.checks.filter((c) => s.open.some((i) => i.lane === c.key));
   const none = of("tests");
   return (
-    <section className={`tape board${play}`} aria-label={L("What happened", "经过")}>
+    <section className={`tape board${fresh}`} aria-label={L("What happened", "经过")}>
       <div className="axis" aria-hidden="true">
         <div ref={axis}>
           {hours(board, room).map(([t, x]) => (

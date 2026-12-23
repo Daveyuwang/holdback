@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.2
+
+The page now shows what just changed. Nothing moves for longer than 0.3 seconds, what stayed the same keeps still, and
+the system setting for less motion switches all of it off.
+
+- **You see what closes.** When a missing run passes, its yellow block turns green and makes room for the result, and
+  the yellow wipes off the claim above it. A new step grows where it happened. The text you send lifts off the box, and
+  its flag lands on the picture.
+- **No empty page in between.** The session that you leave stays until the next one is there. The first picture is
+  complete after 0.3 seconds, down from 1.1.
+- **Less work for the browser.** While an agent works through three requests, the page needs a fifth of the processor
+  time that it did. [Measured](docs/benchmarks.md#session-review)
+- **Long claims read like text.** A marked claim that needs more than one line now breaks over lines with the sentence
+  around it.
+
 ## 1.1.1
 
 The workbench is faster and quieter, and holdback has a new logo. [Measured before and after](docs/benchmarks.md#session-review)
