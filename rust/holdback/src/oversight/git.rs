@@ -309,7 +309,7 @@ impl RepoContext {
             return Some(commit.clone());
         }
         let answer = self.once(("before", self.head(), at), || {
-            let before = format!("--before={at}");
+            let before = format!("--before={}", moment(at));
             let found = (line.len() == LINE).then(|| git_out(&self.root, &["rev-list", "-1", &before, "HEAD"])).flatten().filter(|s| !s.is_empty());
             Some(Answer::Commit(found.unwrap_or_else(|| EMPTY_TREE.to_string())))
         });
@@ -364,7 +364,7 @@ impl RepoContext {
     }
 
     fn ask_commits(&self, at: u64) -> Vec<Commit> {
-        let since = format!("--since={at}");
+        let since = format!("--since={}", moment(at));
         let Some(raw) = git_out(&self.root, &["-c", "core.quotepath=off", "log", "-n", "400", &since, "--name-only", "--format=%x01%ct"]) else { return Vec::new() };
         raw.split('\u{1}')
             .filter_map(|block| {
@@ -477,6 +477,11 @@ pub fn parse_diff_rows(diff: &str) -> BTreeMap<String, Vec<Row>> {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = digest::digest(&digest::SHA256, bytes);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A time as git reads it exactly. It takes a small bare number for a day or an hour, counted from now.
+fn moment(at: u64) -> String {
+    format!("@{at} +0000")
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
