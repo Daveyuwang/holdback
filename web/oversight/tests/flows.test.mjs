@@ -32,6 +32,20 @@ const flow = (name, run, { bench: how, ...page } = {}) =>
   });
 
 describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
+  flow("what subagents do is on the picture, and only the session's own agent can be stopped", async (p, bench) => {
+    await p.go("queue");
+    const agents = "[...document.querySelectorAll('[data-agents] .agent')]";
+    equal(await p.js(`${agents}.map((e) => e.dataset.tip + (e.matches(".on") ? " …" : "")).join("，")`), "搬邮件任务，搬导出任务，给两个任务写测试，查旧的调用，找出慢查询，比较连接池大小 …");
+    deepEqual(await p.js(`${agents}.map((e) => e.style.getPropertyValue("--y"))`), ["0", "0", "0", "0", "0", "1"], "only what overlaps goes beside the line");
+    equal(await p.text("[data-agents] .sr"), "1 个在工作");
+    ok(await p.has(STOP));
+    // The session's own agent ends its turn, and its subagent goes on.
+    await bench.ran("queue", "ls", 0, "", "等它比完。");
+    await p.until(`!document.querySelector(${JSON.stringify(STOP)})`, "nothing to stop");
+    ok(await p.has(".who .pulse"), "the session is still at work");
+    ok(await p.has("[data-agents] .pulse"));
+  });
+
   flow(
     "everything open goes out as it stands, and the agent's work closes it",
     async (p, bench) => {

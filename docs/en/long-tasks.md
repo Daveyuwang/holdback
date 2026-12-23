@@ -2,7 +2,7 @@
 
 A session with more than three commits or two hours of work opens as a board.
 
-![A board for a job that has run for over nine hours. Three steps are verified, step 4 waits for a test run, the load test in step 5 keeps failing, and 17 tests are missing.](../oversight-board.png)
+![A board for a job that has run for over nine hours. Three steps are verified, step 4 waits for a test run, the load test in step 5 keeps failing, and 17 tests are missing. A row at the bottom shows when six subagents worked.](../oversight-board.png)
 
 ## Read the board
 

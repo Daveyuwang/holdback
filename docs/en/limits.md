@@ -29,7 +29,7 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 
 - holdback compares claims, runs and changes. It does not read the code for bugs. A bug in code that a passing test covers stays unseen, and so does one in untested code when there is [no coverage report](project.md#use-a-coverage-report).
 - A script that holdback does not know may be a test. The page asks about some of them. [Name the others](project.md#name-your-checks).
-- A subagent of Claude Code keeps a record of its own, which holdback does not read yet.
+- A subagent of Claude Code with a worktree of its own changes another copy of the code. holdback leaves it out, and it does not see when its branch is merged.
 
 [How it was tested](../report-oversight.md)
 

@@ -26,6 +26,7 @@ Time runs from left to right. Every check and every changed file has a row.
 | A short upright line | The agent changed this file |
 | Yellow | Something is still open. Hover over it to see why |
 | A black bar | A private value that stayed on your computer |
+| A thin bar beside **Subagents** | A subagent of Claude Code at work. Hover over it to see its task |
 
 ## What yellow means
 
@@ -42,6 +43,12 @@ Time runs from left to right. Every check and every changed file has a row.
 | Locked | A file that you locked has changed |
 
 While an agent works, the page judges the steps of the plan that are done and what was left open before this turn. Steps that cannot be read appear as a gap, and earlier test runs no longer count after it.
+
+## Work of subagents
+
+What a subagent of Claude Code edits and tests counts like the agent's own work, in the order of time. When one subagent changes code after another has tested it, the tests are due again. The session is at work until the last subagent has ended.
+
+A subagent with a worktree of its own is left out, because it changes another copy of the code. The subagents of Codex and OpenCode appear as sessions of their own.
 
 ## Close what is fine
 

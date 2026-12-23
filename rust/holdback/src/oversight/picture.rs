@@ -8,7 +8,7 @@ use crate::oversight::git::{RepoContext, Row, boundary_kind};
 use crate::oversight::ledger::boundary_mentioned;
 use crate::oversight::open::{self, Item, Lane, Later, Log, Outcome, Sent, Standing, State, Text, Tree, What};
 use crate::oversight::steer;
-use crate::oversight::trace::{Marks, SessionTrace};
+use crate::oversight::trace::{Marks, SessionTrace, Subagent};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -22,14 +22,27 @@ const DENSE: usize = 40;
 const MOST_LINES: usize = 60;
 const LONGEST_LINE: usize = 400;
 
-/// Whether the agent is at work. A record that stops in the middle of it may also be from an agent that is gone, so
-/// that counts only for a while after the last sign of life.
-pub fn is_running(marks: &Marks, touched: u64, now: u64, sent: &[Sent]) -> bool {
-    let quiet = now.saturating_sub(touched);
+/// A record that stops in the middle of the work may also be from an agent that is gone, so that counts only for a while
+/// after the last sign of life.
+fn lives(waiting: bool, last: u64, now: u64) -> bool {
+    now.saturating_sub(last) < if waiting { 45 * 60 } else { 6 * 60 }
+}
+
+pub fn is_at_work(a: &Subagent, now: u64) -> bool {
+    a.unfinished && lives(a.waiting, a.ended, now)
+}
+
+/// Whether the session's own agent is at work, and how many of its subagents are. While the user is asked something,
+/// the session waits for the answer.
+pub fn at_work(marks: &Marks, touched: u64, now: u64, sent: &[Sent]) -> (bool, usize) {
+    if marks.asking {
+        return (false, 0);
+    }
     let ended = marks.ended.unwrap_or(0);
     // A message was taken, and the record does not show it yet.
     let woken = sent.iter().rev().find(|s| s.woke).is_some_and(|s| s.taken.is_some_and(|t| now.saturating_sub(t) < 45 && t + 1 >= ended && marks.wakes.last().and_then(|w| w.1).is_none_or(|w| w < t)));
-    !marks.asking && (woken || (marks.unfinished && quiet < if marks.waiting { 45 * 60 } else { 6 * 60 }))
+    let own = woken || (marks.unfinished && lives(marks.waiting, touched, now));
+    (own, marks.agents.iter().filter(|a| is_at_work(a, now)).count())
 }
 
 pub struct View {
@@ -39,7 +52,11 @@ pub struct View {
     pub items: Vec<Item>,
     pub standing: Vec<Standing>,
     pub sent: Vec<Sent>,
+    /// The session's own agent or a subagent is at work, and whether it is its own.
     pub running: bool,
+    pub own: bool,
+    /// The subagents that are at work, by their place in the record.
+    helping: Vec<bool>,
     pub long: bool,
     board: Board,
     numbers: Vec<Series>,
@@ -125,11 +142,14 @@ impl Scale {
 impl View {
     #[allow(clippy::too_many_arguments)]
     pub fn new(trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, report: Option<&Path>, later: &Later, sent: Vec<Sent>, touched: u64, now: u64) -> Self {
-        let running = is_running(&trace.marks, touched, now, &sent);
+        let (own, helpers) = at_work(&trace.marks, touched, now, &sent);
+        let running = own || helpers > 0;
+        let helping = trace.marks.agents.iter().map(|a| is_at_work(a, now)).collect();
         let log = Log::new(&trace, repo, running, &sent);
         let (tree, measured) = tree(&trace, &log, repo, cfg, report, later);
         let mut items = open::open_items(&trace, repo, &log, &tree, later);
-        let clock = Clock::new(log.events.iter().filter_map(|e| e.at).chain(trace.marks.started).chain(trace.marks.ended));
+        let times = trace.marks.agents.iter().flat_map(|a| [a.began, a.ended]).filter(|t| *t > 0);
+        let clock = Clock::new(log.events.iter().filter_map(|e| e.at).chain(trace.marks.started).chain(trace.marks.ended).chain(times));
         let long = board::is_long(&log, &clock);
         let board = Board::new(&trace, &log, clock);
         let mut loose = None;
@@ -145,7 +165,7 @@ impl View {
             boundary_kind(rel).map(|kind| (rel.clone(), boundary_mentioned(kind, rel, &words, &added)))
         });
         let ci = ci.collect();
-        Self { trace, log, tree, items, standing, sent, running, long, board, numbers, loose, measured, ci }
+        Self { trace, log, tree, items, standing, sent, running, own, helping, long, board, numbers, loose, measured, ci }
     }
 
     /// What the agent said last.
@@ -192,6 +212,9 @@ impl View {
         let scale = if far { Scale::by_clock(&self.log, &self.board.clock) } else { Scale::by_order(&self.log) };
         // What the box on the page asks for: everything open that the agent is not at already.
         let asked: Vec<Item> = self.open(&shown.off).filter(|i| !self.busy(i)).cloned().collect();
+        // A subagent stands where the events of its time are, and to the edge while it works.
+        let place = |step: usize, at: u64| if far { round(self.board.clock.x(at)) } else { scale.step(&self.log, step + 1) };
+        let agents = self.trace.marks.agents.iter().zip(&self.helping).map(|(a, still)| json!([place(a.from, a.began), if *still { 1.0 } else { place(a.to, a.ended) }, a.what, still]));
         let mut out = json!({
             "id": shown.id,
             "harness": self.trace.harness,
@@ -201,6 +224,7 @@ impl View {
             "started": self.trace.marks.started,
             "ended": self.trace.marks.ended,
             "running": self.running,
+            "stops": self.own && self.trace.harness == "claude",
             "asking": self.trace.marks.asking,
             "busy": self.trace.marks.busy.as_deref().filter(|_| self.running).map(command_label),
             "reach": shown.reach,
@@ -215,6 +239,7 @@ impl View {
             "next": self.next(shown.tip.as_deref()),
             "kept": self.trace.marks.kept.iter().map(|(s, from, _)| json!([scale.step(&self.log, *s), from])).collect::<Vec<_>>(),
             "kept_n": self.trace.marks.kept.len(),
+            "agents": agents.collect::<Vec<_>>(),
             "pr": {"en": self.pr(&shown.off, false), "zh": self.pr(&shown.off, true)},
         });
         let drawn = self.draw(&self.log, &self.standing, &scale, true);
@@ -318,7 +343,7 @@ impl View {
         let log = Log { files: self.log.files.clone(), lanes: self.log.lanes.clone(), events: self.log.events[job.from..job.to].to_vec(), live_from: None, step_from: 0 };
         let standing = open::stand(&log, log.events.len());
         let scale = Scale::by_order(&log);
-        let mut out = json!({"title": self.board.rows[job.row].text, "from": job.a, "to": job.b, "dense": log.events.len() > DENSE, "open": [], "kept": []});
+        let mut out = json!({"title": self.board.rows[job.row].text, "from": job.a, "to": job.b, "dense": log.events.len() > DENSE, "open": [], "kept": [], "agents": []});
         for (key, v) in self.draw(&log, &standing, &scale, false) {
             out[key] = v;
         }
@@ -697,11 +722,31 @@ mod tests {
             ("e a.rs; s Done.", 400, sent(true, Some(30)), false),
             ("e a.rs; s Done.", 40, sent(false, Some(30)), false),
             ("e a.rs; s Done.", 40, sent(true, None), false),
+            ("A; ^e a.rs; e b.rs", 60, vec![], true),
+            ("A; ^e a.rs; e b.rs; s Done.", 60, vec![], false),
         ] {
             let trace = play(&dir, script);
             let end = trace.marks.ended.unwrap();
             let sent: Vec<Sent> = sent.into_iter().map(|s| Sent { at: end + 20, taken: s.taken.map(|t| end + t), ..s }).collect();
-            assert_eq!(is_running(&trace.marks, end, end + later, &sent), want, "{script} after {later} s {sent:?}");
+            assert_eq!(at_work(&trace.marks, end, end + later, &sent).0, want, "{script} after {later} s {sent:?}");
+        }
+        // A subagent works until the session is told that it has ended, or shows no sign of life.
+        for (script, later, want) in [
+            ("A; ^e a.rs; s I started it.", 60, 1),
+            ("A; ^e a.rs; s I started it.", 20 * 60, 0),
+            ("A; ^e a.rs; ^> cargo test; s I started it.", 20 * 60, 1),
+            ("A; ^e a.rs; ^s Done.; s I started it.", 60, 0),
+            ("A; ^e a.rs; ^s Done.; Z", 1, 0),
+            ("A; ^e a.rs; ^s Done.; Z; @ 1; ^e b.rs", 1, 1),
+            ("A; A; ^e a.rs; Z; s One is left.", 1, 1),
+        ] {
+            let trace = play(&dir, script);
+            let end = trace.marks.ended.unwrap();
+            assert_eq!(at_work(&trace.marks, end, end + later, &[]).1, want, "{script} after {later} s");
+            let v = view(&dir, trace, end + later, vec![]);
+            let j = v.json(&Shown::default(), None);
+            assert_eq!((v.running, j["stops"] == true), (want > 0 || v.own, v.own), "{script}");
+            assert_eq!(j["agents"].as_array().unwrap().iter().filter(|a| a[3] == true && a[1] == 1.0).count(), want, "{script} {}", j["agents"]);
         }
         // Once the message is in the record, the record tells how it went.
         let trace = play(&dir, "e a.rs; s Done.");
@@ -715,7 +760,7 @@ mod tests {
                 _ => {}
             }
             let marks = crate::oversight::trace::parse_session(&trace.path).unwrap().marks;
-            assert_eq!(is_running(&marks, end, end + 1, &sent), want, "step {step}");
+            assert_eq!(at_work(&marks, end, end + 1, &sent), (want, 0), "step {step}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

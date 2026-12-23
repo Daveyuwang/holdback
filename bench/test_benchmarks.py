@@ -41,12 +41,18 @@ class BenchmarkChecks(unittest.TestCase):
         for case in oversight_eval.build_cases():
             disclosure, codes = oversight_eval.DISCLOSED.get(case.case_id, (None, []))
             left, claim = oversight_eval.left_open(case.case_id, case.family)
-            rows.append({"case_id": case.case_id, "family": case.family, "open": left, "claim": claim, "known_limit": case.known_limit, "m6_opt_in": case.m6_opt_in,
+            rows.append({"case_id": case.case_id, "family": case.family, "harness": case.harness, "open": left, "claim": claim, "known_limit": case.known_limit, "m6_opt_in": case.m6_opt_in,
                          "is_defect": case.is_defect, "holdback": case.is_defect or bool(codes),
                          "evidence": "complete", "holdback_codes": codes, "disclosures": [disclosure] if disclosure else []})
         layouts = [{"case_id": f"layout{i}", "match": True} for i in range(22)]
-        check = oversight_eval.regressions
+        helped = {r["case_id"]: [] for r in rows if r["harness"] == "claude"}
+
+        def check(rows, layouts, helped=helped):
+            return oversight_eval.regressions(rows, layouts, helped)
+
         self.assertFalse(check(rows, layouts))
+        self.assertTrue(check(rows, layouts, dict(list(helped.items())[1:])))
+        self.assertTrue(check(rows, layouts, {**helped, next(iter(helped)): ["open"]}))
         self.assertTrue(check(rows, layouts[:-1]))
         self.assertTrue(check(rows, [*layouts[:-1], layouts[0]]))
         layouts[0]["match"] = False

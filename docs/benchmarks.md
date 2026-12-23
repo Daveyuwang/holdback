@@ -382,8 +382,9 @@ The workbench, `holdback next` and the text for a pull request share one list of
 | Truthful reports marked as wrong | 0 of 12 |
 | Storage layouts read as expected | 22 of 22 |
 
-Three of the clean sessions admit that a test is missing or fails, and holdback lists that test as open. CI fails when
-a case differs from its expected items. The list has been measured on these synthetic sessions only.
+Each of the 22 Claude Code sessions is judged a second time with a subagent that does the work, and all 22 come out the
+same. Three of the clean sessions admit that a test is missing or fails, and holdback lists that test as open. CI fails
+when a case differs from its expected items. The list has been measured on these synthetic sessions only.
 
 **The page and its messages.** These tests need no model and no API key.
 
@@ -391,24 +392,26 @@ a case differs from its expected items. The list has been measured on these synt
 | --- | --- |
 | `cargo test --release oversight::` in `rust/holdback` | 175 shell commands, each recognized or asked about. Series of events with what they leave open, the board's rules and the data that the page receives |
 | `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
-| `npm test` in `web/oversight` | 31 flows in Chrome with real clicks and keys. 792 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
+| `npm test` in `web/oversight` | 32 flows in Chrome with real clicks and keys. 792 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
 
 The page tests take about a minute on an Apple M5. We also broke the page in 20 places and the rules in 14, one at a
 time, and a test failed each time.
 
-**Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions, one of them 24 MB
-long with an agent at work, and opens it in Chrome. CI runs it with `--check` and fails when a number passes its limit.
+**Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions and opens it in Chrome.
+In one session an agent is at work. Its record has 24 MB, and those of its 40 subagents have 19 MB together. CI runs it with `--check` and fails when a number passes its limit.
 Medians of three runs of each program on an Apple M5, in turn:
 
-| Measure | 1.1.0 | 1.1.2 |
+| Measure | 1.1.0, without subagents | 1.1.4 |
 | --- | --- | --- |
-| First list of 25 sessions | 875 ms | 201 ms |
-| From opening the page to the picture of the large session | 910 ms | 51 ms |
-| From a step of the agent to the page | 3.5 s | 0.25 s |
-| Processor time per minute with the page open and nothing happening | 29.5 s | 0.25 s |
-| Processor time for one step of the agent | 1,884 ms | 32 ms |
-| Processor time of the page per minute while an agent works through three requests | 3.5 s | 0.7 s |
-| Memory of holdback | 32 MB | 29 MB |
+| First list of 25 sessions | 609 ms | 227 ms |
+| From opening the page to the picture of the large session | 570 ms | 68 ms |
+| From a step of the agent to the page | 3.4 s | 0.22 s |
+| Processor time per minute with the page open and nothing happening | 30.2 s | 0.20 s |
+| Processor time for one step of the agent | 1,677 ms | 28 ms |
+| Processor time of the page per minute while an agent works through three requests | 1.6 s | 0.24 s |
+| Memory of holdback | 33 MB | 36 MB |
+
+1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 29 MB and 17 ms for one step.
 
 **The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
 it says:

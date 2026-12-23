@@ -7,7 +7,7 @@ import { Icon } from "./icons";
 import type { Deeds } from "./items";
 import { leave, still, useChange, useNew } from "./motion";
 import { Trouble, Wait, copy, land, tell } from "./notes";
-import { Kept, Tape } from "./picture";
+import { Foot, Tape } from "./picture";
 import type { Item, Lines, Session } from "./types";
 import { L, say, span, when } from "./words";
 
@@ -212,7 +212,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   const stop = () => void act<Sent>("stop", id).then((r) => (r.unsent ? tell(L("Couldn't stop it from here", "没能从这里停下"), { bad: true }) : tell(L("It stops after this step", "这一步做完就停")), hurry()), failed);
   const time = !s.ended ? "" : s.long && s.started ? span(s.ended - s.started) : when(s.ended);
   const any = s.files.length > 0 || s.checks.length > 0;
-  const kept = <Kept p={s} n={s.kept_n} guard={guard} open={showKept} />;
+  const foot = <Foot p={s} n={s.kept_n} guard={guard} open={showKept} />;
 
   return (
     <div className="page">
@@ -223,7 +223,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
           <time>{time}</time>
           {problem && <b className="off">{L("Not connected", "连接断开")}</b>}
         </span>
-        {s.running && s.harness === "claude" && canSend && (
+        {s.stops && canSend && (
           <button className="btn icon" aria-label={L("Stop", "停下")} data-tip={L("Stop", "停下")} onClick={stop}>
             <Icon name="stop" />
           </button>
@@ -258,9 +258,9 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
       {!any && !open.length ? (
         <p className="muted">{L("No code changed", "没有改代码")}</p>
       ) : goneSeen ? (
-        <Board s={s} board={goneSeen} deeds={deeds} block={block} setBlock={setBlock} kept={kept} follow={() => write(s.chinese ? "用 holdback board --track 在看板上加一行：" : "Use holdback board --track to add to the board: ")} />
+        <Board s={s} board={goneSeen} deeds={deeds} block={block} setBlock={setBlock} foot={foot} follow={() => write(s.chinese ? "用 holdback board --track 在看板上加一行：" : "Use holdback board --track to add to the board: ")} />
       ) : (
-        <Tape p={s} open={s.open} deeds={deeds} kept={kept} busy={s.busy} more={more} setMore={setMore} />
+        <Tape p={s} open={s.open} deeds={deeds} foot={foot} busy={s.busy} more={more} setMore={setMore} />
       )}
       <Files files={s.files} open={s.open} deeds={deeds} more={more} setMore={s.board && setMore} opened={opened} setOpened={(path, on) => setOpened((o) => ({ ...o, [path]: on }))} read={(path) => get<Lines>(`/api/file?session=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`)} />
       <Dock s={s} open={s.open} draft={draft} setDraft={setDraft} canSend={canSend} send={(text) => void send(text, named(s.open, text, s.chinese), true)} />

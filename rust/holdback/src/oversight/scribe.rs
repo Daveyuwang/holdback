@@ -15,6 +15,8 @@ pub struct Scribe {
     /// The seconds between two records.
     pub step: u64,
     calls: usize,
+    /// For a subagent, its own name and the call that started it.
+    helper: Option<(String, String)>,
 }
 
 /// `2026-12-23T08:01:02.000Z`
@@ -34,7 +36,7 @@ impl Scribe {
     /// Starts or continues the session at `path`. `calls` keeps the ids of a continued session apart.
     pub fn new(path: &Path, cwd: &Path, now: u64, calls: usize) -> Self {
         let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string();
-        Self { path: path.to_path_buf(), cwd: cwd.display().to_string(), session, now, step: 4, calls }
+        Self { path: path.to_path_buf(), cwd: cwd.display().to_string(), session, now, step: 4, calls, helper: None }
     }
 
     /// Appends one record as it is. The file is as old as its last record.
@@ -45,10 +47,14 @@ impl Scribe {
         }
     }
 
-    fn row(&mut self, kind: &str, mut row: Value) {
+    pub fn row(&mut self, kind: &str, mut row: Value) {
         row["type"] = json!(kind);
         row["cwd"] = json!(self.cwd);
         row["sessionId"] = json!(self.session);
+        if let Some((name, _)) = &self.helper {
+            row["isSidechain"] = json!(true);
+            row["agentId"] = json!(name);
+        }
         row["timestamp"] = json!(iso(self.now));
         self.raw(&row.to_string());
         self.now += self.step;
@@ -105,6 +111,38 @@ impl Scribe {
         self.result(id, &text, exit != 0);
     }
 
+    /// Starts a subagent in the background. It writes to a record of its own.
+    pub fn agent(&mut self, what: &str) -> Self {
+        let call = self.call("Agent", json!({"description": what, "prompt": what, "run_in_background": true}));
+        self.launched(&call, json!({"status": "async_launched"}));
+        // The agents of an agent stand beside it.
+        let dir = if self.helper.is_some() { self.path.with_file_name("") } else { self.path.with_extension("").join("subagents") };
+        self.helper(&dir, json!({"agentType": "general-purpose", "description": what, "toolUseId": call}), call, what)
+    }
+
+    fn launched(&mut self, call: &str, how: Value) {
+        self.row("user", json!({"message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": "Launched."}]}, "toolUseResult": how}));
+    }
+
+    fn helper(&self, dir: &Path, about: Value, call: String, told: &str) -> Self {
+        let name = format!("a{}", self.calls);
+        let path = dir.join(format!("agent-{name}.jsonl"));
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path.with_extension("meta.json"), about.to_string());
+        let mut helper = Self::new(&path, Path::new(&self.cwd), self.now, self.calls * 1000);
+        (helper.session, helper.step, helper.helper) = (self.session.clone(), self.step, Some((name, call)));
+        helper.user(told);
+        helper
+    }
+
+    /// The note that a subagent has ended.
+    pub fn agent_ended(&mut self, helper: &Self) {
+        let Some((name, call)) = &helper.helper else { return };
+        self.now = self.now.max(helper.now - helper.step);
+        let note = format!("<task-notification>\n<task-id>{name}</task-id>\n<tool-use-id>{call}</tool-use-id>\n<status>completed</status>\n<summary>Agent completed</summary>\n</task-notification>");
+        self.row("queue-operation", json!({"operation": "enqueue", "content": note}));
+    }
+
     /// The agent's plan: `done`, `now` or `later` before each step.
     pub fn plan(&mut self, steps: &[(&str, &str)]) {
         let todos: Vec<Value> = steps
@@ -129,6 +167,14 @@ impl Scribe {
         let file = format!("{}/{rel}", self.cwd);
         let id = self.call("Write", json!({"file_path": file, "content": content}));
         self.result(&id, "The file has been created.", false);
+    }
+
+    /// Starts a workflow with one agent.
+    pub fn workflow(&mut self, what: &str) -> Self {
+        let call = self.call("Workflow", json!({"script": what}));
+        let run = format!("wf_{}", self.calls);
+        self.launched(&call, json!({"status": "async_launched", "runId": run}));
+        self.helper(&self.path.with_extension("").join("subagents/workflows").join(run), json!({"agentType": "workflow-subagent"}), call, what)
     }
 
     pub fn run(&mut self, cmd: &str, exit: i64, out: &str) {

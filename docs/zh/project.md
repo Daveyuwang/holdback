@@ -34,4 +34,4 @@ holdback lock tests/billing_test.rs
 
 ## 还没有读取的内容
 
-Claude Code 的子 agent 有自己单独的记录，holdback 目前还不读，所以它们的改动和测试不计入。
+Claude Code 的子 agent 如果有自己单独的 worktree，就不计入。[其余的都计入](review.md#子-agent-的工作)。

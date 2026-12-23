@@ -34,4 +34,4 @@ holdback lock tests/billing_test.rs
 
 ## What is not read
 
-A subagent of Claude Code keeps a record of its own, which holdback does not read yet. Its edits and tests do not count.
+A subagent of Claude Code with a worktree of its own does not count. [All others do](review.md#work-of-subagents).

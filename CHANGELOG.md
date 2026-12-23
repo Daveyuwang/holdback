@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.4
+
+The work of Claude Code's subagents now counts as part of the session.
+
+- **Their edits and tests count, in the order of time.** When one subagent changes code after another has tested it, the
+  tests are due again. Until now holdback did not read what subagents did, so a session could look better than it was,
+  or seem to lack a test that had run.
+- **You see who is at work.** A row under the picture has a bar for each subagent. Hover over it to see its task. The
+  session is at work until the last one has ended, and until then the end of a turn brings no hint about open work.
+- **Stop means the agent itself.** The stop button is there only while the session's own agent is at work.
+- **Left out:** a subagent with a worktree of its own, because it changes another copy of the code. The subagents of
+  Codex and OpenCode stay sessions of their own.
+- **Still fast.** With 40 subagents and 19 MB of their records beside a session of 24 MB, the picture is there 0.07
+  seconds after you open the page, and a step of the agent costs 28 ms of processor time.
+
 ## 1.1.3
 
 holdback has a [documentation site](https://daveyuwang.github.io/holdback/) in English and Chinese.
