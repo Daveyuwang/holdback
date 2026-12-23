@@ -398,16 +398,17 @@ time, and a test failed each time.
 
 **Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions, one of them 24 MB
 long with an agent at work, and opens it in Chrome. CI runs it with `--check` and fails when a number passes its limit.
-Measured on an Apple M5, one after the other:
+Medians of three runs of each program on an Apple M5, in turn:
 
-| Measure | 1.1.0 | 1.1.1 |
+| Measure | 1.1.0 | 1.1.2 |
 | --- | --- | --- |
-| First list of 25 sessions | 818 ms | 278 ms |
-| From opening the page to the picture of the large session | 803 ms | 75 ms |
-| From a step of the agent to the page | 3.4 s | 0.25 s |
-| Processor time per minute with the page open and nothing happening | 31.4 s | 0.1 s |
-| Processor time for one step of the agent | 1,659 ms | 22 ms |
-| Memory of holdback | 32 MB | 28 MB |
+| First list of 25 sessions | 875 ms | 201 ms |
+| From opening the page to the picture of the large session | 910 ms | 51 ms |
+| From a step of the agent to the page | 3.5 s | 0.25 s |
+| Processor time per minute with the page open and nothing happening | 29.5 s | 0.25 s |
+| Processor time for one step of the agent | 1,884 ms | 32 ms |
+| Processor time of the page per minute while an agent works through three requests | 3.5 s | 0.7 s |
+| Memory of holdback | 32 MB | 29 MB |
 
 **The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
 it says:

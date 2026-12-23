@@ -9,15 +9,15 @@ const NAME = [h(100), ring(111), stem(222), ring(260), stem(333), stem(371), rin
 export const Logo = ({ open }: { open: boolean }) => (
   <svg className="logo" viewBox="0 0 784 150" role="img" aria-label="holdback">
     <path d={NAME} fill="currentColor" />
-    {open && <path className="door" d="M33 100a17 17 0 0 1 34 0v48q0 2-2 2H35q-2 0-2-2z" fill="var(--pen)" />}
+    <path className={open ? "door" : "door out"} d="M33 100a17 17 0 0 1 34 0v48q0 2-2 2H35q-2 0-2-2z" fill="var(--pen)" />
   </svg>
 );
 
-/** The `h` alone, where there is no room for the name. */
+/** The `h` alone, where there is no room for the name. While something takes long, what is in its door breathes. */
 export const Sign = ({ open }: { open: boolean }) => (
   <svg className="sign" viewBox="0 0 116 150" aria-hidden="true">
     <path d={h(116)} fill="currentColor" />
-    {open && <path className="door" d="M34 100a16 16 0 0 1 16-16h16a16 16 0 0 1 16 16v48q0 2-2 2H36q-2 0-2-2z" fill="var(--pen)" />}
+    <path className={open ? "door" : "door out"} d="M34 100a16 16 0 0 1 16-16h16a16 16 0 0 1 16 16v48q0 2-2 2H36q-2 0-2-2z" fill="var(--pen)" />
   </svg>
 );
 

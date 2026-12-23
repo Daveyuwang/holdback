@@ -15,6 +15,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { gzipSync } from "node:zlib";
 import { browser, sleep } from "../web/oversight/tests/chrome.mjs";
+import { visit, workbench } from "../web/oversight/tests/workbench.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const HERE = join(ROOT, "rust/holdback/target/release/holdback");
@@ -33,6 +34,7 @@ const MEASURES = {
   idlePage: ["The same: CPU of the page", "ms", 400],
   stepCpu: ["One step of the agent, page open: CPU of holdback", "ms", 250],
   stepPage: ["The same: CPU of the page", "ms", 120],
+  workPage: ["Three requests under way for a minute: CPU of the page", "ms", 1500],
   memory: ["Memory of holdback after all this", "MB", 90],
   heap: ["Memory of the page's script", "MB", 10],
   weight: ["The page, compressed", "KB", 100],
@@ -237,11 +239,32 @@ async function measure(bin, chrome) {
   return got;
 }
 
+/** What the page spends on what moves in it while an agent works through three requests. */
+async function moving(bin, chrome) {
+  const bench = await workbench({ bin, pace: 60_000, lang: "en" });
+  try {
+    const p = await visit(chrome, bench, { lang: "en-US" });
+    await p.focus();
+    await p.press("Enter");
+    await p.until("document.querySelector('.hole .go:disabled') && document.querySelectorAll('.tag .spin').length === 2", "the work");
+    await sleep(1000);
+    await p.cdp("Performance.enable");
+    const spent = async () => (await p.cdp("Performance.getMetrics")).result.metrics.find((m) => m.name === "TaskDuration").value;
+    const from = await spent();
+    await sleep(6000);
+    const ms = (await spent()) - from;
+    await p.close();
+    return ms * 10_000;
+  } finally {
+    await bench.stop();
+  }
+}
+
 const chrome = await browser();
 const all = [];
 for (const bin of bins.length ? bins : [HERE]) {
   const version = execFileSync(bin, ["--version"], { encoding: "utf8" }).trim();
-  all.push({ version, bin, got: await measure(bin, chrome) });
+  all.push({ version, bin, got: { ...(await measure(bin, chrome)), workPage: await moving(bin, chrome) } });
 }
 await chrome.close();
 

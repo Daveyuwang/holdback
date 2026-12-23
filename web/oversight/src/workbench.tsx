@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { type Problem, act, remember, start, useFeed } from "./api";
+import { type Problem, act, prepare, remember, start, useFeed } from "./api";
 import { Empty } from "./empty";
-import { HeldPage } from "./held";
+import { HeldPage, guards } from "./held";
 import { Icon } from "./icons";
 import { Sign, icon } from "./logo";
-import { Notes, Tips, Trouble, jump, land } from "./notes";
-import { Keys, Rail, byNeed, pending } from "./rail";
-import { SessionPage } from "./session";
+import { Notes, Tips, Trouble, Wait, jump, land } from "./notes";
+import { Count, Keys, Rail, byNeed, pending } from "./rail";
+import { SessionPage, page } from "./session";
 import type { List } from "./types";
 import { L, useChoice } from "./words";
 
@@ -79,6 +79,9 @@ export function Workbench() {
   const list = data ?? last.current;
   const [picked, pick] = useState(start.session);
   const [kept, showKept] = useState(false);
+  // The page that stays until the next one is there.
+  const [stay, setStay] = useState<{ id: string; kept: boolean } | null>(null);
+  const turn = useRef(0);
   // The protection was switched on in this visit. It covers the next session, and none that is here.
   const [fresh, setFresh] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -107,20 +110,32 @@ export function Workbench() {
         <Trouble problem={problem} />
       </main>
     );
-  if (!list) return <main className="main" aria-busy="true" />;
+  if (!list)
+    return (
+      <main className="main">
+        <Wait />
+      </main>
+    );
 
-  const go = (toKept: boolean, to = id) => {
-    if (slim || toKept) jump();
-    if (toKept === kept && to === id) land(document.querySelector("h1"));
+  const at = stay ?? { id, kept };
+  const go = async (toKept: boolean, to = id) => {
+    const mine = ++turn.current;
+    const same = toKept === at.kept && to === at.id;
+    setStay(same ? null : at);
     showKept(toKept);
     pick(to);
     setMenu(false);
+    if (!same && to) await prepare(toKept ? guards(list.repo, to) : page(to));
+    if (mine !== turn.current) return;
+    if (slim || toKept) jump();
+    if (same) land(document.querySelector("h1"));
+    setStay(null);
     requestAnimationFrame(() => {
       scrollTo(0, 0);
       document.querySelector(".main")?.scrollTo(0, 0);
     });
   };
-  const keys = <Keys guarded={list.guarded} here={kept} openKept={() => go(!kept)} />;
+  const keys = <Keys guarded={list.guarded} here={kept} openKept={() => void go(!kept)} />;
   const title = list.sessions.find((s) => s.id === id)?.title ?? "holdback";
 
   return (
@@ -130,23 +145,23 @@ export function Workbench() {
           <button className="cur" aria-expanded={menu} onClick={() => setMenu(!menu)}>
             <Sign open={door} />
             <span>{kept ? L("Kept here", "留在本机") : title}</span>
-            {total > 0 && <i className="n">{total}</i>}
+            {total > 0 && <Count n={total} />}
             <Icon name="down" />
           </button>
           {keys}
         </div>
       )}
       <div className="app">
-        <Rail list={list} current={id} kept={kept} pick={(to) => go(false, to)} open={menu} keys={slim ? null : keys} leave={() => (example.want(false), go(false, start.example ? "" : start.session))} />
-        <main className="main">
-          {!kept && !id && <Empty busy={example.wanted} open={() => example.want(true)} />}
-          {!kept && id && (
-            <SessionPage key={id} id={id} board={start.board && id === start.session} draft={drafts[id]} setDraft={(text) => setDrafts((d) => ({ ...d, [id]: text }))} guard={fresh && list.guarded ? "next" : list.guarded} showKept={() => go(true)} changed={() => void refresh()} />
+        <Rail list={list} current={id} kept={kept} pick={(to) => void go(false, to)} open={menu} keys={slim ? null : keys} leave={() => (example.want(false), void go(false, start.example ? "" : start.session))} />
+        <main className="main" aria-busy={!!stay}>
+          {!at.kept && !at.id && <Empty busy={example.wanted} open={() => example.want(true)} />}
+          {!at.kept && at.id && (
+            <SessionPage key={at.id} id={at.id} board={start.board && at.id === start.session} draft={drafts[at.id]} setDraft={(text) => setDrafts((d) => ({ ...d, [at.id]: text }))} guard={fresh && list.guarded ? "next" : list.guarded} showKept={() => void go(true)} changed={() => void refresh()} />
           )}
-          {kept && (
+          {at.kept && (
             <HeldPage
-              key={id}
-              session={id}
+              key={at.id}
+              session={at.id}
               repo={list.repo}
               changed={(on) => {
                 setFresh(on);

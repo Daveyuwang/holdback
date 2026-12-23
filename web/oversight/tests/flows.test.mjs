@@ -245,14 +245,14 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
   );
 
   flow("the name shows whether anything is open", async (p, bench) => {
-    const shown = () => p.js("[!!document.querySelector('.logo .door'), document.querySelector('link[rel=icon]').href, document.title]");
+    const shown = () => p.js("[!!document.querySelector('.logo .door:not(.out)'), document.querySelector('link[rel=icon]').href, document.title]");
     const [door, some, title] = await shown();
     equal(door, true);
     match(some, /^data:image\/svg/);
     match(title, /^\(\d+\) /);
     for (const name of ["discount", "split", "refund", "queue"]) for (const { id } of (await bench.see(name)).open) await bench.do(name, "accept", { item: id });
     await p.until("!document.querySelector('.ses .n')", "nothing open");
-    await p.until("!document.querySelector('.logo .door')", "the door to be empty");
+    await p.until("document.querySelector('.logo .door.out')", "the door to be empty");
     const [, none, plain] = await shown();
     ok(none !== some, "the icon of the tab says so too");
     equal(plain, "holdback");
@@ -376,7 +376,8 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     await p.click("[data-file='src/billing/discount.rs'] .tag");
     await p.until("document.activeElement.classList.contains('path')", "the card");
     ok(await p.has(`${card} .diff .mark`));
-    await p.click("h1 .mark");
+    await p.js("document.querySelector('h1 .mark').focus()");
+    await p.press("Enter");
     equal(await p.js("document.activeElement.dataset.open"), await p.js("document.querySelector('.hole .go').dataset.open"));
     await p.press("/");
     equal(await p.js("document.activeElement.id"), "say");
@@ -485,12 +486,12 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
   });
 
   flow("light, dark, the system's choice, and both languages", async (p) => {
-    const theme = () => p.js("document.documentElement.dataset.theme");
     await p.click(".drop .btn");
     await p.click(".menu [aria-label='深色']");
-    deepEqual([await theme(), await p.has(".menu")], ["dark", true]);
+    await p.until("document.documentElement.dataset.theme === 'dark'", "the dark page");
+    equal(await p.has(".menu"), true);
     await p.click(".menu [aria-label='跟随系统']");
-    equal(await theme(), "light");
+    await p.until("document.documentElement.dataset.theme === 'light'", "the light page");
     await p.media({ "prefers-color-scheme": "dark" });
     await p.until("document.documentElement.dataset.theme === 'dark'", "the system's change");
     await p.click(".menu [aria-label='English']");
@@ -556,6 +557,59 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
       equal(await p.count(".drop"), 1);
     },
     { width: 755, height: 900 },
+  );
+
+  /** Notes every motion of the page: what it moves, and after how many ms it is over. */
+  const WATCH = `window.MOVES = {};
+    (function look() {
+      for (const a of document.getAnimations()) {
+        const { delay, duration, iterations } = a.effect.getTiming();
+        const what = a.animationName ?? a.transitionProperty ?? "script";
+        const by = a.effect.getKeyframes().flatMap((k) => Object.keys(k)).filter((k) => !/^(offset|easing|composite|computedOffset)$/.test(k));
+        MOVES[what] = { ms: Math.max(MOVES[what]?.ms ?? 0, iterations === Infinity ? -1 : delay + duration * iterations), by: [...new Set(by)].sort().join(" ") };
+      }
+      requestAnimationFrame(look);
+    })();`;
+
+  flow(
+    "motion is short, costs nothing while it goes on, and leaves nothing behind",
+    async (p, bench) => {
+      const tops = () => p.js("[...document.querySelectorAll('.lane')].map((e) => e.getBoundingClientRect().top)");
+      await p.until("MOVES.wipe && !document.querySelector('.new')", "the first picture");
+      const [rows, claim] = [await tops(), await p.text("h1")];
+      await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", claim);
+      await p.until("MOVES.shut && !document.querySelector('.hole')", "the missing run to turn green and go");
+      ok(await p.js("MOVES.rub && MOVES.left && MOVES.scale"), "the claim holds, and the picture makes room for a new mark");
+      deepEqual([await p.has(".gone"), await p.text("h1")], [false, claim]);
+      deepEqual(await tops(), rows, "no row moved");
+      await p.focus();
+      await p.press("Enter");
+      await p.until("MOVES.lift && !document.querySelector('.tag, .sent')", "the words on their way, and the work");
+      await p.click(".drop .btn");
+      await p.click(".menu [aria-label='深色']");
+      await p.until("document.documentElement.dataset.theme === 'dark'", "the dark page");
+      await p.press("Escape");
+      await p.go("queue");
+      await p.click(".job", 7);
+      await p.until("document.querySelector('.part')", "a block");
+      await p.go("split");
+      await p.click(".file .btn:last-child", 1);
+      await p.toast("已忽略");
+      await p.undo();
+      await sleep(400);
+      // The sign for what takes long waits before it comes, and is not a motion.
+      const moves = Object.entries(await p.js("MOVES")).filter(([what]) => what !== "rest");
+      deepEqual(moves.filter(([, m]) => m.ms > 300).map(([what, m]) => [what, m.ms]), []);
+      // The browser turns, moves and fades a box by itself. Anything else would keep the page busy.
+      deepEqual(moves.filter(([, m]) => m.ms < 0 && !/^((opacity|rotate|scale|translate) ?)+$/.test(m.by)).map(([what, m]) => [what, m.by]), []);
+      equal(await p.count(".gone, .sent"), 0);
+
+      await p.js("MOVES = {}; 0");
+      await p.go("discount");
+      await sleep(400);
+      deepEqual(await p.js("Object.keys(MOVES).filter((k) => /^(wipe|pen|left|width|scale|shut)$/.test(k))"), [], "another session is simply there");
+    },
+    { bench: { pace: 450 }, before: WATCH },
   );
 
   flow("nothing moves for those who asked for no motion", async (p) => {

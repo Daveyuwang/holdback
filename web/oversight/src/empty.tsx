@@ -1,4 +1,4 @@
-import { Icon } from "./icons";
+import { Icon, Spin } from "./icons";
 import { L } from "./words";
 
 const at = (a: number, b?: number) => ({ "--a": a, ...(b !== undefined && { "--b": b }) });
@@ -48,7 +48,7 @@ export function Empty({ busy, open }: { busy: boolean; open: () => void }) {
         </ul>
       </section>
       <button className="btn main" disabled={busy} onClick={open}>
-        {busy && <Icon name="spin" />}
+        {busy && <Spin />}
         {L("Open an example", "看示例")}
       </button>
     </div>

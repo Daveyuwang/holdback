@@ -1,17 +1,20 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { Problem } from "./api";
 import { Icon } from "./icons";
+import { Sign } from "./logo";
+import { useLeave } from "./motion";
 import { L } from "./words";
 
 /* What the page says after an action: one line at the bottom, read out as well. */
-type Note = { text: string; undo?: () => void; bad?: boolean };
+type Note = { text: string; undo?: () => void; bad?: boolean; n: number };
 let note: Note | null = null;
+let said = 0;
 let timer = 0;
 let listen = () => {};
 
-export function tell(text: string, more: Omit<Note, "text"> = {}) {
+export function tell(text: string, more: Omit<Note, "text" | "n"> = {}) {
   clearTimeout(timer);
-  note = { text, ...more };
+  note = { text, ...more, n: ++said };
   timer = window.setTimeout(quiet, more.undo ? 6000 : 4200);
   listen();
 }
@@ -28,30 +31,34 @@ const subscribe = (f: () => void) => {
   };
 };
 
+function Toast({ text, bad, undo }: Note) {
+  const ref = useLeave<HTMLDivElement>();
+  return (
+    <div ref={ref} className="toast">
+      <Icon name={bad ? "cross" : "check"} />
+      <span>{text}</span>
+      {undo && (
+        <button
+          onClick={() => {
+            quiet();
+            undo();
+          }}
+        >
+          {L("Undo", "撤销")}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function Notes() {
   const now = useSyncExternalStore(subscribe, () => note);
-  const undo = now?.undo;
   return (
     <>
       <div className="sr" role="status" aria-live="polite">
         {now?.text}
       </div>
-      {now && (
-        <div className="toast">
-          <Icon name={now.bad ? "cross" : "check"} />
-          <span>{now.text}</span>
-          {undo && (
-            <button
-              onClick={() => {
-                quiet();
-                undo();
-              }}
-            >
-              {L("Undo", "撤销")}
-            </button>
-          )}
-        </div>
-      )}
+      {now && <Toast key={now.n} {...now} />}
     </>
   );
 }
@@ -66,6 +73,13 @@ export const land = (heading: HTMLElement | null) => {
   jumped = false;
   heading.focus({ preventScroll: true });
 };
+
+/** Nothing at first, since most answers are here at once. */
+export const Wait = () => (
+  <div className="loading" aria-busy="true">
+    <Sign open />
+  </div>
+);
 
 /** Instead of what was asked for: why it is not there, and the command that helps when there is one. */
 export function Trouble({ problem }: { problem: Problem }) {

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
-import { Icon } from "./icons";
+import { Icon, Spin } from "./icons";
+import { useLeave } from "./motion";
 import type { Check, Item } from "./types";
 import { L, count, say } from "./words";
 
@@ -61,8 +62,9 @@ export function useTurn(off: boolean) {
 export function Block({ item, label, deeds, from, last = 0 }: { item: Item; label: string; deeds: Deeds; from?: number; last?: number }) {
   const tail = from === undefined;
   const place = useTurn(item.off);
+  const ref = useLeave<HTMLDivElement>();
   return (
-    <div className={`hole${tail ? " tail" : ""}${item.off ? " set" : ""}`} style={tail ? undefined : { "--a": from, "--c": last }}>
+    <div ref={ref} className={`hole${tail ? " tail" : ""}${item.off ? " set" : ""}`} style={tail ? undefined : { "--a": from, "--c": last }}>
       <button
         className="go"
         ref={place}
@@ -71,7 +73,7 @@ export function Block({ item, label, deeds, from, last = 0 }: { item: Item; labe
         disabled={item.busy && !item.off}
         onClick={() => (item.off ? deeds.dismiss(item, false) : deeds.send(item))}
       >
-        {!item.off && <Icon name={item.busy ? "spin" : "up"} />}
+        {!item.off && (item.busy ? <Spin /> : <Icon name="up" />)}
         {item.off ? L("Dismissed", "已忽略") : label}
         {item.off && <Icon name="undo" />}
       </button>
@@ -86,9 +88,10 @@ export function Block({ item, label, deeds, from, last = 0 }: { item: Item; labe
 
 /** What is open about a file, on its row. It leads to the lines. */
 export function Tag({ item, deeds }: { item: Item; deeds: Deeds }) {
+  const ref = useLeave<HTMLButtonElement>();
   return (
-    <button className="tag" data-open={item.key} data-tip={say(item.why)} onClick={() => deeds.show(item.file!)}>
-      {item.busy && <Icon name="spin" />}
+    <button ref={ref} className="tag" data-open={item.key} data-tip={say(item.why)} onClick={() => deeds.show(item.file!)}>
+      {item.busy && <Spin />}
       {flaw(item)}
     </button>
   );
@@ -96,8 +99,9 @@ export function Tag({ item, deeds }: { item: Item; deeds: Deeds }) {
 
 /** A command holdback does not know. */
 export function Asked({ item, deeds }: { item: Item; deeds: Deeds }) {
+  const ref = useLeave<HTMLSpanElement>();
   return (
-    <span className="state">
+    <span ref={ref} className="state">
       <span className="tag" data-tip={say(item.why)}>
         {L("Runs tests?", "是测试？")}
         <button data-open={item.key} aria-label={L("Yes", "是")} onClick={() => deeds.answer(item, true)}>

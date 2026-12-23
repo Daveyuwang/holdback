@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Icon } from "./icons";
+import { Icon, Spin } from "./icons";
 import { type Deeds, answers, useTurn } from "./items";
 import { Counts, MANY, useSteady } from "./picture";
 import type { File, Item, Line, Lines } from "./types";
@@ -73,7 +73,7 @@ function Change({ file, item, deeds, shut, toggle, lines, whole }: { file: File;
           </button>
         ) : item.busy ? (
           <span className="count">
-            <Icon name="spin" />
+            <Spin />
           </span>
         ) : (
           <>

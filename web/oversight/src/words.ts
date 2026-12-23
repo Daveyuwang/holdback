@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { still } from "./motion";
 import type { Both } from "./types";
 
 export type Lang = "zh" | "en";
@@ -36,7 +37,8 @@ export function choose(key: "lang" | "theme", value: string) {
   } catch {
     // A browser that stores nothing keeps the choice until the page is closed.
   }
-  apply();
+  if (key === "theme" && document.startViewTransition && !still()) document.startViewTransition(apply);
+  else apply();
 }
 
 /** Draws again when the reader changes the language or the theme. */

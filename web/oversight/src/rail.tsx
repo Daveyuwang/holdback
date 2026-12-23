@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons";
 import { Logo } from "./logo";
+import { useChange, useLeave } from "./motion";
 import { useSteady } from "./picture";
 import type { List, Listed } from "./types";
 import { L, choose, useChoice, when } from "./words";
@@ -10,6 +11,14 @@ export const byNeed = (a: Listed, b: Listed) => Number(b.open > 0) - Number(a.op
 
 /** Something is open, or there was nothing to look at yet. */
 export const pending = ({ sessions }: List) => sessions.length === 0 || sessions.some((s) => s.open > 0);
+
+/** How many things are open. It nods when that changes. */
+export const Count = ({ n }: { n: number }) => (
+  <i ref={useChange(n, { scale: [1.35, 1] }, useLeave<HTMLElement>())} className="n">
+    {n}
+    <span className="sr">{L(" open", " 件待办")}</span>
+  </i>
+);
 
 /** The same picture, four pixels high. */
 const Mini = ({ s }: { s: Listed }) => (
@@ -112,12 +121,7 @@ export function Rail({ list, current, kept, pick, open, keys, leave }: { list: L
           return (
             <button key={id} className="ses" title={s.title} aria-current={id !== current ? undefined : kept ? "true" : "page"} onClick={() => pick(id)}>
               <b>{s.title}</b>
-              {s.open > 0 && (
-                <i className="n">
-                  {s.open}
-                  <span className="sr">{L(" open", " 件待办")}</span>
-                </i>
-              )}
+              {s.open > 0 && <Count n={s.open} />}
               <Mini s={s} />
               <small>
                 {s.running && <i className="pulse" />}
