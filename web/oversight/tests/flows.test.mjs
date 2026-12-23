@@ -490,8 +490,10 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     await p.click(".menu [aria-label='深色']");
     await p.until("document.documentElement.dataset.theme === 'dark'", "the dark page");
     equal(await p.has(".menu"), true);
-    await p.click(".menu [aria-label='跟随系统']");
-    await p.until("document.documentElement.dataset.theme === 'light'", "the light page");
+    await p.js(`["浅色", "深色", "跟随系统"].forEach((name) => document.querySelector(".menu [aria-label='" + name + "']").click())`);
+    await p.until("document.documentElement.dataset.theme === 'light'", "the last of three quick choices");
+    await sleep(400);
+    equal(await p.js("document.documentElement.dataset.theme"), "light");
     await p.media({ "prefers-color-scheme": "dark" });
     await p.until("document.documentElement.dataset.theme === 'dark'", "the system's change");
     await p.click(".menu [aria-label='English']");

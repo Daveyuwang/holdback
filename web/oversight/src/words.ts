@@ -37,7 +37,8 @@ export function choose(key: "lang" | "theme", value: string) {
   } catch {
     // A browser that stores nothing keeps the choice until the page is closed.
   }
-  if (key === "theme" && document.startViewTransition && !still()) document.startViewTransition(apply);
+  // A second choice cuts the blend of the first one short. That is no error.
+  if (key === "theme" && document.startViewTransition && !still()) document.startViewTransition(apply).ready.catch(() => {});
   else apply();
 }
 
