@@ -26,8 +26,13 @@ export async function browser() {
     rmSync(profile, { recursive: true, force: true });
   });
   const note = join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 200 && !existsSync(note); i++) await sleep(50);
-  const port = readFileSync(note, "utf8").split("\n")[0];
+  // The first start on a fresh computer can take half a minute.
+  let port;
+  for (let i = 0; i < 1200 && !port && chrome.exitCode === null; i++) {
+    await sleep(50);
+    port = existsSync(note) && readFileSync(note, "utf8").split("\n")[0];
+  }
+  if (!port) throw new Error(`Chrome did not start (exit code ${chrome.exitCode})`);
 
   /** Opens `url`. `before` runs in the page ahead of its own code. */
   async function page(url, { width = 1280, height = 860, scale = 1, dark = false, lang = "zh-CN", before = "" } = {}) {

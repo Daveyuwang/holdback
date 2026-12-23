@@ -19,7 +19,7 @@ const THEIRS = {
 };
 const target = { darwin: { arm64: "aarch64-apple-darwin", x64: "x86_64-apple-darwin" }, linux: { arm64: "aarch64-unknown-linux-musl", x64: "x86_64-unknown-linux-musl" } }[process.platform][process.arch];
 
-it("from the installer to the first picture, without touching the user's agents", { timeout: 60_000 }, async (t) => {
+it("from the installer to the first picture, without touching the user's agents", { timeout: 120_000 }, async (t) => {
   const base = mkdtempSync(join(tmpdir(), "holdback-first-"));
   const home = join(base, "home");
   const project = join(home, "work/fresh");
