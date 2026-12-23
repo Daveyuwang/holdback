@@ -12,8 +12,6 @@
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
-@view-transition { navigation: auto; }
-::view-transition-group(root) { animation-duration: .14s; }
 * { box-sizing: border-box; margin: 0; }
 html { scroll-padding-top: 28px; -webkit-text-size-adjust: 100%; }
 body { background: var(--bg); color: var(--text); font: 15.5px/1.7 var(--sans); -webkit-font-smoothing: antialiased; }
@@ -184,7 +182,6 @@ mark { padding: .02em .12em; margin: 0 -.05em; border-radius: .2em; background: 
 }
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after { transition: none !important; }
-  @view-transition { navigation: none; }
 }
 @media print {
   .rail, .top, aside, article footer, .copy { display: none; }

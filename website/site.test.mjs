@@ -81,7 +81,7 @@ test("the search finds a flag, and Enter opens its place", async () => {
   await page.until('document.querySelector("#found [aria-selected=true] mark")', "what was found");
   const to = await page.js('document.querySelector("#found [aria-selected=true]").href');
   await page.press("Enter");
-  await page.until(`location.href === ${JSON.stringify(to)}`, to);
+  await page.until(`location.href === ${JSON.stringify(to)} && document.readyState === "complete"`, to);
   await page.press("/");
   await page.until('document.querySelector("#find").open', "the search");
   await page.cdp("Input.insertText", { text: "nothing-has-this-name" });

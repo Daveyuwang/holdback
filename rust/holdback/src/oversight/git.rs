@@ -485,8 +485,10 @@ fn moment(at: u64) -> String {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    // Reads must not take .git/index.lock, or the agent's own `git add` fails while holdback runs.
+    // Reads must not take .git/index.lock, or the agent's own `git add` fails while holdback runs. `git diff` takes it
+    // despite the variable, to note which files are still the same.
     let out = Command::new("git")
+        .args(["-c", "diff.autoRefreshIndex=false"])
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(dir)
@@ -774,6 +776,37 @@ mod tests {
         let who = ["-c", "user.name=A", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=false"];
         let o = Command::new("git").args(who).args(args).current_dir(dir).output().unwrap();
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    /// While git writes its index it holds a lock, and an agent's `git add` or `git commit` fails at that moment.
+    #[test]
+    fn a_look_leaves_the_index_alone() {
+        let dir = crate::oversight::open::tests::folder("index");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."], &["commit", "-qm", "one"]] {
+            git(&dir, args).unwrap();
+        }
+        type Look = fn(&RepoContext);
+        let looks: [(&str, Look); 8] = [
+            ("changes_since", |r| drop(r.changes_since("HEAD", &["a.rs".to_string()]))),
+            ("current_diff_symbols", |r| drop(r.current_diff_symbols())),
+            ("current_diff_added_lines", |r| drop(r.current_diff_added_lines())),
+            ("commits_since", |r| drop(r.commits_since(0))),
+            ("commit_before", |r| drop(r.commit_before(1))),
+            ("tracked", |r| drop(r.tracked())),
+            ("dirty", |r| drop(r.dirty())),
+            ("ignored", |r| drop(r.ignored([&"a.rs".to_string()].into_iter()))),
+        ];
+        for (n, (name, look)) in looks.into_iter().enumerate() {
+            // The same words at a new time: git has to compare them, and would like to note that.
+            std::fs::File::options().append(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + n as u64)).unwrap();
+            let index = || std::fs::metadata(dir.join(".git/index")).map(|m| (std::os::unix::fs::MetadataExt::ino(&m), m.modified().unwrap())).unwrap();
+            let before = index();
+            look(&RepoContext::discover(&dir));
+            assert_eq!(index(), before, "{name} wrote the index");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `head` reads the files that git keeps. In whatever way it keeps them, the answer must be git's own.

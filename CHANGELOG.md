@@ -13,6 +13,8 @@ holdback has a [documentation site](https://daveyuwang.github.io/holdback/) in E
   of the program, and a link that leads nowhere stops the build of the site.
 - **Help is closer.** The menu beside the lock links to the documentation, and `holdback --help` ends with its address.
   The status page of the proxy has the new logo.
+- **Fix.** While the workbench was open, its `git diff` could hold the lock of the index for an instant, and a
+  `git add` or `git commit` of an agent failed at that moment. holdback no longer writes the index.
 - **Fix.** When the agent took your message just as the page asked for news, the box could show the agent's earlier
   suggestion for an instant.
 
