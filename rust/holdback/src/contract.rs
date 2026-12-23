@@ -1,4 +1,4 @@
-//! The 1.x stability contract in docs/usage.md ("Stability in 1.x"), checked against the code: commands and flags,
+//! The 1.x stability contract in docs/en/stability.md, checked against the code: commands and flags,
 //! environment variables, placeholder syntax, saved files from 0.6.1 and 0.7.0, and proxy routes. A change that
 //! fails here breaks a 1.x promise and waits for 2.0.0, or the guide and the changelog say what changed.
 use crate::hooks::tests::{EMAIL, PERSON};
@@ -6,6 +6,7 @@ use crate::models::DISTILLED;
 use crate::protocols::Kind;
 use crate::vault::{Scope, Vault};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// A placeholder, built here so that no literal one appears in the source.
@@ -260,6 +261,102 @@ fn one_version_for_everything() {
     }
     let newest = include_str!("../../../CHANGELOG.md").lines().find_map(|line| line.strip_prefix("## ")).unwrap();
     assert!([crate::setup::VERSION, "Unreleased"].contains(&newest), "the changelog starts with {newest}");
+}
+
+/// The guide names only commands, flags, variables and keys that exist, and its page of all commands leaves out no flag
+/// that the help text has. Both languages have the same variables.
+#[test]
+fn the_guide_matches_the_program() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let found = |pattern: &str, text: &str| -> BTreeSet<String> {
+        let pattern = fancy_regex::Regex::new(pattern).unwrap();
+        pattern.find_iter(text).map(|m| m.unwrap().as_str().to_string()).collect()
+    };
+    // `run claude` and `run codex` are both `run`. The bare command, which two or more spaces part from its description in the
+    // help text, has the empty name.
+    let name = |rest: &str| -> String { rest.split("  ").next().unwrap().split_whitespace().next().filter(|w| w.chars().all(|c| c.is_ascii_lowercase())).unwrap_or("").to_string() };
+    // The flags in `text`, without those of other commands that it names in backticks.
+    let flags = |text: &str| -> BTreeSet<String> {
+        let others = fancy_regex::Regex::new("`holdback [^`]*`").unwrap();
+        found("--[a-z][a-z-]*", &others.replace_all(text, ""))
+    };
+
+    // Each command with its flags, by the help text.
+    let mut help: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([(String::new(), BTreeSet::from(["--help".to_string()]))]);
+    let mut command = None;
+    for line in crate::USAGE.lines() {
+        if let Some(rest) = line.strip_prefix("  holdback").filter(|rest| rest.is_empty() || rest.starts_with(' ')) {
+            command = Some(name(rest));
+        } else if !line.starts_with("    ") {
+            command = None;
+        }
+        if let Some(command) = &command {
+            help.entry(command.clone()).or_default().extend(flags(line));
+        }
+    }
+    assert!(help.len() > 20, "the help text has another form: {help:?}");
+
+    let mut variables = Vec::new();
+    for lang in ["en", "zh"] {
+        let dir = root.join("docs").join(lang);
+        let mut listed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for line in read(&dir.join("commands.md")).lines() {
+            if let Some((first, rest)) = line.strip_prefix("| `holdback").and_then(|row| row.split_once('`')) {
+                listed.entry(name(first)).or_default().extend(flags(first).into_iter().chain(flags(rest)));
+            }
+        }
+        for (command, flags) in &help {
+            match command.as_str() {
+                "" => assert!(listed.contains_key(""), "{lang}: the bare command is missing"),
+                "hook" => {}
+                _ => assert_eq!(listed.get(command), Some(flags), "docs/{lang}/commands.md and the help text differ for `holdback {command}`"),
+            }
+        }
+        let configuration = read(&dir.join("configuration.md"));
+        let rows = |of: &str| -> Vec<String> { configuration.lines().filter(|l| l.starts_with("| `")).flat_map(|l| found(of, l.split(" | ").next().unwrap())).collect() };
+        variables.push(rows("HOLDBACK_[A-Z_]+|HF_ENDPOINT"));
+        let keys = rows("[a-z]+_(?:runners|checks|paths)");
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        for key in keys {
+            let read = crate::oversight::config::OversightConfig::parse(&format!("[oversight]\n{key} = [\"make it\"]\n"));
+            assert!(!read.custom_runners.is_empty() || !read.coverage_paths.is_empty(), "nothing reads `{key}`");
+        }
+    }
+    assert_eq!(variables[0], variables[1]);
+
+    let mut pages: Vec<PathBuf> = ["README.md", "README.zh-CN.md", "AGENT_SETUP.md", "SECURITY.md"].iter().map(|p| root.join(p)).collect();
+    for lang in ["en", "zh"] {
+        pages.extend(std::fs::read_dir(root.join("docs").join(lang)).unwrap().map(|f| f.unwrap().path()));
+    }
+    let mut code = read(&root.join("install.sh"));
+    for dir in ["rust/holdback/src", "plugins/claude-code/hooks"] {
+        for file in std::fs::read_dir(root.join(dir)).unwrap().map(|f| f.unwrap().path()) {
+            if file.is_file() && !file.ends_with("contract.rs") {
+                code += &read(&file);
+            }
+        }
+    }
+    for page in pages {
+        let text = read(&page);
+        let mut said: Vec<&str> = Vec::new();
+        for (i, part) in text.split("```").enumerate() {
+            match i % 2 {
+                0 => said.extend(part.split('`').skip(1).step_by(2)),
+                _ => said.extend(part.lines()),
+            }
+        }
+        for line in said {
+            let Some(rest) = line.strip_prefix("holdback").filter(|r| r.is_empty() || r.starts_with(' ')) else { continue };
+            let known = help.get(&name(rest)).unwrap_or_else(|| panic!("{}: there is no `{line}`", page.display()));
+            for flag in flags(rest) {
+                assert!(known.contains(&flag), "{}: `{line}` has a flag that does not exist", page.display());
+            }
+        }
+        for variable in found("HOLDBACK_[A-Z_]+", &text) {
+            assert!(code.contains(&variable), "{}: nothing reads {variable}", page.display());
+        }
+    }
 }
 
 /// SECURITY.md says which tests show each guarantee: every row names at least one, and each test and script it names

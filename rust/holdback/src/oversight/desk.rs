@@ -52,6 +52,8 @@ struct Now {
     reach: bool,
     /// The last message woke the agent, and nothing in the record followed.
     lost: bool,
+    /// The messages and requests to stop that nobody has taken yet.
+    waiting: Vec<String>,
     /// Changes with all that the page shows of the session.
     mark: u64,
 }
@@ -259,7 +261,7 @@ impl Desk {
     fn judge(&self, s: &SessionInfo, trace: &Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], commits: &[Commit], kept: &Value, look: &Look) -> Now {
         let id = s.path.to_string_lossy();
         let mail = Mailbox::of(&self.state, &id);
-        let (Post { ear, hooked, sent }, now) = (mail.look(), now_ms() / 1000);
+        let (Post { ear, hooked, sent, waiting }, now) = (mail.look(), now_ms() / 1000);
         let later = Self::later(repo, trace, &s.path, all, commits);
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
         let running = super::picture::is_running(&trace.marks, touched, now, &sent);
@@ -282,13 +284,13 @@ impl Desk {
         let stamps: Vec<Option<Stamp>> = files.iter().chain(&reports).chain([&super::steer::locks_path(repo)]).map(|p| look.stamp(p)).collect();
         let later_commits = later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b);
         let key = hash((Arc::as_ptr(trace) as usize, running, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
-        let mark = hash((key, reach, lost, mail.waiting(), mail.tip(0), kept["sessions"][&*id].to_string(), &s.title));
+        let mark = hash((key, reach, lost, &waiting, mail.tip(0), kept["sessions"][&*id].to_string(), &s.title));
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
-            return Now { view, reach, lost, mark };
+            return Now { view, reach, lost, waiting, mark };
         }
         let view = Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, touched, now));
         self.seen.lock().expect("lock").insert(s.path.clone(), Seen { files, key, view: view.clone() });
-        Now { view, reach, lost, mark }
+        Now { view, reach, lost, waiting, mark }
     }
 
     fn shown(&self, s: &SessionInfo, view: &View, reach: bool, kept: &Value) -> Shown {
@@ -386,14 +388,14 @@ impl Desk {
 
     /// One session for the page. `far` asks for the board or for the steps, `part` for one block of the board.
     pub fn session(&self, id: &str, far: Option<bool>, part: Option<usize>) -> Result<Value> {
-        let (s, Now { view, reach, lost, mark }, repo) = self.one(id)?;
+        let (s, Now { view, reach, lost, waiting, mark }, repo) = self.one(id)?;
         if let Some(k) = part {
             return view.part(k).context("no such block");
         }
         let shown = self.shown(&s, &view, reach, &self.saved());
         let mut out = view.json(&shown, far);
         out["lost"] = json!(view.sent.last().filter(|_| lost).map(|s| &s.text));
-        out["waiting"] = json!(Mailbox::of(&self.state, id).waiting());
+        out["waiting"] = json!(waiting);
         out["repo"] = json!(repo.root.display().to_string());
         out["mark"] = json!(mark.to_string());
         Ok(out)

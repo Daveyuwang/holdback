@@ -1,0 +1,58 @@
+# See what is open
+
+holdback compares what the agent said with what it ran and changed. Whatever does not match is yellow.
+
+## Open a session
+
+```bash
+holdback
+```
+
+Run it in a Git repository. The page lists the sessions that Claude Code, Codex and OpenCode saved for this repository, and opens the one that needs you most. This needs neither the proxy nor hook mode, and it covers Codex with a ChatGPT sign-in too.
+
+![The agent says that all tests pass. Yellow marks npm test, which has to run again, line 10 of discount.rs, which no test reaches, and ci.yml, which the agent did not mention.](../oversight-demo.gif)
+
+The page is at `127.0.0.1:8788` or the next free port. Open it through the printed link: it holds a key that only this start accepts.
+
+## Read the picture
+
+Time runs from left to right. Every check and every changed file has a row.
+
+| You see | It means |
+| --- | --- |
+| A green or red dot | The check passed or failed |
+| A solid line after it | The result still holds |
+| A dashed line | The code changed, so the result is old |
+| A short upright line | The agent changed this file |
+| Yellow | Something is still open. Hover over it to see why |
+| A black bar | A private value that stayed on your computer |
+
+## What yellow means
+
+| The page says | What holdback found |
+| --- | --- |
+| Rerun, Run all | A check failed and never ran again, the code changed after its last run, or the agent said that all tests pass after running some of them |
+| Fix it, Ask why | A check fails on the current code. After three failures in a row, the request asks for the reason |
+| Run them | The code changed and no test ran |
+| Runs tests? | holdback does not know this command. Your answer goes into `.holdback.toml` |
+| Verify | The agent ticked off a step of its plan, and no test has passed since |
+| Line 10 untested | According to the coverage report, no test reached this changed line |
+| 3 tests fewer, Weaker test, Error dropped | Tests are gone or check less, or an error is caught and dropped, and nobody mentioned it |
+| Not mentioned | The agent changed a CI workflow, a dependency file, a hook or an install script without telling you |
+| Locked | A file that you locked has changed |
+
+While an agent works, the page judges the steps of the plan that are done and what was left open before this turn. Steps that cannot be read appear as a gap, and earlier test runs no longer count after it.
+
+## Close what is fine
+
+The check mark beside a yellow block closes it when it is fine as it is. If the same thing happens again, it opens again.
+
+## Take it to a pull request
+
+**PR** copies a table for a pull request with the tests that passed and everything still open.
+
+## Use it in a terminal
+
+`holdback next` prints what the newest session left open, as a request for its agent. `--json` lists every item, and `--session` picks another session.
+
+In a script, `holdback audit --fail-on-issues` exits with 1 while something is open. [All commands](commands.md)

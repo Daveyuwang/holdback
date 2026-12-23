@@ -41,7 +41,7 @@ function Choice({ name, options, value }: { name: "lang" | "theme"; options: [va
   );
 }
 
-/** What stayed here, the appearance and the language. */
+/** What stayed here, the appearance, the language and the documentation. */
 export function Keys({ guarded, here, openKept }: { guarded: boolean | null; here: boolean; openKept: () => void }) {
   const { lang, theme } = useChoice();
   const [menu, setMenu] = useState(false);
@@ -62,13 +62,14 @@ export function Keys({ guarded, here, openKept }: { guarded: boolean | null; her
     };
   }, [menu]);
   const kept = L("Kept on this computer", "留在本机");
+  const more = L("Appearance, language and help", "外观、语言和帮助");
   return (
     <>
       <button className={`btn icon keys${guarded === false ? " off" : ""}`} aria-label={kept} data-tip={kept} aria-current={here ? "page" : undefined} onClick={openKept}>
         <Icon name={guarded === false ? "unlock" : "lock"} />
       </button>
       <span className="drop" ref={box}>
-        <button className="btn icon" aria-expanded={menu} aria-label={L("Appearance and language", "外观和语言")} data-tip={menu ? undefined : L("Appearance and language", "外观和语言")} onClick={() => setMenu(!menu)}>
+        <button className="btn icon" aria-expanded={menu} aria-label={more} data-tip={menu ? undefined : more} onClick={() => setMenu(!menu)}>
           <Icon name="theme" />
         </button>
         {menu && (
@@ -90,6 +91,10 @@ export function Keys({ guarded, here, openKept }: { guarded: boolean | null; her
                 ["en", "EN", "English"],
               ]}
             />
+            <a className="docs" href={`https://daveyuwang.github.io/holdback/${lang}/`} target="_blank" rel="noreferrer">
+              {L("Documentation", "文档")}
+              <Icon name="out" />
+            </a>
           </span>
         )}
       </span>

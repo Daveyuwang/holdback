@@ -499,9 +499,10 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     await p.click(".menu [aria-label='English']");
     await p.until("document.querySelector('.hole')?.innerText.includes('Rerun')", "English");
     equal(await p.js("document.documentElement.lang"), "en");
+    ok((await p.js("document.querySelector('.menu .docs').href")).endsWith("/holdback/en/"), "the documentation in English");
     await p.press("Escape");
     equal(await p.has(".menu"), false);
-    equal(await p.js("document.activeElement.getAttribute('aria-label')"), "Appearance and language", "the focus returns");
+    equal(await p.js("document.activeElement.getAttribute('aria-label')"), "Appearance, language and help", "the focus returns");
     await p.cdp("Page.reload");
     await p.until("document.documentElement.lang === 'en' && document.querySelector('.hole')", "the choice after a reload");
   });

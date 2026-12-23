@@ -72,7 +72,8 @@ usage:
 upstreams: anthropic, openai, deepseek, deepseek-anthropic, plus HOLDBACK_UPSTREAMS=\"name=https://host/base,...\"
 detector: holdback's distilled model (about 115 MB), downloaded on first start to ~/.cache/holdback;
   HOLDBACK_DETECTOR=privacy-filter runs OpenAI's Privacy Filter instead (about 0.9 GB); HF_ENDPOINT picks a mirror
-hook mode: saves its placeholder map to ~/.local/state/holdback; override with HOLDBACK_STATE_DIR";
+hook mode: saves its placeholder map to ~/.local/state/holdback; override with HOLDBACK_STATE_DIR
+documentation: https://daveyuwang.github.io/holdback/";
 
 /// Where hook mode saves the placeholder map and `holdback serve` the secret of its endpoints.
 fn state_dir() -> PathBuf {

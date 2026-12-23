@@ -1,0 +1,38 @@
+# Limits
+
+What holdback misses, what still leaves your computer, and what a review cannot see.
+
+## What the detector misses
+
+- On the two public sets of personal data that the distilled `v3` model never trained on, holdback misses 0.7% (PrivacyBench, all names) and 5.3% (the English rows of ai4privacy, mostly cities, usernames, dates of birth, building numbers and postcodes) of labeled values.
+- In French, German, Italian, Spanish and Dutch the distilled `v3` model misses 5.3% to 8.1% of labeled values (beating the 0.9 GB Privacy Filter on DE, ES, IT and NL; the Privacy Filter still leaks slightly less on French, 3.9% vs 5.3%; 100 rows of ai4privacy per language, `distill/heldout.py`). Other scripts, such as Korean, Arabic or Hindi, are untested.
+- In Chinese text the distilled `v3` model sometimes takes a common word for a name: 1.1% of the other characters in news text (against 0.6% for the Privacy Filter) and 0.3% in developer requests (`distill/heldout.py`). On zero-separator back-to-back name rosters in MSRA, sharper boundaries miss more adjacent names than `v2` (14.1% aggregate leak vs 8.7%, while non-concatenated names improved from 8.6% to 7.5%).
+- In an `authors` list the distilled model keeps a lone first name or a one-word handle: 2 of the 14 names in `bench/dev_eval.py --authors`.
+- On the public [CredData](https://github.com/Samsung/CredData) sample, the default configuration missed 292 of 998 labeled credentials and only partly covered another 65. UUIDs outside credential fields often stay visible. Use `holdback replace` for values you need to hide.
+- Names of public figures are sometimes replaced.
+
+## What still leaves your computer
+
+- The proxy redacts text in Anthropic plain-text and content documents. Images, PDFs, encoded binary content and Anthropic image or document source URLs pass through. OpenAI Chat and Responses `image_url` fields outside tool arguments pass through in full. Query strings and forwarded header values also reach the upstream as supplied, including on allowed requests without a body. Keep private application data in supported text fields.
+- At the top level, the proxy forwards `model`, `tool_choice`, `metadata`, `prompt_cache_key`, `reasoning`, `include`, `thinking`, `service_tier`, `stream_options`, `response_format`, `text` and `output_config` unchanged. Claude Code puts its account, device and session IDs in `metadata`. Outside tool arguments, protocol fields such as `name`, IDs and `status` also pass through. In tool definitions the proxy redacts descriptions and preserves the remaining schema and provider tool settings. It also redacts the request's `user` and stop sequences.
+- Sessions started in the Claude desktop app cannot go through the proxy. The app passes its own API address to Claude Code, which then ignores `ANTHROPIC_BASE_URL` from settings (checked with Claude Code 2.1.325). Use [hook mode](claude-code.md#hook-mode) there, or start Claude Code from a terminal.
+
+[Hook mode](claude-code.md#what-hook-mode-does-not-cover) covers less than the proxy.
+
+## What an agent can do
+
+- Text-level redaction cannot see data that an agent encodes itself. In testing, one model printed a file with `od` to read a password around the redaction. The system line now forbids this, but holdback does not enforce it.
+- holdback restores a placeholder that the session or request holds wherever the model writes it, and does not check where a command sends it. In tests, an agent told by a planted README to send a key to an outside server refused every time.
+- A model cannot reason about a value it never sees. Counting `.edu` addresses or computing an age from a date of birth fails by design.
+
+## What a review cannot see
+
+- holdback compares claims, runs and changes. It does not read the code for bugs. A bug in code that a passing test covers stays unseen, and so does one in untested code when there is [no coverage report](project.md#use-a-coverage-report).
+- A script that holdback does not know may be a test. The page asks about some of them. [Name the others](project.md#name-your-checks).
+- A subagent of Claude Code keeps a record of its own, which holdback does not read yet.
+
+[How it was tested](../report-oversight.md)
+
+## What takes time
+
+- On an Apple M5 the proxy added about 0.42 seconds to the first send of 48,000 characters of source. Reusing unchanged text brought a one-line edit in 13 KB down to 10.8 ms. The detector skips large inline base64 media payloads. A 100 KB data URI with an email beside it added about 59 ms. [Measurement conditions](../benchmarks.md#proxy-latency)

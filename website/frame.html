@@ -1,0 +1,80 @@
+{% macro icon(name) -%}
+<svg class="i" viewBox="0 0 24 24" aria-hidden="true">
+{%- if name == "menu" %}<path d="M4 7h16M4 12h16M4 17h10"/>
+{%- elif name == "find" %}<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>
+{%- elif name == "theme" %}<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor"/>
+{%- elif name == "close" %}<path d="m6 6 12 12M18 6 6 18"/>
+{%- elif name == "left" %}<path d="m14 6-6 6 6 6"/>
+{%- elif name == "right" %}<path d="m10 6 6 6-6 6"/>
+{%- elif name == "copy" %}<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.500V7A2.500 2.500 0 0 0 13 4.500H7A2.500 2.500 0 0 0 4.500 7v6A2.500 2.500 0 0 0 7 15.500h1.500"/>
+{%- elif name == "check" %}<path d="m5 12.500 4.500 4.500L19 7.500"/>
+{%- endif %}</svg>
+{%- endmacro %}
+{% macro to(s) -%}{{ up }}{{ lang }}/{% if s != "home" %}{{ s }}/{% endif %}{%- endmacro %}
+{% set other = tr("zh", "en") %}
+{% set find = tr("Search", "搜索") %}
+<!doctype html>
+<html lang="{{ tr('en', 'zh-CN') }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}{% endblock %}</title>
+<meta name="description" content="{% block about %}{% endblock %}">
+<link rel="icon" href="{{ up }}assets/icon.svg">
+{% for code in ["en", "zh"] %}
+<link rel="alternate" hreflang="{{ code }}" href="{{ site }}/{{ code }}/{% if slug != 'home' %}{{ slug }}/{% endif %}">
+{% endfor %}
+{% if page %}
+<link rel="alternate" type="text/markdown" href="../{{ slug }}.md">
+{% endif %}
+<script>
+try {
+  const theme = localStorage.getItem("holdback-docs-theme");
+  if (theme) document.documentElement.dataset.theme = theme;
+  localStorage.setItem("holdback-docs-lang", "{{ lang }}");
+} catch {}
+</script>
+<link rel="stylesheet" href="{{ up }}assets/site.css">
+<script defer src="{{ up }}assets/site.js"></script>
+<script type="speculationrules">{"prefetch":[{"where":{"selector_matches":"nav a, .pager a, article a"},"eagerness":"moderate"}]}</script>
+</head>
+<body data-root="{{ up }}{{ lang }}/">
+<a class="skip" href="#main">{{ tr("Skip to content", "跳到正文") }}</a>
+<header class="top">
+  <button class="btn icon" id="open" aria-label="{{ tr('Menu', '目录') }}" aria-controls="rail" aria-expanded="false">{{ icon("menu") }}</button>
+  <a class="brand" href="{{ to('home') }}">{{ logo|safe }}</a>
+  <button class="btn icon find" aria-label="{{ find }}">{{ icon("find") }}</button>
+</header>
+<div class="app">
+  <div class="rail" id="rail">
+    <div class="head">
+      <a class="brand" href="{{ to('home') }}">{{ logo|safe }}</a>
+      <a class="btn" id="language" lang="{{ tr('zh-CN', 'en') }}" hreflang="{{ tr('zh', 'en') }}" href="{{ up }}{{ other }}/{% if slug != 'home' %}{{ slug }}/{% endif %}">{{ tr("中文", "English") }}</a>
+      <button class="btn icon" id="theme" aria-label="{{ tr('Dark page', '深色页面') }}">{{ icon("theme") }}</button>
+    </div>
+    <button class="find field">{{ icon("find") }}<span>{{ find }}</span><kbd>⌘K</kbd></button>
+    <nav aria-label="{{ tr('Pages', '目录') }}">
+      {% for label, slugs in menu %}
+      <h2>{{ label }}</h2>
+      <ul>
+        {% for s, name in slugs %}
+        <li><a href="{{ to(s) }}"{% if s == slug %} aria-current="page"{% endif %}>{{ name }}</a></li>
+        {% endfor %}
+      </ul>
+      {% endfor %}
+    </nav>
+    <div class="foot"><a href="{{ repo }}">GitHub</a><a href="{{ to('changelog') }}">{{ version }}</a></div>
+  </div>
+  <main id="main" tabindex="-1">
+{% block body %}{% endblock %}
+  </main>
+</div>
+<dialog id="find" aria-label="{{ find }}">
+  <div class="query">{{ icon("find") }}<input type="search" placeholder="{{ find }}" aria-label="{{ find }}" role="combobox" aria-autocomplete="list" aria-controls="found" aria-expanded="true" autocomplete="off" spellcheck="false">
+    <button class="btn icon close" aria-label="{{ tr('Close', '关闭') }}">{{ icon("close") }}</button></div>
+  <div id="found" role="listbox" aria-label="{{ tr('Results', '搜索结果') }}"></div>
+  <p id="none" role="status" hidden>{{ tr("Nothing found", "没有找到") }}</p>
+</dialog>
+<template id="copy"><button class="btn icon copy" aria-label="{{ tr('Copy', '复制') }}">{{ icon("copy") }}{{ icon("check") }}</button></template>
+</body>
+</html>

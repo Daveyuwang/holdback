@@ -2,7 +2,7 @@
 
 You are setting up holdback, a local privacy proxy and hook layer that replaces personal data and secrets with numbered placeholders before requests leave this machine, and restores the real values in replies and tool calls. Run each step yourself, in order. Each step is safe to run again.
 
-[User guide](docs/usage.md) · [Security reporting](SECURITY.md)
+[User guide](docs/en/quickstart.md) · [Security reporting](SECURITY.md)
 
 ## 1. Check the machine
 

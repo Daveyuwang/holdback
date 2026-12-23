@@ -9,9 +9,11 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 - Keep each commit message to one line and fewer than eight words. A one-word message such as `update` is fine.
 - Keep the English and Simplified Chinese READMEs in sync. Lead with what holdback does, a runnable first example
   and a real product demo. Use descriptive headings and link badges to the release, check or license they represent.
-- Keep client-specific setup and operational limits in the [user guide](docs/usage.md). Keep full result tables,
-  measurement conditions and reproduction commands in the [benchmarks](docs/benchmarks.md) and technical reports.
-  Update the corresponding Chinese guide when editing a bilingual page.
+- Everything that a user has to know is in the guide, in [English](docs/en) and [Chinese](docs/zh), one page for each
+  subject with the same headings in both. The documentation site shows it, together with the benchmarks, the reports,
+  the security page and the changelog. Keep full result tables, measurement conditions and reproduction commands in the
+  [benchmarks](docs/benchmarks.md) and technical reports. Update the corresponding Chinese page when editing a
+  bilingual one.
 - Use the [changelog](CHANGELOG.md) for release history, [model pins](rust/holdback/src/models.rs) for the shipped
   detector and the [privacy](docs/report.md) and [oversight](docs/report-oversight.md) reports for measured results.
 
@@ -40,6 +42,8 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `rust/holdback/src/protocols.rs` | Anthropic Messages, OpenAI Chat Completions and Responses payload walking |
 | `rust/holdback/src/server.rs` | axum proxy, streaming rewrite, status page at `/_holdback` |
 | `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, carries messages from the workbench (`hooks/next.sh`), and adds `/holdback:status`, `/holdback:next` and `/holdback:board` |
+| `docs/en`, `docs/zh` | The guide. `contract::the_guide_matches_the_program` compares its commands, flags and variables with the program |
+| `website` | The [documentation site](https://daveyuwang.github.io/holdback/), built by `build.py`. A new page needs a place in its `GROUPS`. `demo.mjs` records `holdback demo`, and `demo.js` plays the record on the start page. CI publishes the site from `main` |
 | `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `speed.mjs` times the workbench on a made-up project with long sessions |
 | `bench/manual` | Checks that call a model or need a signed-in client. Run them when the detector, a rule or a client changes |
 | `distill` | The distilled student's training data from pinned public sources, its training, and test sets beyond the benchmarks; see `distill/README.md` |
@@ -106,6 +110,7 @@ Run the checks that cover what changed.
 | `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/manual/check_proxy.py`, then `bench/manual/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
 | `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if the page changed, then `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, `(cd web/oversight && npm test)`, `uv run python bench/oversight_eval.py --check` and `node bench/speed.mjs --check`. To compare with an earlier program, pass `--bin OLD --bin NEW`. `PAGE=dist/index.html npm test` tests a page that is not in the binary yet. When the page looks different, run `node record.mjs` in `web/oversight` |
+| `docs/`, `website/`, a README | `cargo test --release the_guide_matches`, `uv run website/build.py`, which stops at a link that leads nowhere, and `node --test website/site.test.mjs`. `python3 -m http.server -d website/dist` shows the site |
 | `hooks.rs`, `hook.sh` | `bench/manual/check_hooks.py` and `bench/manual/real_eval.py`, on more than one model |
 | `mail.rs`, `next.sh` | `cargo test --release --test next`. After a change of the client's hook format, also try it in a real session |
 | A rule that changes what hook mode saves | `bench/manual/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |

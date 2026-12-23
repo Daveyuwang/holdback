@@ -43,6 +43,8 @@ pub struct Post {
     /// The hooks run in this session, so that a working agent hears of a message after its next step.
     pub hooked: bool,
     pub sent: Vec<Sent>,
+    /// The messages and requests to stop that nobody has taken yet.
+    pub waiting: Vec<String>,
 }
 
 impl Mailbox {
@@ -107,25 +109,40 @@ impl Mailbox {
         })
     }
 
-    /// Every message sent to this session, oldest first.
-    pub fn sent(&self) -> Vec<Sent> {
-        self.names(&[SAY, TOLD, WOKE])
-            .into_iter()
-            .filter_map(|(at, name)| {
+    /// Every message sent to this session, oldest first, and what nobody has taken yet, both of the same moment. A
+    /// message that is taken meanwhile has another name, and then all is read again.
+    fn read(&self) -> (Vec<Sent>, Vec<String>) {
+        'again: loop {
+            let (mut sent, mut waiting) = (Vec::new(), Vec::new());
+            for (at, name) in self.names(&[SAY, STOP, TOLD, WOKE]) {
                 let path = self.0.join(&name);
-                let said: Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+                let text = match std::fs::read_to_string(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'again,
+                    text => text.unwrap_or_default(),
+                };
+                let here = name.ends_with(SAY) || name.ends_with(STOP);
+                if here {
+                    waiting.push(at.to_string());
+                }
+                let said: Value = serde_json::from_str(&text).unwrap_or_default();
+                let Some(text) = said["text"].as_str().filter(|_| !name.ends_with(STOP)) else { continue };
                 // Between the claim and its note, the file's own time stands in.
                 let claimed = || path.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
-                let taken = if name.ends_with(SAY) { None } else { said["taken"].as_u64().or_else(claimed) };
-                Some(Sent {
+                sent.push(Sent {
                     at: at / 1000,
-                    text: said["text"].as_str()?.to_string(),
+                    text: text.to_string(),
                     items: said["items"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect(),
-                    taken,
+                    taken: if here { None } else { said["taken"].as_u64().or_else(claimed) },
                     woke: name.ends_with(WOKE),
-                })
-            })
-            .collect()
+                });
+            }
+            return (sent, waiting);
+        }
+    }
+
+    /// Every message sent to this session, oldest first.
+    pub fn sent(&self) -> Vec<Sent> {
+        self.read().0
     }
 
     /// The messages and requests to stop that nobody has taken yet.
@@ -142,7 +159,8 @@ impl Mailbox {
     /// message that it took is here.
     pub fn look(&self) -> Post {
         let (ear, hooked) = (self.listening(), self.hooked());
-        Post { ear, hooked, sent: self.sent() }
+        let (sent, waiting) = self.read();
+        Post { ear, hooked, sent, waiting }
     }
 
     fn wait_file(&self) -> PathBuf {
@@ -439,6 +457,29 @@ mod tests {
         let sent = mail.sent();
         assert_eq!((sent.len(), sent[0].woke, sent[0].items.as_slice()), (1, true, &["check:npm".to_string()][..]));
         assert!(sent[0].taken.is_some_and(|t| t >= sent[0].at));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_message_is_either_waiting_or_taken_at_any_moment() {
+        let state = folder("mail-moment");
+        let boxes: Vec<Mailbox> = (0..400).map(|i| Mailbox::of(&state, &format!("m{i}"))).collect();
+        for mail in &boxes {
+            mail.say("Go on", &[]).unwrap();
+        }
+        std::thread::scope(|s| {
+            let taker = s.spawn(|| boxes.iter().for_each(|mail| assert!(mail.take(SAY, WOKE).is_some())));
+            // The one that is taken next is looked at until it is gone.
+            for mail in &boxes {
+                loop {
+                    let post = mail.look();
+                    assert_eq!((post.sent.len(), post.waiting.is_empty()), (1, post.sent[0].taken.is_some()));
+                    if post.waiting.is_empty() || taker.is_finished() {
+                        break;
+                    }
+                }
+            }
+        });
         let _ = std::fs::remove_dir_all(&state);
     }
 

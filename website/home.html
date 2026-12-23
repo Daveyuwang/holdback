@@ -1,0 +1,29 @@
+{% extends "frame.html" %}
+{% block title %}{{ tr("holdback: know what your coding agent missed", "holdback：看清 agent 还差什么") }}{% endblock %}
+{% block about %}{{ tr("See what a coding agent left open, send it back with one key, and keep private data on your computer.", "看清编码 agent 还有什么没做完，按一个键送回去，并把隐私数据留在自己的电脑上。") }}{% endblock %}
+{% block body %}
+    <article class="home">
+      <h1>{{ tr("Know what your coding agent missed", "看清 agent 还差什么") }}</h1>
+      <p>{{ tr("Your agent says it is done. holdback compares that with what it ran and changed, marks what is still open in yellow, and sends it back to the same session when you press Enter.", "agent 说做完了。holdback 把这句话和它运行过、改动过的内容对照，用黄色标出还没做完的事。按下回车，就送回同一个会话。") }}</p>
+      <div class="start">
+        <div class="code"><pre tabindex="0"><code>{{ install }}</code></pre></div>
+        <a class="btn main" href="quickstart/">{{ tr("Get started", "开始使用") }}</a>
+      </div>
+      {% if live %}
+      <figure class="live">
+        <iframe src="../demo/#lang={{ lang }}" title="{{ tr("A working example of the workbench", "可以操作的工作台示例") }}" loading="lazy"></iframe>
+        <figcaption>{{ tr("Try it: press Enter, or anything yellow.", "试试看：按回车，或者点黄色的地方。") }}</figcaption>
+      </figure>
+      {% endif %}
+      <ul class="ways">
+        {% for s, text in [
+          ("review", tr("A test that has to run again, a line that no test reached, a change that the agent did not mention.", "要重跑的测试、没有测到的代码行、agent 没有提到的改动。")),
+          ("send", tr("Your words go to the running session, and only when you press.", "你的话送到正在运行的会话，按了才送。")),
+          ("long-tasks", tr("Each step of the plan has a row, with the tests behind it.", "计划里的每一步占一行，旁边是它的测试。")),
+          ("privacy", tr("Names, emails and keys stay here. The agent works with placeholders.", "姓名、邮箱和密钥留在本机，agent 用占位符工作。")),
+        ] %}
+        <li><a href="{{ s }}/"><strong>{{ names[s] }}</strong><span>{{ text }}</span>{{ icon("right") }}</a></li>
+        {% endfor %}
+      </ul>
+    </article>
+{% endblock %}
