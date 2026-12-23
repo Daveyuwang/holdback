@@ -4,6 +4,7 @@ use crate::oversight::git::{RepoContext, is_logic_rel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const DEFAULT_COVERAGE_PATHS: &[&str] = &[
@@ -206,6 +207,50 @@ pub fn analyze_changed_coverage(
     }
 
     report
+}
+
+/// Where the coverage reports of a repository may be.
+pub fn reports(repo: &RepoContext, config: &OversightConfig, explicit: Option<&Path>) -> Vec<PathBuf> {
+    let listed: Vec<PathBuf> = match explicit {
+        Some(p) => vec![p.to_path_buf()],
+        None if config.coverage_paths.is_empty() => DEFAULT_COVERAGE_PATHS.iter().map(PathBuf::from).collect(),
+        None => config.coverage_paths.iter().map(PathBuf::from).collect(),
+    };
+    listed.iter().map(|p| repo.root.join(p)).collect()
+}
+
+/// What the coverage reports say about `files`: whether each line ran. A report older than a file says nothing about
+/// it. Also returns whether any report could be read at all.
+pub fn lines_run(repo: &RepoContext, config: &OversightConfig, explicit: Option<&Path>, files: &[String]) -> (BTreeMap<String, BTreeMap<usize, bool>>, bool) {
+    type Lines = BTreeMap<String, BTreeMap<usize, u64>>;
+    static READ: Mutex<BTreeMap<PathBuf, (SystemTime, Arc<Lines>)>> = Mutex::new(BTreeMap::new());
+    let changed = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    let (mut out, mut any) = (BTreeMap::new(), false);
+    for path in reports(repo, config, explicit) {
+        let Some(written) = changed(&path) else { continue };
+        let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+        let known = read.get(&path).filter(|(at, _)| *at == written).map(|(_, l)| l.clone());
+        let lines = known.unwrap_or_else(|| {
+            let mut lines = Lines::new();
+            parse_coverage_text(&std::fs::read_to_string(&path).unwrap_or_default(), repo, &mut lines);
+            let lines = Arc::new(lines);
+            read.insert(path.clone(), (written, lines.clone()));
+            lines
+        });
+        drop(read);
+        any |= !lines.is_empty();
+        for rel in files {
+            if let Some(hits) = lines.get(rel)
+                && changed(&repo.root.join(rel)).is_some_and(|at| at <= written + Duration::from_secs(2))
+            {
+                let entry: &mut BTreeMap<usize, bool> = out.entry(rel.clone()).or_default();
+                for (n, count) in hits {
+                    *entry.entry(*n).or_default() |= *count > 0;
+                }
+            }
+        }
+    }
+    (out, any)
 }
 
 fn resolve_cov_path(raw_path: &str, repo: &RepoContext) -> Option<String> {

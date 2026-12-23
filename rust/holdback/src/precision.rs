@@ -34,11 +34,16 @@ static OPAQUE_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b",
         // timestamped run or build ids such as `20261126-085032-a1b2`
         r"\b(?:19|20)\d{6}-\d{6}-[0-9a-zA-Z]{3,12}\b",
+        // a colour in CSS or a design file; `#1204` and `#3F4` may be flats
+        r"(?:^|[^\w&/#])(#(?:[0-9a-fA-F]{2}){3,4})\b",
         // long unbroken base64 payloads (binary or media data inline in tool output); JWTs, NTLM tokens and secret-named values stay replaced
         r"(?<![A-Za-z0-9+/=_-])(?!eyJ|TlRMTVNT)(?=[A-Za-z0-9+/=_-]*[A-Z])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*\d)(?:(?=[A-Za-z0-9+/=_-]*[+/=])[A-Za-z0-9+/]{64,}|[A-Za-z0-9+/]{128,})={0,2}(?![A-Za-z0-9+/=_-])",
     ])
 });
 static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let scoped = r"(@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*)";
+    let inside = r#"[^{}\n|"']"#;
+    let filter = format!(r"(?:\|[ \t]*([A-Za-z_]\w*){inside}*)?");
     all(&[
         r"(?<!\d\.)\b(?!\d{3}\.\d{2}\.\d{4}\b)v?\d+\.\d+\.\d+(?:[-+][\w.]+)?\b(?!\.\d)", // a version; 123.45.6789 is an SSN, 203.0.113.42 is IPv4
         r"\b(?:10|127)(?:\.\d{1,3}){3}\b|\b192\.168(?:\.\d{1,3}){2}\b|\b172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}\b",
@@ -48,7 +53,7 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?m)(?<=:)\d{2,5}(?=[/"'\s]|$)"#,
         r"\b\d{2,5}:\d{2,5}\b",
         r#""(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) [^"\s?]+"#,
-        r#"(?:/Users/|/home/|C:\\Users\\)[^/\\\s"']+([/\\][^\s"']+)"#,
+        &format!(r#"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s"']+([/\\][^{PATH_END}]+)"#),
         r"(?m)^([dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+)\s+\S+\s+(\S+)\s+(\d+)\s", // ls -l: mode and link count, group, size
         r"(?i)(?<=\bport )\d{2,5}\b",
         // a port named by its key, as `port: 5432`, `"port": 5432`, `DB_PORT=5432`, `PGPORT=5433` or `端口：5432`;
@@ -60,6 +65,7 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // a checksum: hex after a word that says so, as in a lockfile, and the algorithm in front of it
         r"(?i)(?:checksum|sha(?:1|256|384|512)|md5|hash|digest|integrity)\W{1,12}([0-9a-f]{32,128})\b",
         r"(?i)\b(?:sha(?:1|224|256|384|512)|md5):[0-9a-f]{32,128}\b", // uv.lock hashes, image digests
+        r"\b[a-z0-9][\w./:-]*@sha256:[0-9a-f]{64}\b", // and the image in front of its digest
         // a Subresource Integrity hash, as npm and yarn lockfiles and HTML integrity attributes write it
         r"\bsha(?:1|256|384|512)-[A-Za-z0-9+/]{27,}={0,2}",
         // a line of a Python wheel's RECORD file: path, hash and size
@@ -67,12 +73,19 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?m)^([^,\s][^,\n]*),sha(?:1|224|256|384|512)=[A-Za-z0-9_-]+=*,(\d*)$",
         // a package with its version after @, as Homebrew names formulae (openssl@3); an email has a domain there
         r"\b[a-z0-9][a-z0-9+_.-]*@\d+(?:\.\d+)*\b(?![.@\w])",
+        // a published package under a scope of npm, which a lockfile or its version shows: `"@babel/core": "^7.26.0"`,
+        // `@types/node@22.1.0`; elsewhere, as in `"@jhalvorsen/notes": "workspace:*"`, the scope may be somebody's login
+        &format!(r#"node_modules/{scoped}|["']{scoped}["']:?\s*(?:["'](?:npm:|[\^~<>=*\d])|specifier:|\{{)|(?:^|[\s"'`(/]){scoped}@(?:npm:)?[\^~\d]"#),
+        // functions in a template, and the number the first one is given: `{{ randAlphaNum 32 | b64enc | quote }}`
+        &format!(r#"\{{\{{-?[ \t]*(?:\$\w+[ \t]*:=[ \t]*)?([A-Za-z]+[ \t]+\d{{1,4}}\b)?{inside}*{filter}{filter}{filter}\}}\}}"#),
+        // a size in binary units: `5.0Gi`, `0Bi`; `221B` may be a house and `5GB` the end of a postcode
+        r"(?:^|\s)(\d{1,5}(?:\.\d{1,3})?[KMGTPEB]iB?)\b",
         // ASCII character ranges in a raw regular expression, including the leading class of an email pattern.
         r#"\br["']\(?\^\[((?:[A-Za-z0-9]-[A-Za-z0-9]){2,}[_.+\-]*)\]"#,
         // A compiler diagnostic line number.
         r"(?im)^[ \t]*line[ \t]+([0-9]{1,10}):[ \t]+(?:expected|error|warning|note)\b",
         // a path under a system directory; user names live under /Users, /home and FreeBSD's /usr/home
-        r#"(?:^|[\s"'=(])(/(?:opt|usr(?!/home/)|etc|Library|Applications|System|nix|bin|sbin)(?:/[^\s"',;]+)+)"#,
+        r#"(?:^|[\s"'=(])(/(?:opt|usr(?!/home/)|etc|dev|Library|Applications|System|nix|bin|sbin)(?:/[^\s"',;]+)+)"#,
         // seconds or milliseconds since 1970 under a key that names a time
         r#"(?i)"[\w-]*(?:time|timestamp|_at)":\s*(\d{9,13})\b"#,
         // a package name in a manifest or lockfile: `name = "x"`, or a line that is only a quoted name
@@ -80,6 +93,10 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?m)^\s*"([a-z0-9][a-z0-9_.-]*)(?: [^"\n]*)?",?$"#,
         // ls -l: a file name without spaces, like the paths that are kept elsewhere
         r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+\s+\S+\s+\S+\s+\d+\s+\w{3}\s+\d+\s+[\d:]+\s+(\S+)$",
+        // a command at the start of a line, before its first option, or at the start of a substitution: `$(gh auth token)`
+        r"(?m)^[ \t]*(?:\$ )?([a-z][a-z_-]+\d{0,2}) --?[a-z]|(\$\([a-z][a-z0-9_-]+)[ )]",
+        // the number of a run, a job or a build: `gh run view 12345678901`
+        r"(?i)\b(?:run|job|build|pipeline)(?: (?:view|watch|rerun|cancel|download))? #?(\d{6,12})\b",
         // a license named after the word license
         r"(?i)\blicen[sc]e\b[^\n]{0,16}?\b(MIT|ISC|0BSD|Zlib|Unlicense|Apache-2\.0|BSD-[23]-Clause|MPL-2\.0|L?GPL-[23]\.[01](?:-only|-or-later)?)\b",
         // owner/name@ref, as a workflow names an action; an email has a dot after the @ and no slash before it
@@ -181,7 +198,7 @@ static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
         | (?:input|getpass(?:\.getpass)?)\(\s*["'](?:[Pp]assword|[Tt]oken):?\s*["']\s*\)
     )"#)
 });
-static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]{1,64})=[ \t]*"));
+static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]{1,64})=[ \t]*(?:\([ \t]*\r?\n[ \t]*)?"));
 static MASK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\[(?:SECRET|PRIVATE_[A-Z_]+)_\d+\]|\[REDACTED\]|<REDACTED>)$"));
 /// A password on a command line: `--password=...`, `mysql -p...` with the password joined to the flag, `redis-cli -a ...`.
 static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -201,14 +218,35 @@ static CURL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)(?:^|[ \t;&|(/])curl[ 
 static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?:^|[ \t])(?:-u[ \t]*|--user(?:=|[ \t]+))(?:"[^":\r\n]*:([^"\r\n]+)"|'[^':\r\n]*:([^'\r\n]+)'|[^\s:"']*:([^\s"']+))"#)
 });
-static PATH_USER: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:/Users/|/home/|C:\\Users\\)([^/\\\s"']+)"#));
+/// Marks that end a path in prose, in Markdown or in a list, Chinese ones included.
+const PATH_END: &str = r#"\s"'`<>|,;:，。；：、！？（）《》「」“”‘’…"#;
+/// The account that a home folder belongs to. A bracket ends its name too, and a full stop after it ends the sentence.
+/// `$USER`, `%USERNAME%`, `<name>` and `{name}` stand for a name, so nothing matches there. A name in Latin letters
+/// ends where Chinese text goes on without a space.
+static PATH_USER: LazyLock<Regex> = LazyLock::new(|| {
+    let (end, han) = (format!(r"/\\()\[\]{{}}*?!&=#{PATH_END}"), r"\x{4e00}-\x{9fff}");
+    re(&format!(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)(?![$%])([^{end}{han}]*[^{end}{han}.]|[{han}][^{end}]*)"))
+});
+/// What stands before `/home/` when it is a page of an app or a folder of its source: `GET /home/feed`,
+/// `http://localhost:3000/home/feed`, `href="/home/feed"`, `router.push('/home/feed')`, `src/pages/home/`.
+static NOT_A_HOME: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?ix)(?:
+        \b(?:GET|POST|PUT|PATCH|DELETE|HEAD)[ ] | ://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?
+        | (?:\bhref=|\baction=|Link[ ]to=|\b(?:(?:app|router)\.\w+|navigate|redirect)\()["']
+        | (?<![\w.-])(?:\.\.|src|app|ui|api|pages|views|screens|components|features?|modules|sections|layouts|routes|controllers|templates|static|assets|styles|tests?|docs)
+    )$"#)
+});
 /// The owner column of `ls -l`, also with sizes as `ls -lh` writes them.
 static LS_OWNER: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+\s+(\S+)\s+\S+\s+\d[\d.,]*[BKMGTPE]?\s"));
+/// Accounts of systems, containers, cloud images and build machines, and the names that documents use for anybody.
+const ACCOUNTS: &[&str] = &[
+    "root", "daemon", "nobody", "www-data", "admin", "Administrator", "Shared", "Public", "Default", "linuxbrew", "ubuntu", "debian", "centos",
+    "fedora", "ec2-user", "azureuser", "pi", "vagrant", "runner", "runneradmin", "circleci", "jenkins", "gitlab-runner", "vscode", "codespace",
+    "gitpod", "node", "app", "git", "deploy", "user", "username", "you", "yourname",
+];
 /// An account of the system or of a build machine, not of a person: `root`, `_spotlight`, a numeric id.
 fn system_account(name: &str) -> bool {
-    ["Shared", "runner", "user", "ubuntu", "root", "daemon", "nobody", "www-data"].contains(&name)
-        || name.starts_with('_')
-        || name.chars().all(|c| c.is_ascii_digit())
+    ACCOUNTS.contains(&name) || name.starts_with('_') || name.chars().all(|c| c.is_ascii_digit())
 }
 static URL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#));
 static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<![\w:/.])~?/(?!/)[^\s"'`<>:]+|\b[A-Za-z]:\\[^\s"'`<>]+"#));
@@ -275,8 +313,16 @@ fn in_file_name(text: &str, start: usize, end: usize) -> bool {
     !tok.contains('@') && FILE_NAME.is_match(tok).unwrap_or(false)
 }
 
-/// The agents themselves. Alone, the name is the assistant; "Claude Dubois" is still a person.
-const AGENT_NAMES: &[&str] = &["claude", "codex"];
+/// The agents themselves and tools they call. Alone, the name is the assistant; "Claude Dubois" is still a person.
+const AGENT_NAMES: &[&str] = &["claude", "codex", "bash", "glob", "grep"];
+
+/// `start..end` with the letters, digits and underscores right around it: `PathBuf` for a tag on `Buf`.
+fn word_around(text: &str, start: usize, end: usize) -> &str {
+    let part = |c: &char| c.is_alphanumeric() || *c == '_';
+    let before: usize = text[..start].chars().rev().take_while(part).map(char::len_utf8).sum();
+    let after: usize = text[end..].chars().take_while(part).map(char::len_utf8).sum();
+    &text[start - before..end + after]
+}
 
 /// The name of the command-line option a span lies in, without its dashes: `belnstuv` for `bel` in
 /// `usage: cat [-belnstuv]`. The value after `=` is not part of the name: `--author=maria` keeps `maria` a candidate.
@@ -296,6 +342,32 @@ fn option_name(text: &str, start: usize, end: usize) -> Option<&str> {
 /// somewhere. A person found inside one is an identifier, unless a field name comes before the colon (`user:`).
 static NAMESPACED: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?<![\w@./:-])(?=[a-z0-9:]*[-_])([a-z0-9]+(?:[-_][a-z0-9]+)*):[a-z0-9]+(?:[-_][a-z0-9]+)*(?![\w@/-])"));
+/// Ordinary words that stand beside a count in reports and logs, without the `s` or `es` of a plural. Any other word
+/// there may be a name, as in `maria 34` or in `22 mkowalczyk` from `uniq -c`.
+const COUNT_WORDS: &str = "of held kept left used unused free total passed skipped failed ignored filtered measured added removed changed \
+    unchanged modified updated deleted created moved renamed copied merged opened closed resolved blocked dropped \
+    queued started finished completed cancelled aborted retried cached loaded saved written read sent received found \
+    hidden shown seen lost cut pending running waiting ready done active idle open missing extra new old stale late \
+    early small large wide narrow low high light dark first last right top bottom min max mean sum count size width \
+    height length offset index depth rank score limit overflow row line page file test case item entry entri record \
+    error warning failure step epoch batch chunk tokens word char byte block node pod port slot thread worker queue \
+    job task run attempt retry retri request response commit branch issue event message frame layer shard level \
+    column cell field match hit miss sample seed fold group bin split version release day hour minute second parsed \
+    indexed linked mapped matched expected actual requested accepted rejected denied allowed assigned installed \
+    uploaded downloaded processed compiled executed covered labeled labelled unlabeled replaced restored detected \
+    leaked reviewed approved untouched partial full unique duplicate distinct empty other average valid invalid \
+    stable flaky slow fast broken stuck spare planned shipped tried staged pushed pulled synced pinned trimmed \
+    clipped nested sorted grouped joined mixed";
+/// Words and their counts and nothing else but the level of a log line: `held 22`, `14 of 96 failed`, `INFO kept 3/12`.
+static COUNTS: LazyLock<Regex> = LazyLock::new(|| {
+    let (word, count) = (r"[a-z]{2,20}", r"\d{1,6}(?:(?: of |/)\d{1,6})?");
+    let part = format!(r"(?:{word}(?:: ?|=| ){count}|{word} \({count}\)|{count} {word})");
+    re(&format!(r"^(?:(?:TRACE|DEBUG|INFO|WARN|ERROR) +)?{part}(?:, {part})*$"))
+});
+/// Words that make a word or a number beside them private: a login, a contact, a passcode, a year of birth.
+static PERSON_NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)user|login|author|owner|contact|person|people|client|guest|staff|nick|full_?name|first_?name|last_?name|\b(?:(?:pass)?code|pass|cell|born|dob|age|badge|locker|plate|(?:po)?box|salary|balance|cp)\b")
+});
 static HAS_CJK: LazyLock<Regex> = LazyLock::new(|| re(r"[\x{4e00}-\x{9fff}]"));
 static HAS_ALNUM: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z0-9]"));
 const STRIP: &[char] = &[' ', '\t', '\n', ':', '@', '/', '=', ',', ';', '.', '\'', '"', '(', ')', '[', ']', '<', '>', '#', '-', '_'];
@@ -324,10 +396,15 @@ const TYPE_WORDS: &[&str] = &[
 ];
 
 /// A variable that a template, a shell or a format string fills in: `${DB_PASSWORD}`, `$TOKEN`, `{secret}`,
-/// `{{ api_key }}`. A default after it, as in `${DB_PASSWORD:-...}`, is a value and does not match, and neither
-/// does a value that only starts with `$`, as `$uperS3cret` in a dotenv file.
-static REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^(?:(?:\$\{|\{\{|\{)[ \t]*([A-Za-z_][A-Za-z0-9_.]*)[ \t]*\}{1,2}|\$([A-Z_][A-Z0-9_]*))$"));
+/// `{{ api_key }}`, `${{ secrets.TOKEN }}`, `{{ .Values.token | quote }}`. A default after it, as in
+/// `${DB_PASSWORD:-...}`, is a value and does not match, and neither does a value that only starts with `$`, as
+/// `$uperS3cret` in a dotenv file.
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r"([A-Za-z_][A-Za-z0-9_.]*)";
+    re(&format!(
+        r"^(?:\$?\{{\{{[ \t]*\.?([A-Za-z_][A-Za-z0-9_.-]*)(?:[ \t]*\|{{1,2}}[ \t]*[A-Za-z_.][A-Za-z0-9_.-]*)*[ \t]*\}}\}}|\$?\{{[ \t]*{name}[ \t]*\}}|\$([A-Z_][A-Z0-9_]*))$"
+    ))
+});
 
 /// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value. A
 /// name that mixes letters and digits like a random token (`{k7Qz9fPw2}`) may be a value in braces.
@@ -343,6 +420,59 @@ fn reference(text: &str, start: usize, end: usize) -> bool {
     let random = digits && (!name.contains('_') || (name.len() >= 8 && name.contains(|c: char| c.is_ascii_lowercase())));
     token.matches('{').count() == token.matches('}').count() && !random
 }
+
+/// An unquoted right-hand side that is code and holds no value itself: a call, a lookup by key, a function, a shell
+/// command, a string with variables in it, a template expression, `<your token>`. `Xy7(kL9)mn` goes on after its
+/// bracket as no call does, so it stays a value.
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?xm)\A(?:
+        \$\([^\r\n]+\) | `[^`\r\n]*\$\{[^`\r\n]*`
+        | ((?:(?:await|new)[ ])?[A-Za-z_$][\w$]*(?:(?:\?\.|\.|::)[A-Za-z_$][\w$]*)*)
+            (?:\((?:[(\[{\ \t]*\r?$|[^\r\n]*\)(?=$|[\s;,.)\]\[?]))|\[[^\]\r\n]+\](?=$|[\s;,.)\]!?(]))
+        | \([\w,\ \t]*\)[ ]*(?:=>|->|\{)
+        | \$?\{\{[^{}\r\n]*\}\} | \$\{[A-Za-z_]\w*:?\?[^}\r\n]*\} | <[A-Za-z][A-Za-z\ _-]*>
+    )"#)
+});
+/// Names joined by dots, none with a digit: `var.db_password`, `req.body.token`.
+static MEMBER: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z_$]+(?:\.[A-Za-z_$]+)+$"));
+
+/// If an unquoted right-hand side is code, the length of the name it starts with: `jwt.encode` in a call, or the whole of
+/// a variable, which may have the name of its field, as in `self.token = token`.
+fn code_name(field: &str, rhs: &str, value: &str, dotenv: bool) -> Option<usize> {
+    let name = value.trim_end_matches([';', ')', '}', ']']);
+    if field.rsplit('.').next() == Some(name) || (MEMBER.is_match(name).unwrap_or(false) && SECRET_KEY.is_match(name).unwrap_or(false)) {
+        return Some(name.len());
+    }
+    let code = CODE.captures(rhs).ok().flatten().filter(|c| !dotenv || c.get(1).is_none())?;
+    // a name with a digit in it is left to the detector
+    Some(code.get(1).filter(|m| !m.as_str().contains(|c: char| c.is_ascii_digit())).map_or(0, |m| m.end()))
+}
+
+/// A key that says where a secret is or what kind it is, or the key of a table, a queue or a cache: `token_type: bearer`,
+/// `secret_name = "app-db"`, `AUTH_HEADER=X-Api-Key`, `sort_key: createdAt`. A user name is still one.
+static DESCRIBES: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?x)
+        (?i:[_.-](?:header|env|var|field|param|prefix|type|kind|provider|method|mode|scheme|url|uri|endpoint|route|path|file|dir)$)
+        | [a-z](?:Header|Env|Var|Field|Param|Prefix|Type|Kind|Provider|Method|Mode|Scheme|Url|URL|Uri|URI|Endpoint|Route|Path|File|Dir)$
+        | (?i:(?<!user)[_.-]name$) | (?<!ser)Name$
+        | (?i:(?:^|[_.-])(?:primary|foreign|sort|partition|hash|range|routing|cache|group|index)_?key$)")
+});
+/// A name, a path or an address without a random part: `X-Auth-Token`, `/oauth/token`, `https://auth.example.com/v1/token`.
+static PLAIN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?!.*[A-Za-z]{25})(?:https?://[\w.-]+(?::\d{2,5})?)?(?:/v\d|[A-Za-z_./: -])+$"));
+/// What stands where a secret goes: `auth: required`, `id-token: write`, `API_KEY=your-api-key`, `<your token>`, or a
+/// shell command that reads it, but not one that is given it to print.
+static STAND_IN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^(?:required|optional|enabled|disabled|none|read|write|your[-_][a-z_-]+|<[a-z][a-z _-]*>|\$\((?!\s*(?:echo|printf)\b)[^\r\n]+\))$")
+});
+/// Not a value: `)` after the last argument of a call, `{}`, `...`, `~`, or the mark in front of a block of YAML.
+static SYNTAX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[(){}\[\]]{1,2}|\.{3}|[~?\\]|[|>][+-]?)$"));
+/// What stands before a value that has the next line to itself: `(` or `\`, or `|` and `>` in YAML. A block of YAML with
+/// more than one word in its first line is a text.
+static NEXT_LINE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:[(\\][ \t]*\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+(?=\S+[ \t]*(?:\r?\n|$)))"));
+/// A key that counts or measures: `token_count`, `access_token_ttl`, `passwordMinLength`.
+static MEASURES: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i:[_.-](?:count|limit|budget|usage|size|length|ttl|lifetime|timeout|expires_in)$)|[a-z](?:Count|Limit|Budget|Usage|Size|Length|Ttl|TTL|Lifetime|Timeout|ExpiresIn)$"));
 
 /// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
 /// in no context, and a word that would be replaced all over the code once it is a known value.
@@ -436,7 +566,11 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
         if !credential && !nonce && !plural && !((config || quoted_key) && SECRET_KEY.is_match(field).unwrap_or(false)) {
             continue;
         }
+        let colon = c.get(2).unwrap().as_str() == ":";
         let mut rhs = &text[c.get(0).unwrap().end()..];
+        if let Ok(Some(mark)) = NEXT_LINE.find(rhs) && (colon || !rhs.starts_with(['|', '>'])) {
+            rhs = &rhs[mark.end()..];
+        }
         if rhs.starts_with(['=', ':', '>']) || (field.eq_ignore_ascii_case("pass") && !config && !quoted_key) {
             continue;
         }
@@ -448,7 +582,6 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
             }
             rhs = next;
         }
-        let colon = c.get(2).unwrap().as_str() == ":";
         if colon && let Ok(Some(cap)) = TYPED_DEFAULT.captures(rhs) && type_name(&cap[1]) {
             rhs = &rhs[cap.get(0).unwrap().end()..];
         }
@@ -458,6 +591,11 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
             let Some(default) = fallback(&text[end..], read.as_str().ends_with(',')) else { continue };
             rhs = default;
         }
+        // the prefix of a string in Python or Rust: `b"..."`, `rb'...'`, `f"..."`
+        let prefix = rhs.bytes().take(2).take_while(|b| b"bfruBFRU".contains(b)).count();
+        let prefix = if rhs[prefix..].starts_with(['"', '\'']) { prefix } else { 0 };
+        let format = rhs[..prefix].contains(['f', 'F']);
+        rhs = &rhs[prefix..];
         let mut start = text.len() - rhs.len();
         if let Some(rest) = rhs.strip_prefix('[') && (credential || plural) {
             if let Some(end) = rhs.find(']') && MASK.is_match(&rhs[..=end]).unwrap_or(false) {
@@ -482,24 +620,40 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
             if (colon && type_name(value)) || matches!(value, "{" | "None" | "null" | "true" | "false") {
                 continue;
             }
+            // `KEY=value` without a space is a dotenv file or a shell: nothing is called there, so `Summer(2024)` is a value
+            let dotenv = c.get(0).unwrap().end() == key.end() + 1 && !colon && (head.is_empty() || head.ends_with('\n') || head.ends_with("export "));
+            if let Some(name) = code_name(field, bare, value, dotenv) {
+                holes.push((key.start(), start + name));
+                continue;
+            }
             value
         } else {
             continue;
         };
-        if (nonce && !hex_parameter(value)) || (!credential && value.chars().count() < 6) {
-            continue;
+        if format && value.contains('{') {
+            continue; // a variable goes in there
         }
         if MASK.is_match(value).unwrap_or(false)
-            || (field.eq_ignore_ascii_case("token_count") && value.bytes().all(|b| b.is_ascii_digit()))
+            || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && MEASURES.is_match(field).unwrap_or(false))
         {
             holes.push((key.start(), start + value.len()));
             continue;
         }
-        if field.to_ascii_lowercase().ends_with("_file") && value.starts_with('/') {
-            // Keep explicit path syntax eligible for the normal detector and home-directory rules.
+        if (nonce && !hex_parameter(value)) || (!credential && value.chars().count() < 6) {
             continue;
         }
         holes.push((key.start(), start));
+        let lower = field.to_ascii_lowercase();
+        if (DESCRIBES.is_match(field).unwrap_or(false) && PLAIN.is_match(value).unwrap_or(false))
+            || STAND_IN.is_match(value).unwrap_or(false)
+            || SYNTAX.is_match(value).unwrap_or(false)
+            // Keep explicit path syntax eligible for the normal detector and home-directory rules. A shell sets `PWD`,
+            // `OLDPWD` and `SSH_AUTH_SOCK` itself.
+            || ((["_file", "_path", "_dir", "_sock"].iter().any(|end| lower.ends_with(end)) || matches!(field, "PWD" | "OLDPWD"))
+                && value.starts_with(['/', '~']))
+        {
+            continue;
+        }
         literal(out, text, start, start + value.len());
     }
 }
@@ -539,8 +693,10 @@ fn rule_spans(text: &str, holes: &mut Vec<Range>) -> Vec<Span> {
     // a login name, in a home folder or as the owner in `ls -l`, which the detector finds in some listings only
     for rx in [&*PATH_USER, &*LS_OWNER] {
         for c in rx.captures_iter(text).flatten() {
-            let m = c.get(1).unwrap();
-            if !system_account(m.as_str()) {
+            let (whole, m) = (c.get(0).unwrap(), c.get(1).unwrap());
+            if ACCOUNTS.contains(&m.as_str()) {
+                holes.push((whole.start(), whole.end()));
+            } else if !system_account(m.as_str()) && !NOT_A_HOME.is_match(chars_before(text, whole.start(), 32)).unwrap_or(false) {
                 out.push(Span { start: m.start(), end: m.end(), label: "private_person".into() });
             }
         }
@@ -735,6 +891,33 @@ fn line_range(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) 
     false
 }
 
+/// Whether `start..end` is a count or an ordinary word beside it in a quoted string, a table cell, a list item or a line
+/// that holds only counts. The detector takes some of them for a name, an address or an account. It may be right when the
+/// phrase, the line before it or the key of its value or list names something private: `pin 4821`, `OTP 482193 sent`, or
+/// `"pins": [` some lines above `"first 4821"`.
+fn counted(text: &str, start: usize, end: usize) -> bool {
+    let mark = |c: char| "\"'`|\n".contains(c);
+    let before = chars_before(text, start, 200);
+    let from = start - before.len() + before.rfind(mark).map_or(0, |i| i + 1);
+    let to = text[end..].find(mark).map_or(text.len(), |i| end + i);
+    let phrase = text[from..to].trim_matches([' ', '\t', '\r', ',']);
+    let phrase = phrase.strip_prefix(['-', '*']).unwrap_or(phrase).trim_start();
+    if !COUNTS.is_match(phrase).unwrap_or(false) {
+        return false;
+    }
+    let before = chars_before(text, from, 200);
+    let key = before.rfind([':', '=']).map_or("", |at| key_before(before, at));
+    let line = chars_before(before, before.len(), 32).rsplit('\n').next().unwrap_or_default();
+    if [key, line, phrase].iter().any(|s| [&*NUMBER_NAMED, &*SECRET_NEAR, &*PERSON_NAMED].iter().any(|rx| rx.is_match(s).unwrap_or(false))) {
+        return false;
+    }
+    let ordinary = |word: &str| {
+        let singular = word.strip_suffix("es").into_iter().chain(word.strip_suffix('s')).chain([word]);
+        word.is_empty() || singular.into_iter().any(|w| COUNT_WORDS.split(' ').any(|k| k == w))
+    };
+    text[start..end].bytes().all(|b| b.is_ascii_digit()) || phrase.split(|c: char| !c.is_ascii_lowercase()).all(ordinary)
+}
+
 /// Whether `start..end` is a number of up to six digits standing alone, such as a count, a process id, a size or a
 /// line number: no other letter or digit in its word (the rest of `756.8847.7647.90`, `14355` or `CH-9555`), no
 /// neighbor span, and nothing on its line before it that names something private.
@@ -885,9 +1068,8 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
             continue;
         }
         // a type or a variable is not a secret: `str` in `db_password: str`, `secret` in `api_key: {secret}`
-        let token = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let whole = !token(text[..sp.start].chars().next_back()) && !token(text[sp.end..].chars().next());
-        if sp.label == "secret" && whole && (type_name(value) || reference(text, sp.start, sp.end)) {
+        let around = word_around(text, sp.start, sp.end);
+        if sp.label == "secret" && (type_name(around) || (around == value && reference(text, sp.start, sp.end))) {
             continue;
         }
         // a short cluster of flags is not a secret: `fsS` in `curl -fsS`; `-pS3cret` may still hold a password
@@ -918,12 +1100,16 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
             if !cjk && (stripped.chars().count() < 2 || !HAS_ALNUM.is_match(stripped).unwrap_or(false)) {
                 continue;
             }
-            let word = stripped.to_ascii_lowercase();
-            if FIELD_WORDS.contains(&word.as_str()) || AGENT_NAMES.contains(&word.as_str()) {
-                continue;
-            }
             let mut at = (s + frag.find(stripped).unwrap_or(0), 0);
             at.1 = at.0 + stripped.len();
+            let known = |word: &str| [FIELD_WORDS, AGENT_NAMES].iter().any(|words| words.contains(&word.to_ascii_lowercase().as_str()));
+            if known(stripped) || known(word_around(text, at.0, at.1)) {
+                continue;
+            }
+            // a word and its count name nobody and open nothing
+            if !matches!(sp.label.as_str(), "private_email" | "private_url") && counted(text, at.0, at.1) {
+                continue;
+            }
             // a JSON-escaped newline or tab (`\nMaria Gonzalez`) can cause the detector to merge `n` into the name
             if let Some(first) = text[at.0..at.1].chars().next()
                 && matches!(first, 'n' | 'r' | 't')
@@ -970,6 +1156,9 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
 #[cfg(test)]
 mod tests {
     use crate::detect::Span;
+    use crate::models::DISTILLED;
+    use crate::vault::Vault;
+    use serde_json::Value;
 
     /// Spans the detector produced on real tool output that could not be reproduced outside it. The rules must
     /// drop them and keep the ones that are real.
@@ -1193,6 +1382,48 @@ mod tests {
                 &["wheel", "name,email,plan", ",pro", ",team"],
                 &["alex", "Maria Gonzalez", "maria.gonzalez@gmail.com", "Daniel Okafor", "dokafor88@outlook.com"],
             ),
+            // a short count beside an ordinary word, in a report as JSON and in a table
+            ("{\n  \"small\": [\n    \"held 22\"\n  ],\n  \"unnamed\": 0\n}\n", &["held 22"], &[]),
+            (
+                "{\n  \"light/zh/first/base\": {\n    \"low\": [],\n    \"overflow\": 0,\n    \"small\": [\n      \"held 22\"\n    ],\n    \"unnamed\": 0\n  },\n  \"dark/en/last/wide\": {\n    \"low\": [\n      \"kept 14 of 96\"\n    ],\n    \"overflow\": 3,\n    \"small\": [\n      \"held 2048\",\n      \"moved 107\"\n    ],\n    \"unnamed\": 0\n  }\n}\n",
+                &["held 22", "kept 14 of 96", "held 2048", "moved 107"],
+                &[],
+            ),
+            ("| case | result |\n| --- | --- |\n| base | held 22 |\n| wide | 3 failed, 46 passed |\n", &["held 22", "3 failed, 46 passed"], &[]),
+            // but a login or a name beside a number is replaced, and so is a house or a flat that looks like a size or a colour
+            ("$ git log --format=%an | sort | uniq -c\n     22 mkowalczyk\n      7 root\n", &["     22 ", "7 root"], &["mkowalczyk"]),
+            ("const members = [\"maria 34\", \"tomasz 41\"];\n", &["const members = [\""], &["maria", "tomasz"]),
+            ("Send the parcel to 12B Alder Street, Apt #3F4, Portland, OR 97205.", &["Send the parcel to "], &["12B Alder Street", "#3F4", "Portland", "97205"]),
+            // the scope of a published package is part of its name; the scope of any other package may be a login
+            (
+                "{\n  \"dependencies\": {\n    \"@koa/router\": \"^12.0.1\",\n    \"@jhalvorsen/notes\": \"workspace:*\"\n  }\n}\n",
+                &["@koa/router"],
+                &["jhalvorsen"],
+            ),
+            // a home folder ends where its name does, and some belong to nobody
+            (
+                "Logs are in `/Users/runner`, `/home/ubuntu` or (/Users/Shared); on Windows in C:\\Users\\Public.\n| **/home/runner** | </Users/runner> |",
+                &["/Users/runner`", "/home/ubuntu`", "/Users/Shared)", "C:\\Users\\Public.", "/home/runner**", "/Users/runner>"],
+                &[],
+            ),
+            (
+                "Copy `/Users/jhalvorsen` and (/home/mkowalczyk); then C:\\Users\\tnakagawa, done. `/Users/rvandijk`目录",
+                &["` and (", "); then", ", done.", "`目录"],
+                &["jhalvorsen", "mkowalczyk", "tnakagawa", "rvandijk"],
+            ),
+            ("/Users/runner;", &["/Users/runner"], &[]),
+            // the rest of its path ends there too, so what comes after a comma is judged by itself
+            (
+                "/Users/jhalvorsen/report.csv,jane.roe@example.com,415-555-0198",
+                &["/report.csv,"],
+                &["jhalvorsen", "jane.roe@example.com", "415-555-0198"],
+            ),
+            // a folder of the source or a page of the app may be called home, too
+            (
+                "modified: src/pages/home/index.tsx\nmodified: app/home/components/Hero.tsx\nGET /home/feed 200 in 12ms\nopen http://localhost:3000/home/settings",
+                &["index.tsx", "components/Hero.tsx", "feed 200", "settings"],
+                &[],
+            ),
         ];
         // the detector's window cache changes no output: a text seen after a similar one gets the same spans
         // as it gets from a detector that has seen nothing
@@ -1342,6 +1573,23 @@ mod tests {
             "password = ‹os.environ›[\"‹DB_PASSWORD›\"]\ntoken = ‹std::env::var›(\"‹API_TOKEN›\")?;",
             "AUTH_TOKEN=\nDB_PORT=‹5432›",
             "API_KEY=«1234»\nDB_PORT=‹5432›",
+            // code, a reference or a word that stands where a value could
+            "GITHUB_TOKEN=‹$(gh auth token)› ‹./release.sh›\nDB_PASSWORD=«Xy7(kL9)mn»\n",
+            "self.token = ‹token›\npassword = ‹request.form›[‹\"password\"›]\ntoken = ‹await create_token›(user)\nsecret = b\"«tr0ub4dor3xyz»\"\n",
+            "env:\n  GITHUB_TOKEN: ‹${{ secrets.GITHUB_TOKEN }}›\n  API_TOKEN: «tr0ub4dor3xyz»\npermissions:\n  id-token: ‹write›\n",
+            "password: \"‹{{ .Values.db.password | quote }}›\"\napi_key: \"«tr0ub4dor3xyz»\"\n",
+            "token_type: ‹bearer›\ntoken_endpoint: ‹/oauth/token›\nauth: ‹required›\naccess_token: «tr0ub4dor3xyz»\n",
+            "secret_name = \"‹app-db-credentials›\"\npassword = ‹var.db_password›\nauth_user_name = \"«mkowalczyk»\"\n",
+            "password = «f8xK{2}vTq9mW»\n",
+            "DB_PASSWORD=«Summer(2024)»\nexport SMTP_PASS=«river(stone)»\npassword = ‹token_hex›(16)\n",
+            "token_count: ‹1841›\naccess_token_ttl: ‹3600›\ndb_password: «tr0ub4dor3xyz»\n",
+            "OPENAI_API_KEY=‹<your key>›\nAPI_KEY=‹your-api-key-here›\nAPI_TOKEN=«tr0ub4dor3xyz»\n",
+            "stringData:\n  password: |-\n    «correct-horse-battery-9»\n  ‹user›: ‹app›\n",
+            "api_key: >-\n  «correct-horse-battery-9»\nport: ‹8443›\n",
+            "password = (\n    \"«correct-horse-battery-9»\"\n)\nport = ‹5432›\n",
+            "password: str = (\n    \"«correct-horse-battery-9»\"\n)\nport = ‹5432›\n",
+            "export DEPLOY_TOKEN=\\\n«correct-horse-battery-9»\n‹./release.sh›\n",
+            "password: ‹|›\n  ‹The password that the job uses.›\n",
             "PASSWORD=\"«abc#def5432»\"",
             "{\"password\": \"«Fake\\\"Pw5432»\", \"port\": ‹5432›}",
         ];
@@ -1402,6 +1650,43 @@ mod tests {
             "00000000 (Not Committed Yet 2026-03-14  12) x = 1",
         ] {
             assert!(super::refine(text, &[]).is_empty(), "{text}");
+        }
+    }
+
+    /// Ordinary developer material, by kind: nothing in it may be replaced, neither alone nor when all of it goes through
+    /// one map that already holds private values. `known` has texts in which something still is replaced, and why; when
+    /// one of them changes, it moves to the others or gets a new reason.
+    #[test]
+    fn ordinary_developer_text_stays_unchanged() {
+        let corpus: Value = serde_json::from_str(include_str!("testdata/unchanged.json")).unwrap();
+        let text_of = |v: &Value| v.as_str().unwrap().to_string();
+        let texts: Vec<(&String, String)> =
+            corpus["unchanged"].as_object().unwrap().iter().flat_map(|(kind, texts)| texts.as_array().unwrap().iter().map(move |t| (kind, text_of(t)))).collect();
+        assert!(texts.len() >= 150);
+        let open = || DISTILLED.open(&DISTILLED.dir()).unwrap();
+        let mut detector = open();
+        let mut replaced = |text: &str| super::refine(text, &super::detect_prose(&mut detector, text).unwrap());
+        let mut changed = vec![];
+        for (kind, text) in &texts {
+            for s in replaced(text) {
+                let line = text[..s.start].matches('\n').count();
+                changed.push(format!("{kind}, alone: {:?} in {:?}", &text[s.start..s.end], text.lines().nth(line).unwrap()));
+            }
+        }
+        let mut vault = Vault::new(open());
+        let private = "Reviewed by Odalys Fenwright <odalys.fenwright@example.test>, +1 415 555 0198\nDB_PASSWORD=CobaltMeadow-42\n";
+        for _ in 0..2 {
+            assert_eq!(vault.redact_in(private, Some("one")).unwrap().matches('[').count(), 4);
+        }
+        for (kind, text) in &texts {
+            let after = vault.redact_in(text, Some("one")).unwrap();
+            changed.extend(text.lines().zip(after.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("{kind}, in one map: {a:?} became {b:?}")));
+        }
+        assert!(changed.is_empty(), "{} lines changed:\n{}", changed.len(), changed.join("\n"));
+        for entry in corpus["known"].as_array().unwrap() {
+            let text = text_of(&entry["text"]);
+            let now: Vec<&str> = replaced(&text).iter().map(|s| &text[s.start..s.end]).collect();
+            assert_eq!(serde_json::json!(now), entry["replaced"], "{text:?} no longer changes as `known` says ({})", text_of(&entry["why"]));
         }
     }
 

@@ -17,12 +17,14 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
 
 import contributions as edits
 from latency import Proxy
+sys.path.insert(0, str(Path(__file__).resolve().parent / "manual"))
 from local_edit_eval import EDIT, infer, load_model, parse_edit
 
 CASE = edits.edit_cases()[0]

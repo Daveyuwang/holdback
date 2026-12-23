@@ -1,0 +1,494 @@
+// What a user does on the page, from the first click to the agent's answer. Each flow has a made-up project of its own,
+// whose agent takes the message through the real mailbox, changes files and runs its tests.
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { browser, sleep } from "./chrome.mjs";
+import { visit, workbench } from "./workbench.mjs";
+
+const { equal, deepEqual, ok, match } = assert;
+const ALL = "重跑 npm test，给 discount.rs:10 补测试，改回 ci.yml";
+const PR = "[...document.querySelectorAll('.who .btn')].find((e) => e.innerText.trim() === 'PR')";
+const STOP = ".who [aria-label='停下']";
+
+let chrome;
+before(async () => {
+  chrome = await browser();
+});
+after(() => chrome.close());
+
+const flow = (name, run, { bench: how, ...page } = {}) =>
+  it(name, async () => {
+    const bench = await workbench(how);
+    try {
+      const p = await visit(chrome, bench, page);
+      await run(p, bench);
+      deepEqual(p.errors, []);
+      await p.close();
+    } finally {
+      await bench.stop();
+    }
+  });
+
+describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
+  flow(
+    "everything open goes out as it stands, and the agent's work closes it",
+    async (p, bench) => {
+      equal(await p.open(), 3);
+      equal(await p.text("h1 .mark"), "测试全部通过");
+      equal(await p.js("document.title"), "(10) holdback");
+      equal(await p.box(), ALL);
+      equal(await p.ghost(), "，然后提交", "the agent's own suggestion is only offered");
+
+      await p.focus();
+      await p.press("Enter");
+      await p.until("document.querySelector('.hole .go:disabled') && document.querySelectorAll('.tag .spin').length === 2", "all three under way");
+      equal(await p.open(), 3, "sending solves nothing yet");
+      equal(await p.js("document.querySelector('.turn.mine b').dataset.tip"), ALL, "the message is on the picture");
+      deepEqual([await p.box(), await p.js("document.querySelector('#say').placeholder"), await p.js("document.activeElement.id")], ["", "插一句", "say"]);
+      equal(await p.js(`!!(${PR})`), false, "no pull request while it works");
+
+      await p.until("!document.querySelector('.hole, .tag, h1 .mark')", "everything closed");
+      await p.until("!document.querySelector('.ses[aria-current] .n')", "the list to follow");
+      deepEqual([await p.box(), await p.ghost()], ["", "提交"]);
+      await p.press("Enter");
+      await sleep(300);
+      deepEqual(await bench.heard("discount"), [ALL], "Enter alone does not take a suggestion");
+      await p.press("Tab");
+      equal(await p.box(), "提交");
+      await p.press("Enter");
+      await p.until("document.querySelectorAll('.commit').length === 1 && document.querySelector('.ghost')", "the commit");
+      match(await p.text("h1"), /已提交/);
+      equal(await p.ghost(), "开 PR");
+      await p.press("Tab");
+      await p.press("Enter");
+      await p.until("/PR 已开/.test(document.querySelector('h1').innerText)", "the pull request");
+      equal(await p.ghost(), "", "nothing is left to suggest");
+      deepEqual(await bench.heard("discount"), [ALL, "提交", "开 PR"]);
+    },
+    { bench: { pace: 450 } },
+  );
+
+  flow("a suggestion is taken with Tab, at the end of the text, or by a click", async (p, bench) => {
+    const caret = (n) => p.js(`(() => { const t = document.querySelector("#say"); t.focus(); t.setSelectionRange(${n}, ${n}); })()`);
+    await caret(2);
+    await p.press("ArrowRight");
+    equal(await p.box(), ALL, "an arrow inside the text only moves");
+    await caret(ALL.length);
+    await p.press("ArrowRight");
+    equal(await p.box(), `${ALL}，然后提交`);
+    await p.replace(ALL);
+    equal(await p.ghost(), "，然后提交");
+    await p.click(".ghost");
+    equal(await p.box(), `${ALL}，然后提交`);
+    await p.replace(ALL);
+    await p.focus();
+    await p.press("Escape");
+    deepEqual([await p.ghost(), await p.box(), await p.js("document.activeElement.id")], ["", ALL, "say"], "Escape drops it");
+    await p.press("Tab");
+    ok((await p.js("document.activeElement.id")) !== "say", "and Tab moves on again");
+    deepEqual(await bench.heard("discount"), []);
+  });
+
+  flow("both at once: what was open, then the suggestion", async (p, bench) => {
+    await p.focus();
+    await p.press("Tab");
+    await p.press("Enter");
+    await p.until("document.querySelectorAll('.commit').length === 1 && !document.querySelector('.hole, .tag')", "all of it");
+    deepEqual(await bench.heard("discount"), [`${ALL}，然后提交`]);
+  });
+
+  flow("what you type stays yours", async (p, bench) => {
+    await p.click(".file .btn:last-child", 1);
+    await p.toast("已忽略");
+    equal(await p.box(), "重跑 npm test，给 discount.rs:10 补测试", "setting one aside takes it out of the line");
+    await p.undo();
+    await p.until(`document.querySelector("#say").value === ${JSON.stringify(ALL)}`, "undo to put it back");
+    const mine = "先别动 ci.yml，只重跑 npm test";
+    await p.replace(mine);
+    deepEqual([await p.box(), await p.ghost()], [mine, ""]);
+    await p.click(".hole .skip");
+    await p.until("document.querySelector('.hole.set')", "the block set aside");
+    equal(await p.box(), mine);
+    await p.go("refund");
+    await p.go("discount");
+    equal(await p.box(), mine, "even after a look elsewhere");
+    await p.focus();
+    await p.press("Enter");
+    await p.toast("已送出");
+    deepEqual(await bench.heard("discount"), [mine]);
+  });
+
+  flow("a yellow block sends only itself", async (p, bench) => {
+    await p.click(".hole .go");
+    await p.until("!document.querySelector('.hole')", "the result");
+    await p.until("parseInt(document.querySelector('.ses[aria-current] .n').textContent) === 2", "the list");
+    deepEqual(await bench.heard("discount"), ["重跑 npm test"]);
+    equal(await p.box(), "给 discount.rs:10 补测试，改回 ci.yml", "the rest stays, and the line follows");
+    await p.click("#f-\\.github\\/workflows\\/ci\\.yml .ask");
+    await p.until("document.querySelectorAll('.tag').length === 1", "the button above the code to do the same");
+    deepEqual((await bench.heard("discount")).at(-1), "改回 ci.yml");
+  });
+
+  flow("a run that fails keeps it open and asks for the repair", async (p, bench) => {
+    await bench.ran("discount", "cd web && npm test", 1, "      Tests  1 failed | 3 passed (4)", "One test still fails.");
+    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
+    await p.until("document.querySelector('.hole')?.innerText.includes('修好它')", "the failure");
+    match(await p.box(), /^修好 npm test/);
+    await p.until("document.querySelector('.ses[aria-current] .mini').lastElementChild.className === 'fail'", "the list to end in red");
+    await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
+    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
+    await p.until("!document.querySelector('.hole')", "the pass");
+    equal(await p.has("h1 .mark"), false);
+  });
+
+  flow("what could not be delivered is kept, copied, and never shown as sent", async (p, bench) => {
+    const gone = new Promise((done) => bench.child.once("exit", done));
+    bench.child.kill("SIGINT");
+    await gone;
+    deepEqual(readdirSync(join(bench.home, "state/example")), [], "Ctrl-C takes the example along");
+    await p.focus();
+    await p.press("Enter");
+    await p.toast("没送到，已复制");
+    deepEqual([await p.box(), await p.copied()], [ALL, ALL]);
+    deepEqual([await p.count(".spin"), await p.count(".turn.mine")], [0, 0]);
+    // and when copying fails as well, the text is there to take
+    await p.js("navigator.clipboard.writeText = async () => { throw 1; }; document.execCommand = () => false; 0");
+    await p.click(".send");
+    await p.toast("请从这里复制");
+    equal(await p.js("document.querySelector('.sheet textarea').value"), ALL);
+    await p.until("document.querySelector('.who .off')", "the lost connection");
+  });
+
+  flow(
+    "a message that the agent does not take comes back",
+    async (p) => {
+      await p.focus();
+      await p.press("Enter");
+      await p.toast("已送出");
+      await p.until("document.querySelector('.toast')?.innerText.includes('没送到，已复制')", "the text to come back", 9_000);
+      deepEqual([await p.box(), await p.copied()], [ALL, ALL]);
+    },
+    {
+      // Between page and program, the message is said to be waiting for a session that takes nothing.
+      before: `const real = fetch; let sent = false; window.fetch = async (url, how) => {
+        const body = how?.body ? JSON.parse(how.body) : {};
+        const say = (x) => new Response(JSON.stringify(x));
+        if (body.do === "send") return (sent = true), say({ id: "m1" });
+        if (body.do === "withdraw") return (sent = false), say({ back: true });
+        const answer = await real(url, how);
+        if (!sent || !/api.session[?]/.test(url)) return answer;
+        return say({ ...(await answer.json()), waiting: ["m1"] });
+      };`,
+    },
+  );
+
+  flow(
+    "a session that takes long to read is asked for less often",
+    async (p) => {
+      await p.until("window.PAUSES.length >= 2", "both answers");
+      ok((await p.js("Math.min(...window.PAUSES)")) >= 16_000, `pauses of ${await p.js("window.PAUSES.join()")} ms`);
+    },
+    {
+      // Every answer takes 1.6 s, and the pauses after it are kept.
+      before: `const real = fetch, later = setTimeout; window.PAUSES = [];
+        window.fetch = async (...ask) => { await new Promise((done) => later(done, 1600)); return real(...ask); };
+        window.setTimeout = (run, ms, ...more) => { if (ms >= 4000) PAUSES.push(ms); return later(run, ms, ...more); };`,
+    },
+  );
+
+  flow("a session that cannot be reached gets a copy button", async (p, bench) => {
+    await p.go("password");
+    equal(await p.js("document.querySelector('.send').getAttribute('aria-label')"), "复制");
+    await p.replace("再检查一遍");
+    await p.press("Enter");
+    await p.toast("已复制");
+    equal(await p.copied(), "再检查一遍");
+    deepEqual(await bench.heard("password"), []);
+    await p.go("round");
+    deepEqual([await p.count(".pick"), await p.ghost()], [2, ""], "several suggestions become choices");
+    await p.click(".pick");
+    await p.until("document.activeElement.id === 'say'", "the box");
+    equal(await p.box(), "补上 0.005 的测试", "a choice fills the line and waits");
+    equal(await p.copied(), "再检查一遍");
+    await p.press("Enter");
+    await p.until("window.COPIED === '补上 0.005 的测试'", "the copy");
+  });
+
+  flow("a word while it works joins the first request", async (p, bench) => {
+    await p.focus();
+    await p.press("Enter");
+    await p.until("document.querySelector('.hole .go:disabled')", "the work");
+    await p.type("顺便把常量提出来");
+    await p.press("Enter");
+    await p.until("document.querySelectorAll('.turn.mine').length === 2", "both messages");
+    await p.until("!document.querySelector('.hole, .tag')", "the first request to finish all the same");
+    const said = (await bench.see("discount")).turns.filter((t) => t[2]).map((t) => t[1]);
+    deepEqual(said, [ALL, "顺便把常量提出来"]);
+  }, { bench: { pace: 500 } });
+
+  flow("stop ends the work after this step, and the agent still listens", async (p, bench) => {
+    await p.go("queue");
+    ok(await p.has(".who .pulse"));
+    await p.click(STOP);
+    await p.toast("这一步做完就停");
+    await p.until("!document.querySelector('.who .pulse')", "the end");
+    equal(await p.has(STOP), false);
+    equal((await bench.see("queue")).running, false);
+    await p.replace("继续压测");
+    await p.press("Enter");
+    await p.until("document.querySelector('.who .pulse')", "the agent to go on");
+  });
+
+  flow("the board shows the plan, opens a block in place, and is answered in one line", async (p) => {
+    await p.go("queue");
+    equal(await p.open(), 3);
+    equal(await p.text("h1"), "前四步做完了，正在压测。");
+    equal(await p.box(), "跑测试确认第 4 步，说说 npm run test:load 为什么一直失败，恢复 cron_test.rs");
+    deepEqual([await p.count(".name.step"), await p.count(".step.later"), await p.count(".job.wait"), await p.count(".job.now")], [6, 1, 1, 1]);
+    match(await p.js("document.querySelector('.num .track').dataset.tip"), /^来自 cargo test/);
+    match(await p.text(".seen"), /^\d\d:\d\d$/);
+
+    await p.click(".job", 7);
+    await p.until("document.querySelector('.part')", "the block");
+    match(await p.text(".part h2"), /^加上重试|^搬走旧任务/);
+    ok((await p.count(".part .lane")) >= 3);
+    deepEqual([await p.count(".part .hole"), await p.count(".part .tag")], [0, 0], "it is not judged again");
+    await p.click(".job", 7);
+    equal(await p.has(".part"), false);
+
+    await p.focus();
+    await p.press("Enter");
+    await p.until("!document.querySelector('.hole, .tag, .job.wait, .step.later') && /六步都做完了/.test(document.querySelector('h1').innerText)", "all of it");
+    equal(await p.text(".num .val"), "1,248");
+  });
+
+  flow("another number starts as a sentence and becomes a row", async (p) => {
+    await p.go("queue");
+    const rows = await p.count(".num");
+    await p.click(".lane.more button");
+    await p.until("document.activeElement.id === 'say' && document.querySelector('#say').value.endsWith('：')", "the start of the sentence");
+    await p.type("P95 延迟");
+    await p.press("Enter");
+    await p.until(`document.querySelectorAll('.num').length === ${rows + 1}`, "the row");
+    match(await p.js("[...document.querySelectorAll('.num')].at(-1).innerText"), /P95 延迟/);
+  });
+
+  flow("setting aside can be undone, and the pull request still tells", async (p) => {
+    await p.click(".hole .skip");
+    await p.until("document.querySelector('.hole.set')", "the block set aside");
+    equal(await p.text(".hole.set"), "已忽略");
+    await p.toast("已忽略");
+    await p.undo();
+    await p.until("!document.querySelector('.hole.set') && document.querySelector('.hole')", "undo");
+    await p.click(".hole .skip");
+    await p.until("document.querySelector('.hole.set')", "the block set aside again");
+    await p.click(".hole.set .go");
+    await p.until("!document.querySelector('.hole.set')", "undo on the row itself");
+    await p.click("#f-\\.github\\/workflows\\/ci\\.yml .btn:last-child");
+    await p.until("document.querySelectorAll('.tag').length === 1", "the change to be kept");
+    await p.js(`${PR}.click()`);
+    await p.until("window.COPIED", "the text");
+    const text = await p.copied();
+    match(text, /ci\.yml.*已确认/);
+    match(text, /npm test/);
+    ok(!/\[[A-Z_]+_\d+\]|acme-local|demo-token|northwind/.test(text), "no value and no stand-in in it");
+  });
+
+  flow("the claim, a row and a key each lead to the evidence", async (p) => {
+    const card = "#f-src\\/billing\\/discount\\.rs";
+    await p.click(`${card} .path`);
+    equal(await p.has(`${card} .diff`), false);
+    await p.click("[data-file='src/billing/discount.rs'] .tag");
+    await p.until("document.activeElement.classList.contains('path')", "the card");
+    ok(await p.has(`${card} .diff .mark`));
+    await p.click("h1 .mark");
+    equal(await p.js("document.activeElement.dataset.open"), await p.js("document.querySelector('.hole .go').dataset.open"));
+    await p.press("/");
+    equal(await p.js("document.activeElement.id"), "say");
+    equal(await p.box(), ALL);
+
+    await p.js("document.activeElement.blur()");
+    const seen = [];
+    for (const key of ["j", "j", "j", "j", "k"]) {
+      await p.press(key);
+      seen.push(await p.js("document.activeElement.dataset.open.split(/[:/]/).at(-1)"));
+    }
+    deepEqual(seen, ["js test|test|web", "discount.rs", "ci.yml", "ci.yml", "discount.rs"]);
+    await p.js("document.querySelector('.hole .go').focus({ focusVisible: true })");
+    await p.until("document.querySelector('.tip.on')?.textContent === '失败后改过 InvoiceTable.tsx，没有再跑'", "the reason, for the keyboard too");
+  });
+
+  flow("a command holdback does not know is a question for the user", async (p) => {
+    await p.go("refund");
+    match(await p.text(".tag"), /是测试？/);
+    deepEqual([await p.has("h1 .mark"), await p.box()], [false, ""], "it asks nothing of the agent");
+    await p.click(".tag button[aria-label='是']");
+    await p.until("!document.querySelector('.tag') && document.querySelector('.dot.pass.last')", "yes");
+    await p.undo();
+    await p.until("document.querySelector('.tag')", "undo");
+    await p.click(".tag button[aria-label='不是']");
+    await p.until("document.querySelector('.hole')", "no");
+    match(await p.text(".hole"), /跑一遍/);
+    ok(await p.has("h1 .mark"), "so the claim has nothing behind it");
+    match(await p.box(), /跑.*测试/);
+  });
+
+  flow("a large session fits, and every file can be opened up", async (p) => {
+    await p.go("split");
+    ok((await p.js("document.querySelector('.tape').getBoundingClientRect().bottom")) < 520);
+    const files = (await p.count("[data-file]"));
+    await p.click(".name.soft");
+    ok((await p.count("[data-file]")) >= 17 && files < 5);
+    ok((await p.count(".file")) >= 17);
+    await p.click(".name.soft");
+    equal(await p.count(".file"), 2);
+    await p.focus();
+    await p.press("Enter");
+    await p.until("!document.querySelector('.hole, .tag')", "all three");
+  });
+
+  flow("rows and sessions keep their places while you look", async (p) => {
+    const order = () => p.js("[...document.querySelectorAll('.tape .name, .ses')].map((e) => e.title || e.innerText).join()");
+    const was = await order();
+    await p.focus();
+    await p.press("Enter");
+    await p.until("!document.querySelector('.hole, .tag')", "the work");
+    equal(await order(), was);
+  });
+
+  flow("steps that nobody can read are drawn as missing", async (p, bench) => {
+    await bench.spoil("discount", 6);
+    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
+    await p.until("document.querySelector('.gap')", "the gap");
+    equal(await p.text(".gap"), "6 步读不出");
+    ok(await p.has("h1 .mark.dash"), "the claim is unconfirmed, not wrong");
+  });
+
+  flow("what stays here is covered until you press, and crosses only when you let it", async (p, bench) => {
+    const real = () => p.js("/acme-local-only|demo-token|Mina Okafor|northwind/.test(document.documentElement.outerHTML)");
+    await p.click(".keys");
+    await p.until("document.querySelectorAll('.wall .held').length === 4", "the wall");
+    equal(await real(), false, "no value is in the page");
+
+    const [x, y] = await p.js("(() => { const r = document.querySelector('.held').getBoundingClientRect(); return [r.left + 20, r.top + 10]; })()");
+    const mouse = (type) => p.cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, pointerType: "mouse" });
+    await mouse("mousePressed");
+    await p.until("document.querySelector('.held.peek')?.innerText === 'acme-local-only'", "the value while pressed");
+    await mouse("mouseReleased");
+    equal(await p.has(".held.peek"), false);
+    equal(await real(), false, "and none is left behind");
+    await p.js("document.querySelectorAll('.held')[1].focus()");
+    await p.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await p.until("document.querySelector('.held.peek')?.innerText.startsWith('demo-token')", "the keyboard can look too");
+    await p.js("document.activeElement.blur()");
+    equal(await p.has(".held.peek"), false, "leaving covers it");
+
+    await p.click(".wall .switch", 3);
+    await p.until("document.querySelectorAll('.wire.go2').length === 1 && document.querySelector('.past2')", "one through");
+    await p.toast("agent 现在能看到它了");
+    await p.undo();
+    await p.until("!document.querySelector('.wire.go2')", "and back");
+    equal(await real(), false);
+
+    await p.click(".sets .switch[aria-label='姓名、地址']");
+    await p.until("document.querySelector(\".sets .switch[aria-label='姓名、地址']\").getAttribute('aria-checked') === 'false'", "a kind let through");
+    for (const client of ["Claude Code", "OpenCode"]) {
+      await p.click(`.sets .switch[aria-label='${client}']`);
+      await p.until(`document.querySelector(".sets .switch[aria-label='${client}']")?.getAttribute('aria-checked') === 'false'`, client);
+    }
+    await p.until("document.querySelector('.keys.off')", "the open lock");
+    await p.go("split");
+    await p.until("document.querySelector('[data-kept] .btn')", "the offer");
+    equal(await p.text("[data-kept] .btn"), "开启");
+    await p.click("[data-kept] .btn");
+    await p.until("document.querySelector('.sets')", "the page");
+    await p.click(".sets .switch[aria-label='Claude Code']");
+    await p.toast("下个会话起生效");
+    await p.go("split");
+    await p.until("document.querySelector('[data-kept] .state')?.innerText === '下个会话起'", "nothing is claimed for the past");
+    equal(await p.count("[data-kept] .kept"), 0);
+  });
+
+  flow("light, dark, the system's choice, and both languages", async (p) => {
+    const theme = () => p.js("document.documentElement.dataset.theme");
+    await p.click(".drop .btn");
+    await p.click(".menu [aria-label='深色']");
+    deepEqual([await theme(), await p.has(".menu")], ["dark", true]);
+    await p.click(".menu [aria-label='跟随系统']");
+    equal(await theme(), "light");
+    await p.media({ "prefers-color-scheme": "dark" });
+    await p.until("document.documentElement.dataset.theme === 'dark'", "the system's change");
+    await p.click(".menu [aria-label='English']");
+    await p.until("document.querySelector('.hole')?.innerText.includes('Rerun')", "English");
+    equal(await p.js("document.documentElement.lang"), "en");
+    await p.press("Escape");
+    equal(await p.has(".menu"), false);
+    equal(await p.js("document.activeElement.getAttribute('aria-label')"), "Appearance and language", "the focus returns");
+    await p.cdp("Page.reload");
+    await p.until("document.documentElement.lang === 'en' && document.querySelector('.hole')", "the choice after a reload");
+  });
+
+  flow("the key of this start is not left in the address, and a stranger's tab shows nothing", async (p, bench) => {
+    equal(await p.js("location.href.includes('token')"), false);
+    await p.cdp("Page.reload");
+    await p.until("document.querySelector('.hole')", "a reload still works");
+    const other = await chrome.page(await p.js("location.href"));
+    await other.until("document.querySelector('h1')", "the other tab");
+    equal(await other.js("document.querySelector('h1').innerText"), "请重新打开 holdback");
+    equal(await other.js("/discount|npm test/.test(document.body.innerText)"), false);
+    await other.close();
+  });
+
+  flow(
+    "a project without sessions offers the example, and closing it returns",
+    async (p) => {
+      equal(await p.text("h1"), "还没有会话");
+      equal(await p.js("document.title"), "holdback");
+      await p.click(".btn.main");
+      await p.until("document.querySelector('.hole')", "the example", 20_000);
+      equal(await p.open(), 3);
+      await p.click(".chip");
+      await p.until("document.querySelector('.empty')", "the way back");
+    },
+    { bench: { args: ["watch"] } },
+  );
+
+  flow(
+    "on a phone the list opens over the page, and the board can be answered",
+    async (p) => {
+      equal(await p.js("getComputedStyle(document.querySelector('.rail')).display"), "none");
+      await p.click(".cur");
+      ok(await p.has(".rail.open"));
+      await p.go("queue");
+      equal(await p.has(".rail.open"), false);
+      ok(await p.js("document.documentElement.scrollWidth <= innerWidth"));
+      await p.focus();
+      await p.press("Enter");
+      await p.until("!document.querySelector('.hole, .tag')", "the answer");
+    },
+    { width: 390, height: 844 },
+  );
+
+  flow(
+    "beside an editor, rows stay on one line and the first change is above the box",
+    async (p) => {
+      ok(await p.js("document.querySelector('.lane').getBoundingClientRect().height < 50"));
+      ok(await p.js("document.documentElement.scrollWidth <= innerWidth"));
+      ok(await p.js("document.querySelector('.file').getBoundingClientRect().top < document.querySelector('.dock .next').getBoundingClientRect().top - 100"));
+      equal(await p.count(".drop"), 1);
+      await p.size(1280, 860);
+      await p.until("document.querySelector('.brand .drop')", "the buttons to move to the list");
+      equal(await p.count(".drop"), 1);
+    },
+    { width: 755, height: 900 },
+  );
+
+  flow("nothing moves for those who asked for no motion", async (p) => {
+    await p.media({ "prefers-reduced-motion": "reduce" });
+    await p.go("split");
+    await p.go("discount");
+    equal(await p.js("document.getAnimations().filter((a) => (a.effect.getTiming().duration || 0) > 1).length"), 0);
+  });
+});

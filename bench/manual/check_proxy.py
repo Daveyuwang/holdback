@@ -6,7 +6,7 @@ Start the test proxy in one shell:
   export HOLDBACK_DUMP="$work/requests.jsonl"
   echo "$HOLDBACK_DUMP"
   HOLDBACK_UPSTREAMS=bailian=https://$BAILIAN_BASE_URL/compatible-mode holdback serve
-In a second shell, run `uv run python bench/check_proxy.py <printed dump path>`.
+In a second shell, run `uv run python bench/manual/check_proxy.py <printed dump path>`.
 If choosing another test port, set HOLDBACK_PORT in both shells. Exit 0 means all three
 returned the original tool recipient and a final reply, with both turns redacted in the dump."""
 import json

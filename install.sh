@@ -81,4 +81,5 @@ case ":$PATH:" in
   *":$DIR:"*) ;;
   *) echo "add it to PATH: put   export PATH=\"$DIR:\$PATH\"   in your shell profile" ;;
 esac
-echo "next: holdback init   (or: holdback setup claude)"
+echo "next: holdback        see what your agents left open (holdback demo shows a made-up project)"
+echo "      holdback init   keep private data out of what they send"

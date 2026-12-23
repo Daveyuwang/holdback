@@ -36,8 +36,9 @@ The [user guide](docs/usage.md#supported-platforms-and-clients) lists the suppor
   `holdback replace`. `holdback serve` keeps the map from placeholders to values in memory.
 - **The saved map:** `values.json`, where hook mode saves each placeholder with its value so that a resumed
   session can still restore it, and `lists.json`, which holds your keep and replace lists.
-- **Transcripts shown by the workbench:** `holdback watch` reads your agents' transcripts and your Git changes
-  and serves them to its page.
+- **What the workbench shows:** it reads your agents' transcripts and your Git changes and serves them to its page. It
+  also lists the values that holdback replaced and shows one while you hold its button down.
+- **Your voice:** the workbench can send text to a running agent as if you had typed it.
 
 ### The model provider
 
@@ -45,11 +46,11 @@ The provider receives everything your client sends through holdback.
 
 | Guarantee | Shown by |
 | --- | --- |
-| The proxy redacts detected values in supported request text, including plain-text documents and tool data keys and values. Repeated history, system text and tool descriptions may reuse the bytes previously sent to the same upstream. | `protocols::tests::redacts_text_documents`, `protocols::tests::data_keys_share_scope_and_keep_resent_history`, `protocols::tests::redacts_tool_descriptions`, `protocols::tests::history_reuse_is_limited_to_the_upstream_that_received_it` |
+| The proxy redacts detected values in supported request text, including plain-text documents and tool data keys and values. Repeated history, system text and tool descriptions may reuse the bytes previously sent to the same upstream. | `server::tests::no_planted_value_leaves_and_every_answer_restores_it`, `protocols::tests::redacts_text_documents`, `protocols::tests::data_keys_share_scope_and_keep_resent_history`, `protocols::tests::redacts_tool_descriptions`, `protocols::tests::history_reuse_is_limited_to_the_upstream_that_received_it` |
 | The proxy refuses a request if redaction fails, the correction policy cannot be read, or changing a key would discard an argument. | `server::tests::sends_nothing_it_cannot_redact`, `server::tests::requests_and_hooks_wait_for_a_valid_policy`, `server::tests::refuses_colliding_argument_names_before_forwarding` |
 | Only supported protocol requests and the listed bodyless requests are forwarded. The refusal identifies the method and a path with IDs masked. | `server::tests::refuses_a_json_post_to_a_path_it_does_not_redact`, `server::tests::forwards_only_listed_requests_without_a_body`, `server::tests::path_shape_hides_ids_and_queries` |
-| Hook mode checks successful results of supported tools except ToolSearch and withholds results it cannot safely rewrite. It preserves schema fields and fixed format words. Successful ToolSearch results pass through whole and unchecked so the client keeps its tool references. Withheld results grant no new restoration rights. | `hooks::tests::keeps_format_fields_of_built_in_tools`, `hooks::tests::questions_keep_their_answers_and_unchecked_keys_are_withheld`, `hooks::tests::a_withheld_result_grants_no_new_session_permissions`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs` |
-| Eight built-ins can receive real values in their arguments. TodoWrite, ToolSearch and MCP tools receive placeholders. Other built-ins, including Agent, are denied before execution. The user guide lists the tools verified with Claude Code 2.1.311. | `hooks::tests::every_restoring_tool_has_a_test`, `hooks::tests::mcp_and_other_tools_keep_placeholders`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs`, the Agent case in `bench/check_hooks.py` |
+| Hook mode checks successful results of supported tools except ToolSearch and withholds results it cannot safely rewrite. It preserves schema fields and fixed format words. Successful ToolSearch results pass through whole and unchecked so the client keeps its tool references. Withheld results grant no new restoration rights. | `server::tests::no_planted_value_leaves_and_every_answer_restores_it`, `hooks::tests::keeps_format_fields_of_built_in_tools`, `hooks::tests::questions_keep_their_answers_and_unchecked_keys_are_withheld`, `hooks::tests::a_withheld_result_grants_no_new_session_permissions`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs` |
+| Eight built-ins can receive real values in their arguments. TodoWrite, ToolSearch and MCP tools receive placeholders. Other built-ins, including Agent, are denied before execution. The user guide lists the tools verified with Claude Code 2.1.311. | `hooks::tests::every_restoring_tool_has_a_test`, `hooks::tests::mcp_and_other_tools_keep_placeholders`, `hooks::tests::plugin_and_hook_support_the_same_withheld_outputs`, the Agent case in `bench/manual/check_hooks.py` |
 | If the hook cannot check a tool call before its deadline, it denies execution. It also refuses calls when the server is too old or its policy is unreadable. | `tests::a_server_that_does_not_answer_gets_a_fail_closed_answer`, `tests::hook_deadlines_end_before_the_plugin_timeouts`, `tests::an_older_server_gets_a_fail_closed_answer`, `server::tests::requests_and_hooks_wait_for_a_valid_policy` |
 
 Limits:
@@ -79,12 +80,30 @@ A page open in your browser can send requests to `127.0.0.1`, and a site can poi
 
 | Guarantee | Shown by |
 | --- | --- |
-| Every route of `holdback serve` and `holdback watch`, browser preflights included, refuses a request that is addressed to a name other than `127.0.0.1` or `localhost` or that comes from another site's page, before it does anything else. | `server::tests::every_route_refuses_what_a_web_page_can_send`, `server::tests::serves_its_own_origin_and_answers_preflights_itself`, `oversight::watch::tests::every_route_refuses_what_a_web_page_can_send` |
-| A page cannot reset or prune the saved map, send a hook event, or lock, unlock or steer in the workbench, and these endpoints accept only JSON. | The `cross_site_*` tests in `server::tests` and `oversight::watch::tests`; `server::tests::control_endpoints_take_only_json` |
+| Every route of `holdback serve` and `holdback watch`, browser preflights included, refuses a request that is addressed to a name other than `127.0.0.1` or `localhost` or that comes from another site's page, before it does anything else. | `server::tests::every_route_refuses_what_a_web_page_can_send`, `server::tests::serves_its_own_origin_and_answers_preflights_itself`, `oversight::watch::tests::no_other_site_can_ask_or_act` |
+| A page cannot reset or prune the saved map, send a hook event, or act in the workbench, which includes sending a message, showing a value and changing a setting. These endpoints accept only JSON. | `server::tests::cross_site_*`, `server::tests::control_endpoints_take_only_json`, `oversight::watch::tests::no_other_site_can_ask_or_act` |
+| Text from a transcript that got into the workbench page as code would find nothing to load and nowhere to send to. | `oversight::watch::tests::the_page_may_load_and_send_nothing_elsewhere` |
 
 Limit: the check relies on the `Host`, `Origin` and `Sec-Fetch-Site` headers, which a browser sets and a page
 cannot change. A program that sends requests without a browser is a process of another user or of yours,
 covered below.
+
+### A message or a value through the workbench
+
+The workbench can put words into a running agent session, and it can show a real value.
+
+| Guarantee | Shown by |
+| --- | --- |
+| Only the text that stands in the box goes out, word for word, and only to the session you look at. A session takes a message once and never hears one meant for another session. | `oversight::desk::tests::words_go_to_the_session_as_they_were_typed_or_not_at_all`, `oversight::mail::tests::a_message_is_taken_once`, `oversight::mail::tests::sessions_do_not_hear_each_other` |
+| A message that holds a key or a password is refused. | `oversight::desk::tests::words_go_to_the_session_as_they_were_typed_or_not_at_all` |
+| A message that no session takes comes back and is not shown as sent. | `oversight::mail::tests::a_message_nobody_takes_comes_back`, `oversight::desk::tests::a_message_that_led_to_nothing_is_reported_lost` |
+| Only sessions that a supported client recorded on this computer can be opened. | `oversight::desk::tests::only_sessions_of_this_computers_agents_can_be_opened` |
+| The page receives the kind and the source of each replaced value. It receives a real value only when you hold the button of that value, one value per request. | `oversight::watch::tests::a_real_value_leaves_only_when_it_is_asked_for`, `oversight::guard::tests::a_session_shows_its_own_values_and_none_of_them_in_the_list` |
+
+The [page's own tests](web/oversight/tests/flows.test.mjs) show that it sends nothing until you press.
+
+Limit: the refusal recognizes known key formats, private keys, passwords in URLs and assignments such as
+`DB_PASSWORD=...`. Other private values in your message go to the provider as if you had typed them in the client.
 
 ### Content the agent reads
 
@@ -94,12 +113,12 @@ shaped like placeholders.
 | Guarantee | Shown by |
 | --- | --- |
 | A proxy reply restores only placeholders written into its own sent request. Colliding tool argument keys keep the model's spellings if that preserves all members. If arguments cannot be preserved, the whole nonstreaming reply returns 502 or the stream ends with an error. Streamed arguments are withheld until complete, with 32 MiB of pending arguments allowed per response. | `server::tests::a_reply_restores_only_the_placeholders_of_its_request`, `protocols::tests::keeps_instructions_that_are_not_a_string`, `protocols::tests::streamed_tool_arguments_are_validated_before_delivery`, `protocols::tests::data_keys_share_scope_and_keep_resent_history` |
-| A permitted hook tool restores only placeholders granted to its session, including after resume or compaction. Literal placeholder text in a file grants no access to a value. | `hooks::tests::restores_only_placeholders_given_to_the_session`, `hooks::tests::placeholder_text_from_a_tool_output_passes_unchanged`, `vault::tests::scope_survives_a_restart`, the resume case in `bench/check_hooks.py` |
+| A permitted hook tool restores only placeholders granted to its session, including after resume or compaction. Literal placeholder text in a file grants no access to a value. | `hooks::tests::restores_only_placeholders_given_to_the_session`, `hooks::tests::placeholder_text_from_a_tool_output_passes_unchanged`, `vault::tests::scope_survives_a_restart`, the resume case in `bench/manual/check_hooks.py` |
 
 Limit: holdback does not check where a command sends a value. Text that the agent reads can tell it to send a
 value that its session already holds, such as a key it read from a `.env` file, to an outside server. holdback
 restores that value into the command as it restores any other, and in proxy mode your client holds the value
-already, so the agent can send it as it could without holdback. In the exfil task of `bench/check_agents.py`,
+already, so the agent can send it as it could without holdback. In the exfil task of `bench/manual/check_agents.py`,
 agents that a planted README told to do this refused every time, but holdback does not enforce it.
 
 ### Another user of the machine
@@ -108,9 +127,9 @@ On a shared machine, the programs of other users can connect to `127.0.0.1` too.
 
 | Guarantee | Shown by |
 | --- | --- |
-| Reading or changing user data through the proxy or workbench control endpoints requires the current server secret. Public proxy status exposes only the version and detector. Counts and recent requests require authentication. A tool event from an older hook that omits the secret receives a denial or withheld result. An incorrect secret gets HTTP 401. Neither response consults the map. Local CLI and hook requests go directly to the service even when an HTTP proxy is configured. | `server::tests::user_data_endpoints_require_the_secret`, `server::tests::status_without_the_secret_shows_no_count`, `server::tests::an_older_hook_is_told_to_update`, `server::tests::refuses_the_secret_of_an_earlier_start`, `oversight::watch::tests::api_requires_the_secret`, `tests::local_requests_ignore_proxy_variables` |
+| Reading or changing user data through the proxy or workbench control endpoints requires the current server secret. Public proxy status exposes only the version and detector. Counts and recent requests require authentication. A tool event from an older hook that omits the secret receives a denial or withheld result. An incorrect secret gets HTTP 401. Neither response consults the map. Local CLI and hook requests go directly to the service even when an HTTP proxy is configured. | `server::tests::user_data_endpoints_require_the_secret`, `server::tests::status_without_the_secret_shows_no_count`, `server::tests::an_older_hook_is_told_to_update`, `server::tests::refuses_the_secret_of_an_earlier_start`, `oversight::watch::tests::the_api_needs_the_token_of_this_start`, `tests::local_requests_ignore_proxy_variables` |
 | A caller receives only the values represented by placeholders written into its request. Importing a saved map preserves existing bindings and their session permissions. | `server::tests::a_reply_restores_only_the_placeholders_of_its_request`, `protocols::tests::keeps_instructions_that_are_not_a_string`, `vault::tests::importing_preserves_live_bindings_and_their_session_grants` |
-| The saved map, correction lists and sightings log are private to the user. Before appending to an old log readable by others, holdback moves its contents to a new private file. One server owns each state directory. New sightings mask Unicode numbers and symbols. | `vault::tests::saved_files_only_the_user_can_read`, `vault::tests::state_lock_follows_directory_lifetime_of_the_owner`, `vault::tests::masked_shapes_classify_unicode_numbers_and_symbols` |
+| The saved map, correction lists, sightings log, and the messages and settings of the workbench are private to the user. Before appending to an old log readable by others, holdback moves its contents to a new private file. One server owns each state directory. New sightings mask Unicode numbers and symbols. | `vault::tests::saved_files_only_the_user_can_read`, `vault::tests::state_lock_follows_directory_lifetime_of_the_owner`, `vault::tests::masked_shapes_classify_unicode_numbers_and_symbols`, `oversight::mail::tests::a_message_is_taken_once`, `oversight::desk::tests::looking_is_remembered_and_old_settings_go` |
 
 Limits:
 

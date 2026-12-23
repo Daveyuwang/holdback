@@ -24,7 +24,7 @@ const CODEX_APP_BINS: &[&str] = &[
 ];
 
 /// The variable Codex reads the upstream key from when `init` makes holdback its model provider.
-const CODEX_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const CODEX_KEY_ENV: &str = "OPENAI_API_KEY";
 
 const CLAUDE_EXTRA_BINS: &[&str] = &["/opt/homebrew/bin/claude"];
 
@@ -1740,22 +1740,42 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
     (checks, clients)
 }
 
-/// Claude Code's settings env: user, then project, then local, each over the one before.
-fn claude_settings_env(env: &Env) -> serde_json::Map<String, Value> {
+/// Claude Code's settings under `key`: user, then project, then local, each over the one before.
+fn claude_settings(env: &Env, key: &str) -> serde_json::Map<String, Value> {
     let mut vars = serde_json::Map::new();
     for file in [
         env.claude_dir.join("settings.json"),
         env.cwd.join(".claude/settings.json"),
         env.cwd.join(".claude/settings.local.json"),
     ] {
-        vars.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
+        vars.extend(read_json(&file)[key].as_object().cloned().unwrap_or_default());
     }
     vars
 }
 
+/// The clients found here and whether holdback covers each on `port`, as their settings say. Runs nothing.
+pub fn covered(env: &Env, port: u16) -> Vec<(&'static str, bool)> {
+    let vars = claude_settings(env, "env");
+    let plugin = claude_settings(env, "enabledPlugins").iter().any(|(id, on)| id.starts_with("holdback@") && on == true);
+    // without the `claude` command, `inspect_harnesses` asks nobody about the plugin
+    let (_, clients) = inspect_harnesses(&Env { claude_bin: None, ..env.clone() }, port, &vars);
+    let on = |name| clients.routed.contains(&name) || (plugin && clients.hooked.contains(&name));
+    env.detected().into_iter().filter(|name| *name != "antigravity").map(|name| (name, on(name))).collect()
+}
+
+/// The file that `init` changes for a client.
+pub fn settings_file(env: &Env, harness: &str) -> PathBuf {
+    match harness {
+        "codex" => env.codex_dir.join("config.toml"),
+        "opencode" => env.opencode_dir.join("opencode.json"),
+        "dsh" => env.dsh_dir.join("cordis.patch.yml"),
+        _ => env.claude_dir.join("settings.json"),
+    }
+}
+
 /// Whether a configured harness still sends its requests to the proxy on `port`.
 pub fn harnesses_need_proxy(port: u16) -> bool {
-    Env::from_system().is_ok_and(|env| !inspect_harnesses(&env, port, &claude_settings_env(&env)).1.routed.is_empty())
+    Env::from_system().is_ok_and(|env| !inspect_harnesses(&env, port, &claude_settings(&env, "env")).1.routed.is_empty())
 }
 
 pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
@@ -2001,7 +2021,7 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
     });
 
     // Claude Code settings env over this shell's env.
-    let claude_env = claude_settings_env(env);
+    let claude_env = claude_settings(env, "env");
     let var = |k: &str| claude_env.get(k).and_then(Value::as_str).map(String::from).or_else(|| std::env::var(k).ok()).filter(|v| !v.is_empty());
     let model = model_state(var, port);
     checks.push(model.check.clone());
@@ -2136,10 +2156,12 @@ fn vault_checks(saved: &Value, lists: &Value, status: Option<&Value>) -> Vec<Che
         Some((active, retired)) => format!(" ({active} active for spreading, {retired} retired under today's rules)"),
         None => String::new(),
     };
+    let kinds = crate::vault::kinds_kept(lists);
+    let through = if kinds.is_empty() { String::new() } else { format!("; let through as you set it: {}", kinds.join(", ")) };
     let mut checks = vec![Check::new(
         "vault",
         Some(true),
-        format!("hook mode saved {} values for {} sessions{detail}; keep {}, always replace {}", counts.values, counts.sessions, count("keep"), count("replace")),
+        format!("hook mode saved {} values for {} sessions{detail}; keep {}, always replace {}{through}", counts.values, counts.sessions, count("keep"), count("replace")),
         "",
     )];
     let up = &counts.upgrade;
@@ -2292,6 +2314,8 @@ mod tests {
         let checks = vault_checks(&current, &json!({"keep": ["x"], "replace": []}), None);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].detail, "hook mode saved 3 values for 2 sessions; keep 1, always replace 0");
+        let lists = json!({"keep_kinds": ["private_person", "private_address"]});
+        assert_eq!(vault_checks(&Value::Null, &lists, None)[0].detail, "hook mode saved 0 values for 0 sessions; keep 0, always replace 0; let through as you set it: private_person, private_address");
         assert_eq!((checks[1].ok, checks[1].detail.as_str(), checks[1].fix.as_str()), (None, "saved values that restore in no session: 1", "holdback prune"));
 
         let old = json!({"values": {(ph(601)): "HookOrchidMarker", (ph(602)): "ProxyOrchidMarker", (ph(603)): "PlainOrchidMarker"},

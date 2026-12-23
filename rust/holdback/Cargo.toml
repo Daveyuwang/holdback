@@ -2,7 +2,7 @@
 name = "holdback"
 version = "1.0.0"
 edition = "2024"
-description = "Local privacy proxy and oversight workbench for coding agents"
+description = "Shows what your coding agent missed, and keeps private data on your computer"
 license = "Apache-2.0"
 
 [dependencies]

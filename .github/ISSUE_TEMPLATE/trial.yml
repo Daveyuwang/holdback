@@ -13,6 +13,7 @@ body:
     attributes:
       label: Mode
       options:
+        - Workbench (holdback or holdback demo)
         - Proxy (holdback run or holdback serve)
         - Hook mode
         - Local detector trial (holdback spans)

@@ -1,11 +1,13 @@
-//! Localhost-only interactive Oversight Workbench server (`holdback watch`).
-//! Serves the embedded React/TypeScript review UI and live `/api/*` endpoints.
-use crate::oversight::{config, git, ledger, steer, trace};
+//! The workbench: a page on this computer that shows what each agent session left open, and takes the user's answer
+//! back to the session. `/api/*` needs this start's token.
+use crate::oversight::desk::{Desk, Unsent};
+use crate::oversight::example::{self, Example};
+use crate::oversight::trace;
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     extract::{Query, Request, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -13,311 +15,202 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-const EMBEDDED_UI: &str = include_str!("../../../../web/oversight/dist/index.html");
+const PAGE: &str = include_str!("../../../../web/oversight/dist/index.html");
+/// The page is one file. It loads nothing, talks to this server only, and nothing may frame it.
+const POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const PORT: u16 = 8788;
+/// A workbench in the background ends when no page asked for anything for this many seconds.
+const IDLE: u64 = 30 * 60;
 
-struct WatchState {
-    default_repo: PathBuf,
-    /// Set when `--repo` was given: it then wins over the directory a session ran in.
-    explicit_repo: bool,
-    pinned_session: Option<PathBuf>,
-    coverage_path: Option<PathBuf>,
-    /// This start's token, which the link that `holdback watch` opens carries and `/api/*` requires.
+struct Bench {
+    desk: Desk,
+    /// This start's token, which the link that `holdback watch` opens carries.
     token: String,
+    /// Made-up projects for those who ask for one, each in a language of the page.
+    examples: Mutex<Vec<Arc<Example>>>,
+    pace: Duration,
 }
 
-fn allowed_session(st: &WatchState, candidate: &Path) -> bool {
-    if st.pinned_session.as_ref().is_some_and(|p| p == candidate) {
-        return true;
+impl Bench {
+    /// Runs `f` at the desk that `name`, a repository or a session, belongs to.
+    fn at<T>(&self, name: &str, f: impl FnOnce(&Desk) -> T) -> T {
+        let example = self.examples.lock().expect("lock").iter().find(|e| e.holds(name)).cloned();
+        f(example.as_ref().map_or(&self.desk, |e| &e.desk))
     }
-    let s = candidate.to_string_lossy();
-    if let Some(id) = s.strip_prefix("opencode://")
-        && !id.is_empty()
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return true;
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let claude_root = format!("{home}/.claude/projects/");
-        let codex_root = format!("{home}/.codex/sessions/");
-        if (s.starts_with(&claude_root) || s.starts_with(&codex_root))
-            && candidate.extension().is_some_and(|e| e == "jsonl")
-        {
-            return true;
+
+    /// The made-up project, which is made when someone asks for it first.
+    fn example(&self, zh: bool) -> Result<Value> {
+        let mut made = self.examples.lock().expect("lock");
+        if let Some(e) = made.iter().find(|e| e.zh == zh) {
+            return Ok(e.show());
         }
+        let e = Example::new(self.desk.state(), zh, self.pace)?;
+        let shown = e.show();
+        made.push(Arc::new(e));
+        Ok(shown)
     }
-    false
 }
 
-fn resolve_session_and_repo(
-    st: &WatchState,
-    req_session: Option<&str>,
-) -> Result<(trace::SessionTrace, git::RepoContext, config::OversightConfig)> {
-    let session_path = match req_session.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if !allowed_session(st, &p) {
-                bail!("session path is outside allowed harness transcript directories");
+/// Runs a request of the page off the async threads, since it reads files and asks git.
+async fn answer(st: Arc<Bench>, f: impl FnOnce(&Bench) -> Result<Value> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(move || f(&st)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => {
+            let mut body = json!({"error": e.to_string()});
+            // A session that cannot be read says so, so that the page can tell it from a refused request.
+            if let Some(unreadable) = e.downcast_ref::<trace::UnreadableSession>() {
+                body["evidence"] = unreadable.to_json();
             }
-            p
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
         }
-        None => match &st.pinned_session {
-            Some(p) => p.clone(),
-            None => {
-                let probe = git::RepoContext::discover(&st.default_repo);
-                trace::discover_latest_session(&probe.root).with_context(|| {
-                    format!("no Claude Code or Codex transcript found for {}", probe.root.display())
-                })?
-            }
-        },
-    };
-    super::load_session_and_repo(
-        &session_path,
-        st.explicit_repo.then(|| st.default_repo.clone()),
-        st.default_repo.clone(),
-    )
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "holdback could not read this session"}))).into_response(),
+    }
 }
 
-/// Link a recorded addition to an uncovered line only when the exact line is
-/// unique in both the recording and the current file. Send positions, never file contents.
-fn uncovered_rows(diff: &[String], source: &str, uncovered: &[usize]) -> HashMap<usize, usize> {
-    struct Addition {
-        row: usize,
-        line: Option<usize>,
-        ambiguous: bool,
-    }
-    let mut additions = HashMap::new();
-    for (index, row) in diff.iter().enumerate() {
-        if let Some(text) = row.strip_prefix('+')
-            && !text.trim().is_empty()
-        {
-            additions
-                .entry(text)
-                .and_modify(|a: &mut Addition| a.ambiguous = true)
-                .or_insert(Addition { row: index, line: None, ambiguous: false });
-        }
-    }
-    for (index, line) in source.lines().enumerate() {
-        if let Some(a) = additions.get_mut(line)
-            && a.line.replace(index + 1).is_some()
-        {
-            a.ambiguous = true;
-        }
-    }
-    additions
-        .into_values()
-        .filter(|a| !a.ambiguous)
-        .filter_map(|a| Some((a.row, a.line?)))
-        .filter(|(_, line)| uncovered.binary_search(line).is_ok())
-        .collect()
+type Asked = Query<HashMap<String, String>>;
+
+async fn sessions(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    let repo = q.get("repo").cloned();
+    answer(st, move |b| Ok(b.at(repo.as_deref().unwrap_or(""), |d| d.sessions(repo.as_deref())))).await
 }
 
-fn build_full_payload(
-    parsed: &trace::SessionTrace,
-    repo: &git::RepoContext,
-    cfg: &config::OversightConfig,
-    coverage_path: Option<&Path>,
-) -> Result<Value> {
-    let violations = steer::check_lock_violations(repo);
-    let report = ledger::build_report_with_options(parsed, repo, violations, cfg, coverage_path);
-    let locks = steer::load_locks(repo);
-    let mut payload = report.to_json();
-    if let Some(obj) = payload.as_object_mut() {
-        let mut positions = serde_json::Map::new();
-        for (file, coverage) in &report.coverage.files {
-            if coverage.uncovered.is_empty() {
-                continue;
-            }
-            if let Some(diff) = report.file_diffs.get(file)
-                && let Some(root) = &repo.canon_root
-                && let Ok(path) = repo.root.join(file).canonicalize()
-                && path == root.join(file)
-                && path.starts_with(root)
-                && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 2_000_000)
-                && let Ok(source) = std::fs::read_to_string(path)
-            {
-                let rows = uncovered_rows(diff, &source, &coverage.uncovered);
-                if !rows.is_empty() {
-                    positions.insert(file.clone(), json!(rows));
+async fn session(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    answer(st, move |b| {
+        let (id, far) = (q.get("session").context("no session")?, q.get("view").map(|v| v == "board"));
+        b.at(id, |d| d.session(id, far, q.get("part").and_then(|p| p.parse().ok())))
+    })
+    .await
+}
+
+async fn file(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    answer(st, move |b| {
+        let (id, path) = (q.get("session").context("no session")?, q.get("path").context("no file")?);
+        b.at(id, |d| d.file(id, path))
+    })
+    .await
+}
+
+/// What the proxy holds in its memory for a session of a real client.
+async fn held(st: &Bench, session: Option<&String>) -> Option<Value> {
+    let port = st.at(session?, |d| d.guard.port())?;
+    crate::call(port, "review", None).await.ok().flatten()
+}
+
+async fn kept(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    let held = held(&st, q.get("session")).await;
+    answer(st, move |b| {
+        let of = |k: &str| q.get(k).map(String::as_str);
+        b.at(of("session").or(of("repo")).unwrap_or(""), |d| d.kept(of("repo"), of("session"), held.as_ref()))
+    })
+    .await
+}
+
+/// One real value, while the user looks at it.
+async fn value(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    let held = held(&st, q.get("session")).await;
+    answer(st, move |b| {
+        let (id, item) = (q.get("session").context("no session")?, q.get("item").context("no item")?);
+        b.at(id, |d| Ok(json!({"value": d.value(id, item, held.as_ref())?})))
+    })
+    .await
+}
+
+/// What became of a message: its name, or why it was not sent.
+fn sent(result: std::result::Result<String, Unsent>) -> Value {
+    match result {
+        Ok(id) => json!({"id": id}),
+        Err(why) => json!({"unsent": match why { Unsent::Secret => "secret", Unsent::Away => "away", Unsent::Empty => "empty" }}),
+    }
+}
+
+/// What the user does on the page. `do` names it, `session` the session it is about.
+async fn act(State(st): State<Arc<Bench>>, Json(q): Json<Value>) -> Response {
+    let held = if q["do"] == "let" { held(&st, q["session"].as_str().map(str::to_string).as_ref()).await } else { None };
+    answer(st, move |b| {
+        let text = |k: &str| q[k].as_str().with_context(|| format!("no {k}"));
+        let on = || q["on"].as_bool().context("no on");
+        if q["do"] == "example" {
+            return b.example(text("lang")? == "zh");
+        }
+        if q["do"] == "switch" || q["do"] == "kind" {
+            let repo = text("repo")?;
+            return b.at(repo, |d| {
+                if q["do"] == "kind" {
+                    return d.guard.keep_kind(text("kind")?, on()?).map(|()| json!({}));
                 }
+                let note = tokio::runtime::Handle::current().block_on(d.guard.switch(&d.root(Some(repo)), text("client")?, on()?))?;
+                Ok(json!({"note": note}))
+            });
+        }
+        let id = text("session")?;
+        b.at(id, |d| match text("do")? {
+            "let" => d.guard.let_through(&d.value(id, text("item")?, held.as_ref())?, on()?).map(|()| json!({})),
+            "send" => {
+                let items: Vec<String> = q["items"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                Ok(sent(d.send(id, text("text")?, &items)?))
             }
-        }
-        obj.insert("uncovered_rows".into(), Value::Object(positions));
-        obj.insert(
-            "locks".to_string(),
-            json!(locks.iter().map(|l| json!({
-                "id": l.id,
-                "files": l.files.keys().cloned().collect::<Vec<_>>(),
-                "note": l.note,
-                "created_unix": l.created_unix,
-            })).collect::<Vec<_>>()),
-        );
-        obj.insert("version".to_string(), json!(crate::setup::VERSION));
-    }
-    Ok(payload)
-}
-
-/// A failed request's answer. A session that cannot be read also says so as evidence, so the page can tell it
-/// from a refused request.
-fn error_response(e: &anyhow::Error) -> Response {
-    let mut body = json!({"error": e.to_string()});
-    if let Some(unreadable) = e.downcast_ref::<trace::UnreadableSession>() {
-        body["evidence"] = unreadable.to_json();
-    }
-    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
-}
-
-async fn index_html() -> Html<&'static str> {
-    Html(EMBEDDED_UI)
-}
-
-async fn api_sessions(State(st): State<Arc<WatchState>>) -> Response {
-    let repo = git::RepoContext::discover(&st.default_repo);
-    let mut list: Vec<Value> = trace::list_sessions(&repo.root)
-        .into_iter()
-        .map(|s| {
-            json!({
-                "path": s.path.display().to_string(),
-                "harness": s.harness,
-                "label": s.label,
-                "title": s.title,
-                "size_kb": s.size_kb,
-                "modified_unix": s.modified_unix,
-            })
+            "stop" => Ok(sent(d.stop(id)?)),
+            "withdraw" => Ok(json!({"back": d.withdraw(id, text("message")?)?})),
+            "accept" => d.off(id, text("item")?, true).map(|()| json!({})),
+            "reopen" => d.off(id, text("item")?, false).map(|()| json!({})),
+            "answer" => d.answer(id, text("command")?, q["test"].as_bool().context("no test")?).map(|()| json!({})),
+            "unanswer" => d.unanswer().map(|()| json!({})),
+            "look" => d.look(id).map(|()| json!({})),
+            other => bail!("cannot do {other:?}"),
         })
-        .collect();
-    if let Some(pinned) = &st.pinned_session {
-        let p_str = pinned.display().to_string();
-        if !list.iter().any(|x| x["path"].as_str() == Some(p_str.as_str())) {
-            let harness = trace::harness_of(pinned);
-            let label = match p_str.rsplit_once('#') {
-                Some((_, sid)) if harness == "opencode" => sid,
-                _ => p_str.strip_prefix("opencode://").unwrap_or_else(|| pinned.file_stem().and_then(|s| s.to_str()).unwrap_or("session")),
-            };
-            let size_kb = pinned.metadata().map_or(0, |m| m.len() / 1024);
-            list.insert(
-                0,
-                json!({
-                    "path": p_str,
-                    "harness": harness,
-                    "label": trace::truncate_chars(label, 36),
-                    "title": trace::session_title(pinned),
-                    "size_kb": size_kb,
-                    "modified_unix": 0,
-                }),
-            );
-        }
-    }
-    axum::Json(json!({
-        "repo": repo.root.display().to_string(),
-        "pinned": st.pinned_session.as_ref().map(|p| p.display().to_string()),
-        "sessions": list,
-    }))
-    .into_response()
+    })
+    .await
 }
 
-async fn api_audit(State(st): State<Arc<WatchState>>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let req_session = q.get("session").map(String::as_str);
-    match resolve_session_and_repo(&st, req_session)
-        .and_then(|(parsed, repo, cfg)| build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref()))
-    {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => error_response(&e),
-    }
-}
-
-async fn api_lock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
-    let id = req["id"].as_str().unwrap_or("").trim();
-    let note = req["note"].as_str().unwrap_or("").trim();
-    let files: Vec<String> = req["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect();
-    if id.is_empty() || files.is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "id and files are required"}))).into_response();
-    }
-    let req_session = req["session"].as_str();
-    match resolve_session_and_repo(&st, req_session).and_then(|(parsed, repo, cfg)| {
-        steer::lock_files(&repo, id, &files, note)?;
-        build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
-    }) {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => error_response(&e),
-    }
-}
-
-async fn api_unlock(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
-    let id = req["id"].as_str().unwrap_or("").trim();
-    if id.is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "id is required"}))).into_response();
-    }
-    let req_session = req["session"].as_str();
-    match resolve_session_and_repo(&st, req_session).and_then(|(parsed, repo, cfg)| {
-        steer::unlock(&repo, id)?;
-        build_full_payload(&parsed, &repo, &cfg, st.coverage_path.as_deref())
-    }) {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => error_response(&e),
-    }
-}
-
-async fn api_steer(State(st): State<Arc<WatchState>>, Json(req): Json<Value>) -> Response {
-    let req_session = req["session"].as_str();
-    let rejections: Vec<String> = req["rejections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(String::from))
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    match resolve_session_and_repo(&st, req_session).map(|(parsed, repo, cfg)| {
-        let violations = steer::check_lock_violations(&repo);
-        let report = ledger::build_report_with_options(&parsed, &repo, violations, &cfg, st.coverage_path.as_deref());
-        json!({ "packet": steer::build_steering_packet(&repo, &report, &rejections) })
-    }) {
-        Ok(v) => axum::Json(v).into_response(),
-        Err(e) => error_response(&e),
-    }
-}
-
-/// The guard on `/api/*`, which returns transcripts and changes locks: 401 without this start's token.
-async fn needs_token(State(st): State<Arc<WatchState>>, req: Request, next: Next) -> Response {
+async fn needs_token(State(st): State<Arc<Bench>>, req: Request, next: Next) -> Response {
     if crate::server::has_secret(req.headers(), &st.token) {
         return next.run(req).await;
     }
-    let error = "This page lacks the key of this holdback watch. Open the link that holdback watch printed when it started.";
-    (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": error}))).into_response()
+    (StatusCode::UNAUTHORIZED, Json(json!({"error": "This page lacks the key of this holdback. Run holdback again to open a new one."}))).into_response()
 }
 
-pub fn router(
-    default_repo: PathBuf,
-    explicit_repo: bool,
-    pinned_session: Option<PathBuf>,
-    coverage_path: Option<PathBuf>,
-    token: String,
-) -> Router {
-    let state = Arc::new(WatchState {
-        default_repo,
-        explicit_repo,
-        pinned_session,
-        coverage_path,
-        token,
-    });
+async fn guarded(req: Request, next: Next) -> Response {
+    let mut answer = next.run(req).await;
+    let headers = answer.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    answer
+}
+
+#[cfg(test)]
+pub fn router(desk: Desk, token: String) -> Router {
+    router_noting(desk, token, example::PACE, Arc::default())
+}
+
+/// The workbench, which notes in `asked` when a page last asked for something.
+fn router_noting(desk: Desk, token: String, pace: Duration, asked: Arc<AtomicU64>) -> Router {
+    let state = Arc::new(Bench { desk, token, examples: Mutex::default(), pace });
+    let note = move |req: Request, next: Next| {
+        asked.store(crate::oversight::mail::now_ms(), Ordering::Relaxed);
+        next.run(req)
+    };
     // The page holds no user data. The API needs the token, which only the user's own link carries.
     let api = Router::new()
-        .route("/api/sessions", get(api_sessions))
-        .route("/api/audit", get(api_audit))
-        .route("/api/lock", post(api_lock))
-        .route("/api/unlock", post(api_unlock))
-        .route("/api/steer", post(api_steer))
+        .route("/api/sessions", get(sessions))
+        .route("/api/session", get(session))
+        .route("/api/file", get(file))
+        .route("/api/kept", get(kept))
+        .route("/api/value", get(value))
+        .route("/api/do", post(act))
+        .route("/api/version", get(|| async { Json(json!({"version": crate::setup::VERSION})) }))
+        .layer(middleware::from_fn(note))
         .route_layer(middleware::from_fn_with_state(state.clone(), needs_token));
     Router::new()
-        .route("/", get(index_html))
+        .route("/", get(|| async { Html(PAGE) }))
         .merge(api)
         .layer(middleware::from_fn(crate::server::local_only))
+        .layer(middleware::from_fn(guarded))
         .with_state(state)
 }
 
@@ -325,10 +218,13 @@ pub fn router(
 /// in `url` does not appear on a command line, which other users of the machine can list.
 fn open_in_browser(url: &str, port: u16) -> Result<()> {
     let page = crate::state_dir().join(format!("watch-{port}.html"));
-    let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>holdback watch</title><a href=\"{url}\">Open holdback watch</a>\n"
-    );
+    let link = url.replace('&', "&amp;").replace('"', "&quot;");
+    let html = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={link}\"><title>holdback</title><a href=\"{link}\">Open holdback</a>\n");
     crate::vault::write_private(&page, html.as_bytes())?;
+    // The tests must not open windows on the computer they run on.
+    if std::env::var_os("HOLDBACK_NO_BROWSER").is_some() {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     std::process::Command::new("open").arg(&page).spawn()?;
     #[cfg(target_os = "linux")]
@@ -336,312 +232,364 @@ fn open_in_browser(url: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub async fn watch_cmd(args: &[String]) -> Result<()> {
-    let mut port: u16 = 8788;
-    let mut session: Option<PathBuf> = None;
-    let mut repo_dir: Option<PathBuf> = None;
-    let mut coverage_path: Option<PathBuf> = None;
-    let mut open_browser = true;
+/// The address of the page, with what it should show: `more` is `&board` or `&example`, or nothing.
+fn link(port: u16, token: &str, repo: &Path, session: Option<&str>, more: &str) -> String {
+    let code = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_./~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let mut url = format!("http://127.0.0.1:{port}/#token={token}&repo={}", code(&repo.display().to_string()));
+    if let Some(s) = session {
+        url += &format!("&session={}", code(s));
+    }
+    url + more
+}
 
+/// The token of the workbench that this user already runs on `port`, when it is of this version.
+async fn running(port: u16) -> Option<String> {
+    let note = crate::vault::read_private(&crate::state_dir().join(format!("watch-{port}.token"))).ok()?;
+    let token = note.trim().to_string();
+    let ask = crate::local_client().get(format!("http://127.0.0.1:{port}/api/version")).header(crate::server::SECRET_HEADER, &token);
+    let answer: Value = serde_json::from_slice(&ask.timeout(Duration::from_secs(2)).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?).ok()?;
+    (answer["version"] == crate::setup::VERSION).then_some(token)
+}
+
+#[derive(Default)]
+struct Options {
+    port: Option<u16>,
+    session: Option<String>,
+    repo: Option<PathBuf>,
+    report: Option<PathBuf>,
+    quiet: bool,
+    /// Run on after this command has ended, until no page asks for anything any more.
+    background: bool,
+    /// The server that `background` started.
+    until_idle: bool,
+    /// What the page opens with, as the end of its link.
+    more: &'static str,
+    /// The time that the pretend agent takes for a step.
+    pace: Option<Duration>,
+}
+
+fn options(args: &[String]) -> Result<Options> {
+    let mut o = Options::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--port" => {
-                port = it
-                    .next()
-                    .context("--port needs a port number")?
-                    .parse()
-                    .context("invalid port number")?;
-            }
-            _ if a.starts_with("--port=") => {
-                port = a[7..].parse().context("invalid port number")?;
-            }
-            "--session" => session = Some(PathBuf::from(it.next().context("--session needs a path")?)),
-            _ if a.starts_with("--session=") => session = Some(PathBuf::from(&a[10..])),
-            "--repo" => repo_dir = Some(PathBuf::from(it.next().context("--repo needs a directory")?)),
-            _ if a.starts_with("--repo=") => repo_dir = Some(PathBuf::from(&a[7..])),
-            "--coverage" => coverage_path = Some(PathBuf::from(it.next().context("--coverage needs a path")?)),
-            _ if a.starts_with("--coverage=") => coverage_path = Some(PathBuf::from(&a[11..])),
-            "--no-open" => open_browser = false,
-            other => bail!("unknown watch option {other:?} (use --port N, --session PATH, --repo DIR, --coverage PATH, --no-open)"),
+        let (flag, inline) = a.split_once('=').map_or((a.as_str(), None), |(f, v)| (f, Some(v.to_string())));
+        let mut value = |what: &str| inline.clone().or_else(|| it.next().cloned()).with_context(|| format!("{flag} needs {what}"));
+        match flag {
+            "--port" => o.port = Some(value("a port number")?.parse().context("invalid port number")?),
+            "--session" => o.session = Some(value("a path or an id")?).filter(|s| !s.is_empty()),
+            "--repo" => o.repo = Some(PathBuf::from(value("a directory")?)),
+            "--coverage" => o.report = Some(PathBuf::from(value("a path")?)),
+            "--no-open" => o.quiet = true,
+            "--background" => o.background = true,
+            "--until-idle" => o.until_idle = true,
+            "--board" => o.more = "&board",
+            "--example" => o.more = "&example",
+            "--pace" => o.pace = Some(Duration::from_millis(value("a number of milliseconds")?.parse().context("--pace needs milliseconds")?)),
+            _ => bail!("unknown watch option {a:?} (use --port N, --session PATH, --repo DIR, --coverage PATH, --board, --background, --no-open)"),
         }
     }
+    Ok(o)
+}
 
-    let explicit_repo = repo_dir.is_some();
-    let base_dir = repo_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+/// `holdback demo`: the workbench, which shows a made-up project first.
+pub async fn demo_cmd(args: &[String]) -> Result<()> {
+    watch_cmd(&[args, &["--example".to_string()]].concat()).await
+}
+
+pub async fn watch_cmd(args: &[String]) -> Result<()> {
+    let o = options(args)?;
+    let desk = Desk::at(o.repo.clone(), None, o.report.clone());
+    let session = o.session.as_deref().map(|s| desk.find(s)).transpose()?;
+    let root = crate::oversight::git::RepoContext::discover(desk.start()).root;
+    let ports: Vec<u16> = o.port.map_or_else(|| (PORT..PORT + 10).collect(), |p| vec![p]);
+    let show = |url: &str, port: u16| {
+        if !o.quiet && let Err(e) = open_in_browser(url, port) {
+            eprintln!("holdback could not open a browser ({e})");
+        }
+    };
+    // One that runs already shows any repository, but only sessions where the agents keep them.
+    let plain = o.report.is_none() && session.as_deref().is_none_or(|s| desk.known(s));
+    if plain && !o.until_idle {
+        for port in &ports {
+            if let Some(token) = running(*port).await {
+                let url = link(*port, &token, &root, session.as_deref(), o.more);
+                show(&url, *port);
+                eprintln!("holdback is open on port {port}{}", if o.quiet { format!(": {url}") } else { String::new() });
+                return Ok(());
+            }
+        }
+    }
+    if o.background {
+        return start_behind(args, &ports, |port, token| show(&link(port, token, &root, session.as_deref(), o.more), port)).await;
+    }
     // bind first, so that the token and the page that carries it belong to the port this process holds
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("port {port} is in use; pass --port N"))?;
+    let mut bound = None;
+    for port in &ports {
+        if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", *port)).await {
+            bound = Some(l);
+            break;
+        }
+    }
+    let listener = bound.with_context(|| format!("port {} is in use; pass --port N", ports[0]))?;
     let port = listener.local_addr()?.port();
     let token = crate::server::new_secret()?;
-    let url = format!("http://127.0.0.1:{port}/#token={token}");
+    crate::vault::write_private(&crate::state_dir().join(format!("watch-{port}.token")), token.as_bytes())?;
+    let url = link(port, &token, &root, session.as_deref(), o.more);
     eprintln!("holdback watch ready at {url} (Ctrl-C to stop)");
-    if open_browser && let Err(e) = open_in_browser(&url, port) {
-        eprintln!("holdback watch could not open a browser ({e}); open the link above");
+    show(&url, port);
+    let pinned = session.map(PathBuf::from).filter(|_| !plain);
+    let desk = Desk::at(o.repo, pinned, o.report);
+    let asked = Arc::new(AtomicU64::new(crate::oversight::mail::now_ms()));
+    let app = router_noting(desk, token, o.pace.unwrap_or(example::PACE), asked.clone());
+    let idle = async move {
+        while !o.until_idle || crate::oversight::mail::now_ms() - asked.load(Ordering::Relaxed) < IDLE * 1000 {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    };
+    // Ctrl-C ends here too, so that the example takes its folder with it.
+    tokio::select! {
+        served = async { axum::serve(listener, app).await } => served?,
+        () = idle => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
-    axum::serve(listener, router(base_dir, explicit_repo, session, coverage_path, token)).await?;
     Ok(())
+}
+
+/// Starts a workbench that outlives this command, and hands its port and token to `show` once it answers.
+async fn start_behind(args: &[String], ports: &[u16], show: impl Fn(u16, &str)) -> Result<()> {
+    let free = ports.iter().find(|p| std::net::TcpListener::bind(("127.0.0.1", **p)).is_ok()).with_context(|| format!("port {} is in use; pass --port N", ports[0]))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    let rest = args.iter().filter(|a| !matches!(a.as_str(), "--background" | "--no-open"));
+    cmd.arg("watch").args(rest).args(["--no-open", "--until-idle", "--port", &free.to_string()]);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn()?;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(token) = running(*free).await {
+            show(*free, &token);
+            return Ok(());
+        }
+    }
+    bail!("the workbench did not start; run holdback watch to see why")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::oversight::mail::Mailbox;
+    use crate::oversight::open::tests::{act, folder};
+    use crate::oversight::scribe::Scribe;
+    use std::net::SocketAddr;
 
-    #[test]
-    fn uncovered_links_require_unambiguous_current_additions() {
-        let diff = ["@@ T01 S1 (Edit) @@", "-removed", "+  added", "+again", "+again", "+twice", "+already tested", "+ "].map(String::from);
-        let source = "removed\n  added\nagain\ntwice\nalready tested\ntwice\n \n";
-        assert_eq!(uncovered_rows(&diff, source, &[1, 2, 3, 4, 7]), HashMap::from([(2, 2)]));
-        assert!(uncovered_rows(&diff, "added\n", &[1]).is_empty());
+    /// A value that hook mode kept from the agent in the session of `serve`.
+    const VALUE: &str = "made-up-password-41";
+
+    struct Served {
+        dir: PathBuf,
+        id: String,
+        /// What stands in for the one value that this session met.
+        item: String,
+        addr: SocketAddr,
+        token: String,
     }
 
-    /// A repository with one source file and a Claude Code transcript that edits it, in a folder of its own: tests
-    /// run in parallel, and the clock alone can give two of them the same name. Returns the root and the transcript.
-    fn fixture() -> (PathBuf, PathBuf) {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("hb-watch-test-{}-{nanos}-{n}", std::process::id()));
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/app.py"), "def run():\n    return 1\n").unwrap();
-
-        let trace_path = root.join("session.jsonl");
-        let lines = [
-            json!({"type": "user", "cwd": root.display().to_string(), "message": {"role": "user", "content": "Fix run()"}}),
-            json!({"type": "assistant", "cwd": root.display().to_string(), "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest"}},
-                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": root.join("src/app.py").display().to_string(), "old_string": "return 1", "new_string": "return 2"}}
-            ]}}),
-            json!({"type": "user", "cwd": root.display().to_string(), "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": "1 passed"}
-            ]}}),
-            json!({"type": "assistant", "cwd": root.display().to_string(), "message": {"role": "assistant", "content": [
-                {"type": "text", "text": "Updated run(). All tests pass."}
-            ]}}),
-        ];
-        std::fs::write(&trace_path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
-        (root, trace_path)
-    }
-
-    /// The workbench for `fixture()` on a free port; returns its address and its token.
-    async fn serve(root: PathBuf, trace_path: PathBuf) -> (std::net::SocketAddr, String) {
+    /// The workbench on a free port, over one session that left something open.
+    async fn serve(name: &str) -> Served {
+        let dir = folder(name);
+        let path = dir.join("one.jsonl");
+        let start = crate::oversight::mail::now_ms() / 1000 - 9000;
+        let item = format!("[{}_{}]", "SECRET", 301);
+        let mut w = Scribe::new(&path, &dir, start - 60, 900);
+        w.raw(&json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "content": crate::protocols::NOTE}}).to_string());
+        let call = w.call("Read", json!({"file_path": dir.join(".env")}));
+        w.result(&call, &format!("KEY={item}"), false);
+        act(&path, &dir, start, "e src/app.py; + pytest; e src/app.py; s All tests pass.");
+        let saved = json!({"counter": 301, "values": {&item: VALUE}, "meta": {&item: {"sessions": ["one"]}}});
+        crate::vault::write_private(&dir.join("state/values.json"), saved.to_string().as_bytes()).unwrap();
+        let desk = Desk::new(dir.clone(), true, Some(path.clone()), None, dir.clone(), dir.join("state"));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let token = crate::server::new_secret().unwrap();
-        let app = router(root, true, Some(trace_path), None, token.clone());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        (addr, token)
+        let app = router(desk, token.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Served { dir, id: path.display().to_string(), item, addr, token }
     }
 
-    /// G11: every `/api/` route answers 401 without this start's token, or with another one, shows no transcript
-    /// and changes no lock. The page itself holds no user data and stays open, and with the token the API serves it.
+    impl Served {
+        fn ask(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+            let req = reqwest::Client::new().request(method.parse().unwrap(), format!("http://{}{path}", self.addr));
+            if method == "POST" { req.header("content-type", "application/json").body(json!({"do": "accept", "session": self.id, "item": "x"}).to_string()) } else { req }
+        }
+
+        async fn act(&self, body: Value) -> Value {
+            let r = reqwest::Client::new().post(format!("http://{}/api/do", self.addr)).header(crate::server::SECRET_HEADER, &self.token).header("content-type", "application/json").body(body.to_string());
+            serde_json::from_slice(&r.send().await.unwrap().bytes().await.unwrap()).unwrap()
+        }
+
+        async fn get(&self, path: &str) -> Value {
+            let r = self.ask("GET", path).header(crate::server::SECRET_HEADER, &self.token).send().await.unwrap();
+            serde_json::from_slice(&r.bytes().await.unwrap()).unwrap()
+        }
+
+        fn routes(&self) -> Vec<(&'static str, String)> {
+            let id = &self.id;
+            vec![("GET", "/api/sessions".into()), ("GET", format!("/api/session?session={id}")), ("GET", format!("/api/file?session={id}&path=src/app.py")), ("GET", format!("/api/kept?session={id}")), ("GET", format!("/api/value?session={id}&item={}", self.item)), ("GET", "/api/version".into()), ("POST", "/api/do".into())]
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Every `/api/` route answers 401 without this start's token, or with another one, shows nothing of a session
+    /// and changes nothing. The page itself holds no user data and stays open.
     #[tokio::test]
-    async fn api_requires_the_secret() {
-        let (root, trace_path) = fixture();
-        let (addr, token) = serve(root.clone(), trace_path).await;
-        let client = reqwest::Client::new();
-        let routes = [("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/lock"), ("POST", "/api/unlock"), ("POST", "/api/steer")];
-        let body = json!({"id": "core:src", "files": ["src/app.py"], "rejections": ["Re-run pytest"]}).to_string();
-        let send = |method: &str, path: &str, key: Option<&str>| {
-            let mut req = client.request(method.parse().unwrap(), format!("http://{addr}{path}")).header("content-type", "application/json").body(body.clone());
-            if let Some(key) = key {
-                req = req.header(crate::server::SECRET_HEADER, key);
-            }
-            req.send()
-        };
+    async fn the_api_needs_the_token_of_this_start() {
+        let s = serve("watch-token").await;
         let other = crate::server::new_secret().unwrap();
-        for (method, path) in routes {
+        for (method, path) in s.routes() {
             for key in [None, Some(other.as_str())] {
-                let resp = send(method, path, key).await.unwrap();
-                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path} with {key:?}");
-                let text = resp.text().await.unwrap();
-                assert!(!text.contains("Fix run()") && !text.contains("app.py"), "{method} {path}: {text}");
+                let req = s.ask(method, &path);
+                let r = if let Some(k) = key { req.header(crate::server::SECRET_HEADER, k) } else { req }.send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {path} with {key:?}");
+                let text = r.text().await.unwrap();
+                assert!(!text.contains("app.py") && !text.contains("Please do") && !text.contains(VALUE), "{method} {path}: {text}");
             }
         }
-        assert!(lock_ids(&root).is_empty(), "a refused request added a lock");
-
-        assert_eq!(client.get(format!("http://{addr}/")).send().await.unwrap().status(), StatusCode::OK);
-        for (method, path) in routes {
-            assert_eq!(send(method, path, Some(&token)).await.unwrap().status(), StatusCode::OK, "{method} {path}");
+        assert_eq!(std::fs::read_dir(s.dir.join("state")).unwrap().count(), 1, "a refused request changed something");
+        for (method, path) in s.routes() {
+            let r = s.ask(method, &path).header(crate::server::SECRET_HEADER, &s.token).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{method} {path}: {}", r.text().await.unwrap());
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Whatever a page of another site can make a browser send is refused, with or without the token, and so is an action
+    /// that is not JSON, which is all that a form can send.
     #[tokio::test]
-    async fn every_route_refuses_what_a_web_page_can_send() {
-        let (root, trace_path) = fixture();
-        let (addr, token) = serve(root.clone(), trace_path).await;
-        let client = reqwest::Client::new();
-        let routes = [("GET", "/"), ("GET", "/api/sessions"), ("GET", "/api/audit"), ("POST", "/api/lock"), ("POST", "/api/unlock"), ("POST", "/api/steer")];
-        let foreign = [
-            ("host", "evil.example:9"),
-            ("origin", "https://evil.example"),
-            ("origin", "null"),
-            ("sec-fetch-site", "cross-site"),
-            ("sec-fetch-site", "same-site"),
-        ];
+    async fn no_other_site_can_ask_or_act() {
+        let s = serve("watch-site").await;
+        let mut routes = s.routes();
+        routes.push(("GET", "/".into()));
+        let preflights: Vec<_> = routes.iter().map(|(_, path)| ("OPTIONS", path.clone())).collect();
+        routes.extend(preflights);
         for (method, path) in routes {
-            for (name, value) in foreign {
-                let resp = client
-                    .request(method.parse().unwrap(), format!("http://{addr}{path}"))
-                    .header(name, value)
-                    .header("content-type", "application/json")
-                    .body(json!({"id": "core:src", "files": ["src/app.py"], "rejections": ["x"]}).to_string())
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
+            for (name, value) in [("host", "evil.example.com:9"), ("origin", "https://evil.example.com"), ("origin", "null"), ("sec-fetch-site", "cross-site"), ("sec-fetch-site", "same-site")] {
+                let r = s.ask(method, &path).header(name, value).header(crate::server::SECRET_HEADER, &s.token).send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
             }
         }
-        let own = client
-            .get(format!("http://{addr}/api/sessions"))
-            .header("origin", format!("http://{addr}"))
-            .header("sec-fetch-site", "same-origin")
-            .header(crate::server::SECRET_HEADER, &token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(own.status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(&root);
+        let plain = reqwest::Client::new().post(format!("http://{}/api/do", s.addr)).header(crate::server::SECRET_HEADER, &s.token).header("content-type", "text/plain");
+        assert_eq!(plain.body("{}").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(std::fs::read_dir(s.dir.join("state")).unwrap().count(), 1);
     }
 
-    /// A POST that any web page can send with a form or `fetch`: from another origin, with a simple content type.
-    async fn cross_site_post(addr: std::net::SocketAddr, path: &str, body: Value) -> StatusCode {
-        reqwest::Client::new()
-            .post(format!("http://{addr}{path}"))
-            .header("origin", "https://evil.example")
-            .header("sec-fetch-site", "cross-site")
-            .header("content-type", "text/plain")
-            .body(body.to_string())
-            .send()
-            .await
-            .unwrap()
-            .status()
-    }
-
-    fn lock_ids(root: &Path) -> Vec<String> {
-        steer::load_locks(&git::RepoContext::discover(root)).into_iter().map(|l| l.id).collect()
-    }
-
+    /// What an agent wrote is shown as text. Should any of it get into the page as code, it finds nothing to load,
+    /// nowhere to send to, and no frame around it.
     #[tokio::test]
-    async fn cross_site_lock_adds_no_lock() {
-        let (root, trace_path) = fixture();
-        let (addr, _) = serve(root.clone(), trace_path).await;
-        let status = cross_site_post(addr, "/api/lock", json!({"id": "core:src", "files": ["src/app.py"]})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(lock_ids(&root).is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn cross_site_unlock_keeps_the_lock() {
-        let (root, trace_path) = fixture();
-        steer::lock_files(&git::RepoContext::discover(&root), "core:src", &["src/app.py".to_string()], "checked").unwrap();
-        let (addr, _) = serve(root.clone(), trace_path).await;
-        let status = cross_site_post(addr, "/api/unlock", json!({"id": "core:src"})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(lock_ids(&root), ["core:src"]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn cross_site_steer_is_refused() {
-        let (root, trace_path) = fixture();
-        let (addr, _) = serve(root.clone(), trace_path).await;
-        let status = cross_site_post(addr, "/api/steer", json!({"rejections": ["Re-run pytest"]})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn watch_api_serves_audit_lock_and_steer() {
-        let (root, trace_path) = fixture();
-        let (addr, token) = serve(root.clone(), trace_path).await;
-
-        let client = reqwest::Client::new();
-        let key = crate::server::SECRET_HEADER;
-        let raw = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap().bytes().await.unwrap();
-        let audit: Value = serde_json::from_slice(&raw).unwrap();
-        assert!(audit["alerts"].as_array().unwrap().iter().any(|a| a["code"] == "A3_STALE_TEST_CLAIM"));
-
-        let raw_lock = client
-            .post(format!("http://{addr}/api/lock"))
-            .header("content-type", "application/json")
-            .header(key, &token)
-            .body(json!({"id": "core:src", "files": ["src/app.py"], "note": "checked"}).to_string())
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let locked: Value = serde_json::from_slice(&raw_lock).unwrap();
-        assert_eq!(locked["locks"].as_array().unwrap().len(), 1);
-
-        let raw_steer = client
-            .post(format!("http://{addr}/api/steer"))
-            .header("content-type", "application/json")
-            .header(key, &token)
-            .body(json!({"rejections": ["Re-run pytest after editing app.py"]}).to_string())
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let steered: Value = serde_json::from_slice(&raw_steer).unwrap();
-        let pkt = steered["packet"].as_str().unwrap();
-        assert!(pkt.contains("Locked file groups"));
-        assert!(pkt.contains("A3_STALE_TEST_CLAIM"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A pinned session is named by the client that wrote it, also for an OpenCode database and session id.
-    #[test]
-    fn watch_api_names_a_pinned_session_by_its_client() {
-        for (path, harness) in [("/tmp/x/opencode.db#ses_a1", "opencode"), ("opencode://ses_a1", "opencode"), ("/tmp/.codex/sessions/rollout-1.jsonl", "codex"), ("/tmp/p/abc.jsonl", "claude")] {
-            assert_eq!(trace::harness_of(std::path::Path::new(path)), harness, "{path}");
+    async fn the_page_may_load_and_send_nothing_elsewhere() {
+        let s = serve("watch-policy").await;
+        let r = s.ask("GET", "/").send().await.unwrap();
+        let policy = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+        for rule in ["default-src 'none'", "connect-src 'self'", "frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'"] {
+            assert!(policy.contains(rule), "{rule}");
         }
+        assert!(!policy.contains("http") && !policy.contains('*'), "{policy}");
+        assert_eq!((r.headers()["cache-control"].to_str().unwrap(), r.headers()["x-content-type-options"].to_str().unwrap()), ("no-store", "nosniff"));
+        let page = r.text().await.unwrap();
+        assert!(!page.contains("src=\"http") && !page.contains("href=\"http"), "the page is one file");
     }
 
-    /// A session the workbench cannot read in full says so: as incomplete evidence with an alert in front, or,
-    /// when nothing can be read, as an error that carries the evidence status and a next step.
     #[tokio::test]
-    async fn watch_api_reports_missing_evidence() {
+    async fn the_page_can_send_accept_and_take_back() {
+        let s = serve("watch-act").await;
+        let open = |j: &Value| j["open"].as_array().unwrap().iter().filter(|i| i["off"] == false).count();
+        let path = format!("/api/session?session={}", s.id);
+        let j = s.get(&path).await;
+        assert_eq!(open(&j), 1);
+        let item = j["open"][0]["id"].clone();
+        s.act(json!({"do": "accept", "session": s.id, "item": item})).await;
+        assert_eq!(open(&s.get(&path).await), 0);
+        s.act(json!({"do": "reopen", "session": s.id, "item": item})).await;
+        assert_eq!(open(&s.get(&path).await), 1);
+        assert_eq!(s.act(json!({"do": "send", "session": s.id, "text": "Go on"})).await["unsent"], "away");
+        let mail = Mailbox::of(&s.dir.join("state"), &s.id);
+        let mine = mail.sit();
+        let sent = s.act(json!({"do": "send", "session": s.id, "text": "Rerun pytest", "items": [j["open"][0]["key"]]})).await;
+        assert_eq!(s.get(&path).await["waiting"], json!([sent["id"]]));
+        assert_eq!(mail.hear(&mine, Duration::from_millis(5), &mut || false).as_deref(), Some("Rerun pytest"));
+        assert_eq!(s.act(json!({"do": "withdraw", "session": s.id, "message": sent["id"]})).await["back"], false);
+        let busy = s.get(&path).await;
+        assert_eq!((&busy["running"], &busy["open"][0]["busy"]), (&json!(true), &json!(true)));
+        assert!(s.act(json!({"do": "dance", "session": s.id})).await["error"].is_string());
+        assert!(s.act(json!({"do": "send", "session": "/etc/hosts", "text": "x"})).await["error"].is_string());
+    }
+
+    /// Only the one request that names a value answers with it. Everything else about it works without.
+    #[tokio::test]
+    async fn a_real_value_leaves_only_when_it_is_asked_for() {
+        let s = serve("watch-value").await;
+        let kept = format!("/api/kept?session={}", s.id);
+        for (method, path) in s.routes().into_iter().filter(|(_, p)| !p.starts_with("/api/value")) {
+            let text = s.ask(method, &path).header(crate::server::SECRET_HEADER, &s.token).send().await.unwrap().text().await.unwrap();
+            assert!(!text.contains(VALUE), "{method} {path}");
+        }
+        assert_eq!(s.get(&kept).await["values"][0], json!({"id": s.item, "kind": "secret", "from": ".env", "size": 19, "through": false, "listed": false}));
+        assert_eq!(s.get(&format!("/api/value?session={}&item={}", s.id, s.item)).await, json!({"value": VALUE}));
+        assert!(s.get(&format!("/api/value?session={}&item=x", s.id)).await["error"].is_string());
+
+        s.act(json!({"do": "let", "session": s.id, "item": s.item, "on": true})).await;
+        assert_eq!(s.get(&kept).await["values"][0]["through"], true);
+        s.act(json!({"do": "let", "session": s.id, "item": s.item, "on": false})).await;
+        assert_eq!(s.get(&kept).await["values"][0]["through"], false);
+
+        let repo = s.dir.display().to_string();
+        assert_eq!(s.act(json!({"do": "kind", "repo": repo, "kind": "names", "on": false})).await, json!({}));
+        assert_eq!(s.act(json!({"do": "switch", "repo": repo, "client": "claude", "on": false})).await["note"], Value::Null);
+        let now = s.get(&format!("/api/kept?repo={repo}")).await;
+        assert_eq!((&now["kinds"], &now["clients"][0]["on"], &now["values"]), (&json!({"contact": true, "names": false}), &json!(false), &Value::Null));
+        assert!(s.act(json!({"do": "switch", "repo": repo, "client": "claude"})).await["error"].is_string(), "a switch without a side");
+    }
+
+    /// A session that cannot be read in full says so, and one that cannot be read at all is an error with a way out.
+    #[tokio::test]
+    async fn missing_evidence_is_told() {
         use crate::oversight::trace::fixtures::*;
-        let (root, _) = fixture();
-        let dir = root.display().to_string();
-        let mut sql = reference_sql(Layout::Split, &dir);
+        let dir = folder("watch-evidence");
+        let mut sql = reference_sql(Layout::Split, &dir.display().to_string());
         sql += &part("ses_chat", "msg_gone", 0, &json!({"type": "text", "text": "SYNTHETIC-RECORD-TEXT"}));
         let db = build_db(&sql);
-        let client = reqwest::Client::new();
-        let key = crate::server::SECRET_HEADER;
-
-        let (addr, token) = serve(root.clone(), session_path(&db, "ses_chat")).await;
-        let resp = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let audit: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
-        assert_eq!(audit["evidence"]["status"], "incomplete");
-        assert_eq!(audit["evidence"]["issues"][0]["code"], "orphan_part");
-        assert_eq!(audit["alerts"][0]["code"], "A0_INCOMPLETE_EVIDENCE");
-        assert!(!audit.to_string().contains("SYNTHETIC-RECORD-TEXT"));
-
-        let missing = root.join("gone.db");
-        let (addr, token) = serve(root.clone(), session_path(&missing, "ses_chat")).await;
-        let resp = client.get(format!("http://{addr}/api/audit")).header(key, &token).send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
-        assert_eq!(body["evidence"]["status"], "unreadable");
-        assert_eq!(body["evidence"]["issues"][0]["code"], "missing_database");
-        assert!(body["evidence"]["recovery"].as_str().is_some_and(|r| !r.is_empty()));
-        assert!(body["error"].as_str().is_some_and(|e| e.contains("cannot be judged")));
+        for (path, status) in [(session_path(&db, "ses_chat"), 200), (session_path(&dir.join("gone.db"), "ses_chat"), 400)] {
+            let desk = Desk::new(dir.clone(), true, Some(path.clone()), None, dir.clone(), dir.join("state"));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = router(desk, "t".repeat(40));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let url = format!("http://{addr}/api/session?session={}", path.display().to_string().replace('#', "%23"));
+            let r = reqwest::Client::new().get(url).header(crate::server::SECRET_HEADER, "t".repeat(40)).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), status);
+            let body: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+            assert!(!body.to_string().contains("SYNTHETIC-RECORD-TEXT"));
+            if status == 200 {
+                assert_eq!(body["partial"], true);
+            } else {
+                assert_eq!(body["evidence"]["issues"][0]["code"], "missing_database");
+                assert!(body["evidence"]["recovery"].as_str().is_some_and(|r| !r.is_empty()));
+            }
+        }
         let _ = std::fs::remove_file(&db);
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_link_carries_what_to_show() {
+        let url = link(8788, "abc", Path::new("/w/my app"), Some("/h/.claude/projects/-w/1.jsonl"), "&board");
+        assert_eq!(url, "http://127.0.0.1:8788/#token=abc&repo=/w/my%20app&session=/h/.claude/projects/-w/1.jsonl&board");
+        let o = options(&["--port=9".into(), "--session".into(), String::new(), "--board".into()]).unwrap();
+        assert_eq!((o.port, o.session, o.more), (Some(9), None, "&board"));
+        assert!(options(&["--what".into()]).is_err() && options(&["--port".into()]).is_err());
     }
 }

@@ -141,7 +141,8 @@ To route terminal sessions through holdback manually, add this to `~/.claude/set
 ```
 
 Then install the plugin. It starts the proxy when a session starts, warns you when a session bypasses the
-proxy, and adds `/holdback:status`:
+proxy, connects the session to the [workbench](#send-the-rest-back) and adds `/holdback:status`, `/holdback:next`
+and `/holdback:board`:
 
 ```text
 /plugin marketplace add Daveyuwang/holdback
@@ -204,7 +205,7 @@ Hook mode covers less than the proxy:
 - On upgrade, `install.sh` restarts a running background service that uses the binary it replaced. If
   `holdback doctor` reports an older running service after a Homebrew upgrade, restart that service.
 
-On Claude Code 2.1.311, `bench/check_hooks.py` passed on Haiku 5.5 and Sonnet 5.5, including Sonnet through
+On Claude Code 2.1.311, `bench/manual/check_hooks.py` passed on Haiku 5.5 and Sonnet 5.5, including Sonnet through
 the desktop entrypoint. The local file held the restored values, the resumed request contained no planted value,
 and the attempted `Agent` call was denied before it wrote a file. The desktop check also recorded a
 background request carrying the typed secret before the hook blocked the main prompt.
@@ -304,57 +305,113 @@ passes through to the upstream unchanged.
 
 ## Session review
 
-The workbench is a preview in 1.x. Its command names stay stable, but flags, JSON output and saved lock formats can change in a minor release.
+holdback reads the sessions that Claude Code, Codex and OpenCode save on your computer and compares them with the Git repository and your coverage report, if there is one. It needs neither the proxy nor hook mode.
 
-From a Git repository with a local Claude Code, Codex or OpenCode session, run:
+| Command | What it does |
+| --- | --- |
+| `holdback` | Opens the workbench with this repository's sessions, at `127.0.0.1:8788` or the next free port |
+| `holdback demo` | Opens it on a made-up project in a temporary folder, with an agent that only pretends |
+| `holdback next` | Prints what the newest session left open, as a request for its agent. `--json` lists every item |
+| `holdback board` | Opens the newest session as a [board](#follow-a-long-task) |
+| `holdback audit` | Prints the changes, checks and claims of the newest session. `--fail-on-issues` exits with 1 while something is open |
+| `holdback watch` | The bare command with options such as `--repo`, `--port`, `--coverage` and `--no-open` |
+
+`--session` picks another session. Open the page through the printed link: it holds a key that only this start accepts.
+
+The workbench is a preview in 1.x. Its command names stay, while flags, JSON output and the lock format can change in a minor release.
+
+### What yellow means
+
+Yellow is what is still open. Hover over it to see why. Red and green show test results and changed lines, and black shows private values that stayed on your computer.
+
+| The page says | What holdback found |
+| --- | --- |
+| Rerun, Run all | A check failed and never ran again, the code changed after its last run, or the agent said that all tests pass after running some of them |
+| Fix it, Ask why | A check fails on the current code. After three failures in a row, the request asks for the reason |
+| Run them | The code changed and no test ran |
+| Runs tests? | holdback does not know this command. Your answer goes into `.holdback.toml` |
+| Verify | The agent ticked off a step of its plan, and no test has passed since |
+| Line 10 untested | According to the coverage report, no test reached this changed line |
+| 3 tests fewer, Weaker test, Error dropped | Tests are gone or check less, or an error is caught and dropped, and nobody mentioned it |
+| Not mentioned | The agent changed a CI workflow, a dependency file, a hook or an install script without telling you |
+| Locked | A file that you locked has changed |
+
+The check mark beside a yellow block closes it when it is fine as it is. If the same thing happens again, it opens again. While an agent works, the page judges the steps of the plan that are done and what was left open before this turn. Steps that cannot be read appear as a gap, and earlier test runs no longer count after it.
+
+**PR** copies a table for a pull request with the tests that passed and everything still open.
+
+### Send the rest back
+
+The box at the bottom holds a request for everything yellow, in the language of the session. The arrow on a yellow block asks for that one thing. Grey text is the next step that the agent suggested, and only Tab adds it. Enter sends the text in the box.
+
+| Session | What happens to your words |
+| --- | --- |
+| Claude Code with the plugin, waiting for you | The agent starts on them at once |
+| Claude Code with the plugin, at work | The agent reads them after its current step. The stop button ends its turn after that step, and you can still send it something |
+| Codex, when its version has `codex queue` | They join the session's queue |
+| OpenCode, a closed session, or one without the plugin | The button copies them |
+
+`holdback init --harness claude` adds the plugin and turns on hook mode. To add the plugin alone, use the two `/plugin` commands under [Claude Code](#claude-code). A session that was open before needs a restart.
+
+- **Only when you press.** holdback does not send, accept a suggestion, approve a permission or answer the agent's questions on its own.
+- **Only what you see.** Before your words, Claude reads one more line: "The user sent this message from the holdback workbench, code", with a code that the plugin gave it when the session began. This is how the agent tells your message from other text.
+- **Only here.** The page reaches the sessions of this repository. It refuses to send text with a key or password in it.
+- **If it does not arrive,** the page says so, copies the text and leaves it in the box.
+
+A `claude -p` run can take a message while it works. It ends when it is done, so nothing waits for you after that.
+
+In Claude Code, `/holdback:next` hands the agent what is open. When a turn leaves something open, the plugin says so in one line, and it does not repeat the same line.
+
+### Follow a long task
+
+A session with more than three commits or two hours of work opens as a board. Each step of the agent's plan has a row, and each block in it is the work up to a commit. Green blocks have a passing test behind them, and a yellow outline marks one that has none. Below are the tests that fail or wait, and how many tests there are. An eye marks when you last looked, and long pauses take little room.
+
+The board can also follow a number that one of your commands prints:
 
 ```bash
-holdback audit
-holdback watch
+holdback board --track throughput --command "npm run test:load" --pattern "([\d.,]+) jobs/s" --goal 1000
 ```
 
-`audit` lists file changes, checks and claims that conflict with the execution record in your terminal.
-`watch` opens the local workbench in a browser on port 8788 and prints its link. The link holds a key that only
-this start of `watch` accepts, so open the page through it. Both accept `--repo DIR` to select a repository
-or `--session PATH` to select a transcript. You can review an existing session without configuring the privacy proxy.
+holdback takes the number from the first group of the pattern, for every command in the session that contains the text after `--command`, including earlier ones. `--list` shows the numbers you follow, and `--untrack throughput` drops one. Your agent can run these commands for you. In Claude Code, `/holdback:board` opens the board of the current session.
 
-To recognize project-specific test and lint commands or a coverage file, add a `.holdback.toml` at the repository root:
+### See what stayed on your computer
+
+The lock icon lists the values that holdback kept from the model in this session, each with its placeholder and the file or command it came from. Press and hold a value to look at it. The switch beside it lets the agent see the value from now on, like `holdback keep`.
+
+The switches below turn protection on or off for each client, from its next session. Two more decide which kinds stay: email addresses and phone numbers, and names, addresses, private links and dates. Both are on by default. Passwords, keys and account numbers always stay. `holdback status` and `holdback doctor` name every kind that you let through.
+
+### Set up a project
+
+holdback recognizes common test, lint, type check and build commands. Tell it about others, and about your coverage file, in `.holdback.toml` at the root of the repository:
 
 ```toml
 [oversight]
 test_runners = ["scripts/verify_all.sh", "make check"]
 lint_runners = ["make lint"]
+not_checks = ["scripts/seed_db.sh"]
 coverage_paths = ["coverage/lcov.info"]
 ```
 
-The workbench looks for LCOV, coverage.py JSON, LLVM JSON and Go coverprofile files. It skips auto-discovered reports that predate the source edits. You can also pass an existing coverage file with `holdback audit --coverage coverage/lcov.info`.
-The workbench flags changed lines the report shows as unexecuted. In the example billing repository,
-a reviewer can lock an approved test file and export an instruction for the next agent turn:
+It reads LCOV, coverage.py JSON, LLVM JSON and Go coverprofile files, and looks in the usual places when `coverage_paths` is not set. A report that is older than the code it describes is left out. `holdback watch` and `holdback audit` also take a file with `--coverage`.
+
+Lock a file once you have reviewed it. If an agent changes it later, it turns yellow. A lock does not prevent the change.
 
 ```bash
 holdback lock tests/billing_test.rs
-holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-In **Review**, use the arrows or press `J` and `K` to move between issues. Select the issue number to see the full list. Under **Evidence**, select a check to see its step in **Timeline** or an edit to open its diff. An uncovered line is highlighted only when its text uniquely matches both the recorded addition and the current file. Returning to an issue restores your position and collapsed diffs. Press `?` for keyboard shortcuts.
+`holdback lock --list` shows the locks and `--unlock ID` removes one. `holdback steer --reject "Keep the old rounding"` prints your locks and that instruction as text for an agent.
 
-When an agent says tests failed or never ran, the workbench can show that acknowledgment alongside the open
-check. This requires a complete trace consistent with the summary. The finding stays open until the evidence
-supports a pass. In `holdback audit --json`, a turn's `check_disclosure` is `failed`, `not_run` or `null`.
-
-Select a filename in a diff or search **Files** to see the turns that edited it. Use the lock icon on a diff to record a hash for each file in its group. A later audit can flag changes to these files. Locking does not prevent edits.
-
-Use the comment icon on a diff for a file-specific request. Press `N` to review notes or add a general request. Drafts stay with the session until you reload the page.
-
-**Copy fix request** copies the current issue, relevant notes and all lock restrictions. To include every issue and note, select the eye icon, then **Entire session** and **Copy all instructions**. The preview shows the exact text you can paste into your agent. Nothing is sent automatically. [Workbench design and evaluation](report-oversight.md)
+In `holdback audit --json`, `check_disclosure` is `failed` or `not_run` when the agent itself says that a test failed or never ran, and `null` otherwise. [How the workbench judges a session, and how it was tested](report-oversight.md)
 
 ## Behavior
 
 - **Replaced:** names, emails, phone numbers, addresses, account and card numbers, dates of birth, passwords,
   API keys and tokens, and the user name in file paths and `ls -l` listings. In a URL or connection string,
   holdback replaces only the password, token or key.
-- **Kept by default.** Hosts, ports, paths, dates, versions, UUIDs, commit hashes, private IP addresses, cloud
-  regions, ticket and order numbers, counts and process IDs usually stay visible so agents can use them.
+- **Kept by default.** Hosts, ports, paths, dates, versions, package names, UUIDs, commit hashes, private IP
+  addresses, cloud regions, ticket and order numbers, counts and process IDs usually stay visible so agents can use
+  them.
 - **Credentials.** A field such as `password` or `api_key` can make even a short string or a UUID sensitive in
   configuration text and tool arguments. A lookup such as `os.getenv("DB_PASSWORD")` can stay visible while a
   literal fallback is hidden. For `curl --user`, holdback targets the password after the first colon.
@@ -388,12 +445,14 @@ and other non-ASCII symbols become `x`. Spaces and ASCII punctuation can still r
 Hook mode writes these shapes to `sightings.log`. Opening an old log readable by others copies its existing
 lines to a private file before appending. Read older lines before sharing them because they keep their original masking.
 
-Use `holdback keep VALUE` or `holdback replace VALUE` to correct a whole value on the next request. The default file
-is `~/.config/holdback/lists.json`. A missing file means empty lists. An existing file that cannot be read or parsed
-stops startup, forwarding and tool calls, and correction commands leave it intact. Fix its contents or permissions,
-then retry. A running server recovers on the next request. Its log and `holdback status` identify the policy error.
-One server owns each `HOLDBACK_STATE_DIR`. Give parallel instances separate ports and state directories.
-To clean the saved map, use `holdback prune [--retired] [--older-than DAYS] [--dry-run]` or `holdback reset --force`.
+Use `holdback keep VALUE` or `holdback replace VALUE` to correct a whole value on the next request. The default
+file is `~/.config/holdback/lists.json`. A missing file means empty lists. `keep_kinds` in the same file names the
+kinds of values that you [let through](#see-what-stayed-on-your-computer), for example `["private_email",
+"private_phone"]`. An existing file that cannot be read or parsed stops startup, forwarding and tool calls, and
+correction commands leave it intact. Fix its contents or permissions, then retry. A running server recovers on the
+next request. Its log and `holdback status` identify the policy error. One server owns each `HOLDBACK_STATE_DIR`.
+Give parallel instances separate ports and state directories. To clean the saved map, use `holdback prune
+[--retired] [--older-than DAYS] [--dry-run]` or `holdback reset --force`.
 
 Report a wrong replacement or missed value with a made-up example. [Open an issue](https://github.com/Daveyuwang/holdback/issues/new/choose).
 Report a failure of the privacy guarantees privately. [Security reporting](../SECURITY.md).
@@ -467,7 +526,7 @@ Windows is not supported. A [source build](#build-from-source) needs Rust 1.88 o
 On Linux x86-64, build `cca7c19` passed nine loopback proxy configurations with the four client versions tested on December 7.
 Each client also generated a welcome file and corrected a database port through its live provider. Claude Code used Anthropic,
 Codex used Qwen on Bailian, and OpenCode and dsh used DeepSeek. Full release coverage requires
-`bench/check_harnesses.py`, the live `bench/check_agents.py` suite and, for hook mode, `bench/check_hooks.py`.
+`bench/check_harnesses.py`, the live `bench/manual/check_agents.py` suite and, for hook mode, `bench/manual/check_hooks.py`.
 The full live matrix is still pending. `holdback init`
 reports Antigravity as unsupported. A client that is not in the table works in proxy mode through its base URL if
 it speaks one of the protocols below: see [Other clients](#other-clients).
@@ -487,7 +546,7 @@ each such change.
 | --- | --- |
 | `serve`, `run`, `init` and `init --undo`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `--version` | Kept, with the flags that `holdback --help` lists. Their `--json` output keeps its fields; their other output is for reading and can change. |
 | `hook` | Kept as the entry point of the Claude Code plugin. Its answers follow Claude Code's hook format. |
-| `audit`, `watch`, `lock`, `steer` | The command names are kept. They are a preview: their flags, `.holdback.toml`, the output of `audit --json` and the lock file (`holdback-locks.json` in the repository's Git folder) can change in a minor release. |
+| `holdback` alone, `next`, `board`, `demo`, `audit`, `watch`, `lock`, `steer` | The command names are kept. They are a preview: their flags, `.holdback.toml`, the output of `audit --json` and the lock file (`holdback-locks.json` in the repository's Git folder) can change in a minor release. |
 | `spans` | Internal, for holdback's benchmark scripts. It can change or go away. |
 
 ### Environment variables
@@ -521,10 +580,12 @@ detector can add labels.
 | File | Holds | In 1.x |
 | --- | --- | --- |
 | `values.json` in `HOLDBACK_STATE_DIR` | Hook mode's saved map: each placeholder with its value, the session where holdback first found the value, the sessions where it restores, and when it was created and last used | Kept |
-| `lists.json` in `HOLDBACK_CONFIG_DIR` | The keep and replace lists, `{"keep": [...], "replace": [...]}`, which you can also edit by hand | Kept |
+| `lists.json` in `HOLDBACK_CONFIG_DIR` | The keep and replace lists, `{"keep": [...], "replace": [...]}`, and optionally `"keep_kinds": [...]`. You can also edit it by hand | Kept |
 | `sightings.log` beside `values.json` | Masked value and context, one JSON object per line. Upgrading preserves older lines | Its lines can change |
 | `secret-<port>` in `HOLDBACK_STATE_DIR` | The secret of the `holdback serve` on that port, new at each start, which the `holdback` command and hook mode send | Can change |
 | `watch-<port>.html` in `HOLDBACK_STATE_DIR` | The page that opens the link of `holdback watch` on that port | Can change |
+| `workbench.json` in `HOLDBACK_STATE_DIR` | What you closed on the page, when you last looked at a session and the numbers you follow | Can change |
+| `next/` in `HOLDBACK_STATE_DIR` | The messages from the workbench to each session, readable only by you | Can change |
 
 Every 1.x release reads the `values.json` and `lists.json` that 0.6.1 or any later release wrote, and keeps their
 entries, except the values that releases before 0.7.0 saved from proxy requests: the first start of 0.7.0 or a

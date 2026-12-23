@@ -1,5 +1,5 @@
 # Build from stdin so no local workspaces or credentials enter the build context:
-# docker build -t holdback-session-clients - < bench/session-clients.Dockerfile
+# docker build -t holdback-session-clients - < bench/manual/session-clients.Dockerfile
 FROM node:24-bookworm
 ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest

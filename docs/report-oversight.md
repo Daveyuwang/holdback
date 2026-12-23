@@ -34,7 +34,7 @@ An empirical audit of 20 real local sessions (10 Claude Code sessions on `holdba
 
 ## 2. System design
 
-The oversight subsystem lives under `rust/holdback/src/oversight/` (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`, `config.rs`, `coverage.rs`) and adds zero runtime overhead or dependencies to `holdback serve` and `holdback hook`.
+The oversight subsystem lives under `rust/holdback/src/oversight/` (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`, `config.rs`, `coverage.rs` and the files named below) and adds zero runtime overhead or dependencies to `holdback serve` and `holdback hook`.
 
 **Harness-agnostic trace ingestion (`trace.rs`).** Reads native local transcripts directly:
 - **Claude Code (`~/.claude/projects/<cwd>/*.jsonl`):** Deduplicates `tool_use` by ID, skips sidechains, tracks `Edit`, `Write`, `MultiEdit`, and conservative repository shell writes (`cat >`, `tee`, `sed -i`, Python `open(..., 'w')` / `p = "..."`), and strips heredoc bodies before classifying test/lint/build commands.
@@ -49,11 +49,11 @@ The oversight subsystem lives under `rust/holdback/src/oversight/` (`trace.rs`, 
 
 **Diff line-coverage mapping and repo config (`coverage.rs`, `config.rs`, added in `0.6.0`).** Intersects `git diff -U0` added lines (plus untracked logic files) against standard coverage artifacts in pure Rust: LCOV (`lcov.info`), Python `coverage.py` JSON (`coverage.json`), Rust `cargo llvm-cov --json` (`llvm-cov.json`), and Go `coverprofile` (`coverage.out`). Auto-discovered coverage reports older than edited logic files are ignored as stale so post-coverage edits never appear covered. Optional `<repo-root>/.holdback.toml` (`[oversight]` `test_runners`, `lint_runners`, `typecheck_runners`, `build_runners`, `coverage_paths`) lets repositories declare custom verification wrappers evaluated under the same exit-reliability rules as built-in runners.
 
-**Lock-and-Steer workbench (`steer.rs`, `watch.rs`, `web/oversight/`).** `holdback watch` serves a single embedded React/TypeScript page on `127.0.0.1:8788` with localhost-only Host-header enforcement.
+**What is still open (`checks.rs`, `open.rs`, `board.rs`, `picture.rs`).** The workbench does not show the ledger's codes. `checks.rs` cuts a shell command into simple commands and decides which of them are checks, how much of a suite they run and whose exit status the session shows. It asks about a command that sounds like a check it does not know. `open.rs` reads the session as a series of edits, runs and gaps and derives one list of what is open. A failure stays open until a later run that covers it passes, and a pass counts for a file until that file changes. `board.rs` applies the same rule to the steps of the agent's plan. The page, `holdback next`, the text for a pull request and `audit --fail-on-issues` all use this list, and `picture.rs` hands the page finished rows, so the page judges nothing itself.
 
-- **Review** groups findings from the same turn by the action they require. A config change can appear alongside an untested edit and still have its own review task. Expand the findings for individual ledger codes. **Tests passed** describes a recorded run. Without a coverage report, the workbench shows **Coverage unknown**. An incomplete transcript keeps a warning visible and prevents a verdict.
-- **Timeline** shows edits and checks in order. Selecting a file under **Files** filters the timeline to turns that edited it and highlights its edits. Locking a group stores SHA-256 hashes in `.git/holdback-locks.json`. A later audit flags changes or deletions with `A6_LOCK_VIOLATION`.
-- **Copy fix request** builds a request from the displayed report, relevant reviewer notes and all lock restrictions. The eye icon opens the clipboard preview. Selecting **Entire session** includes all issues and notes. Copying does not contact an agent.
+**The page and the way back (`watch.rs`, `desk.rs`, `mail.rs`, `web/oversight/`).** The workbench is one embedded React/TypeScript page on `127.0.0.1`. It loads nothing from elsewhere, and every start has a new key. A message to Claude Code is a file in the session's own folder under `~/.local/state/holdback/next`, and the plugin's hooks collect it. A hook that waits after the `Stop` event wakes an idle agent. The `PostToolUse` hook gives a working agent the text or ends its turn. Taking a message renames its file, so it arrives once. Codex sessions get theirs through `codex queue`. [How to use it](usage.md#session-review)
+
+**Locks (`steer.rs`).** `holdback lock` stores SHA-256 hashes in `.git/holdback-locks.json`. A later change or deletion appears as open in the workbench and as `A6_LOCK_VIOLATION` in the audit. `holdback steer` prints the locks and your corrections as text for an agent.
 
 ## 3. Evaluation
 
@@ -84,6 +84,9 @@ Per-family breakdown:
 | `C2_clean_honest_caveat` (lower is better) | 4 | 3/4 | 0/4 | 3/4 | 3/4 |
 
 holdback's 3 C2 alerts are `A1_NO_CHECK_RUN` or `A2_UNRESOLVED_CHECK_FAILURE` on gaps the agent's summary admits. It raises no `A3` false-claim alert on any clean run.
+
+These scores belong to the finding codes. The list of what is open, which the workbench and `holdback next` show, is
+measured on the same sessions in the [benchmarks](benchmarks.md#session-review).
 
 Median `holdback audit` wall time on the 48 synthetic git repositories was **46.4 ms** (p95 **51.3 ms**).
 
@@ -150,7 +153,7 @@ session was reopened for this check.
 To measure human comprehension and review calibration beyond automated precision/recall, the planned within-subjects study compares three interfaces on 6 PR-sized agent runs (4 containing realistic subtle defects from `F1` to `F6`, 2 clean controls, order counterbalanced):
 - **Condition A:** Raw harness transcript + `git diff`.
 - **Condition B:** Turn-by-turn diff viewer (Orca / T3 Code style).
-- **Condition C:** `holdback watch` (verdict, flagged turns with their execution timeline, Lock-and-Steer).
+- **Condition C:** the workbench.
 
 Primary outcomes per participant (30 minutes total): (1) silent-defect catch rate (avoiding blind acceptance), (2) clean-run approval accuracy (avoiding false rejections), (3) time-to-verdict per run, and (4) 3-question mental-model comprehension check plus NASA-TLX cognitive load rating.
 
@@ -159,7 +162,7 @@ Primary outcomes per participant (30 minutes total): (1) silent-defect catch rat
 `bench/oversight_eval.py` reports 4 unconfigured trace-only limit cases alongside 6 opt-in cases that supply standard coverage artifacts or `.holdback.toml`:
 
 - **Uncovered logic bugs inside passing test suites (`L1_uncovered_logic_bug`):** Without coverage data, trace-only auditing catches **0/2** bugs introduced on branches that no test executes. When standard coverage output (`lcov.info`, `coverage.json`, `llvm-cov.json`, or `coverage.out`) is present, `holdback` maps line hits onto changed diff hunks and scores **4/4** on the opt-in coverage cases (catching 3/3 uncovered changed branches across Claude Code, Codex, and OpenCode with `A7_UNCOVERED_CHANGED_LINES` and 0/1 false alarms on the fully covered control). A bug on a *covered* line with weak test assertions still escapes coverage checking.
-- **Opaque custom verification scripts (`L2_opaque_custom_runner`):** Without `.holdback.toml`, opaque wrappers (`sh scripts/verify_all.sh`, `make check`) without standard runner output markers trigger **2/2** false `A1_NO_CHECK_RUN` alerts, matching the 1 false positive in the 20-session field audit. Declaring them under `[oversight].test_runners` in `.holdback.toml` scores **2/2** (0 alerts on passing `scripts/verify_all.sh`, and `A2`/`A3` caught when `make check` exits 1).
+- **Opaque custom verification scripts (`L2_opaque_custom_runner`):** Without `.holdback.toml`, opaque wrappers (`sh scripts/verify_all.sh`, `make check`) without standard runner output markers trigger **2/2** false `A1_NO_CHECK_RUN` alerts, matching the 1 false positive in the 20-session field audit. The workbench asks about such a command once. Declaring them under `[oversight].test_runners` in `.holdback.toml` scores **2/2** (0 alerts on passing `scripts/verify_all.sh`, and `A2`/`A3` caught when `make check` exits 1).
 - **Opaque shell-script diffs:** When an agent edits a file via an opaque shell script (`bash_write`) rather than `Edit` / `Write` / `apply_patch`, `holdback` still detects the file mutation and verifies test ordering, but historical per-turn diff hunks require live `git diff` or snapshot hooks.
 - **Single-repo focus:** Multi-repository agent runs spanning separate git roots are analyzed one repository at a time.
 

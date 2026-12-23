@@ -5,11 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test tests/review.test.mjs",
+    "test": "node --test --test-force-exit --test-concurrency=1 tests/",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
-    "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

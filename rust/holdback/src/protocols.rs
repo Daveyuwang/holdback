@@ -86,16 +86,24 @@ fn type_of(m: &Map<String, Value>) -> &str {
     m.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
+/// The session that Claude Code names in `metadata.user_id`, in either form it has had.
+static AGENT_SESSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"session.{0,8}?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})").unwrap());
+
 /// Derive a stable per-conversation session key for proxy requests so concurrent terminal sessions do not share
-/// active spread state and resent history prefixes stay isolated per conversation.
+/// active spread state and resent history prefixes stay isolated per conversation. Where the client names its own
+/// session, the key holds that name, so that the workbench can tell which values belong to which session.
 fn proxy_session(kind: Kind, m: &Map<String, Value>) -> String {
     if let Some(k) = m.get("prompt_cache_key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         return format!("proxy:{}:cache:{k}", kind.name());
     }
     let mut h = DefaultHasher::new();
+    let mut agent = String::new();
     kind.name().hash(&mut h);
     if let Some(u) = m.get("metadata").and_then(|x| x.get("user_id")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
         u.hash(&mut h);
+        if let Ok(Some(named)) = AGENT_SESSION.captures(u) {
+            agent = format!("{}:", &named[1]);
+        }
     }
     let list_key = if kind == Kind::Responses { "input" } else { "messages" };
     if let Some(first) = m.get(list_key).and_then(Value::as_array).and_then(|a| a.first()) {
@@ -103,7 +111,7 @@ fn proxy_session(kind: Kind, m: &Map<String, Value>) -> String {
     } else if let Some(s) = m.get("system").or_else(|| m.get("instructions")) {
         s.to_string().hash(&mut h);
     }
-    format!("proxy:{}:{:016x}", kind.name(), h.finish())
+    format!("proxy:{}:{agent}{:016x}", kind.name(), h.finish())
 }
 
 /// The key of a protocol object that holds a tool's arguments. `arguments`, in every protocol, is one too.
@@ -1040,6 +1048,20 @@ mod tests {
         .unwrap()
         .0;
         assert!(other["messages"][0]["content"].as_str().unwrap().contains("CobaltMeadowPhrase"));
+    }
+
+    /// The workbench finds a session's values by the name that the client gave the session.
+    #[test]
+    fn a_key_holds_the_name_of_the_agents_session() {
+        let id = "0b8e6a52-1f7c-4d1e-9a53-2f60c1d7e001";
+        let key = |kind, body: Value| super::proxy_session(kind, body.as_object().unwrap());
+        for user in [format!("user_ab12_account__session_{id}"), json!({"device_id": "ab12", "session_id": id}).to_string()] {
+            let of = |first: &str| key(Kind::Anthropic, json!({"metadata": {"user_id": user}, "messages": [{"role": "user", "content": first}]}));
+            assert!(of("one").contains(id) && of("two").contains(id), "{user}");
+            assert_ne!(of("one"), of("two"), "a helper of the session shares its known values");
+        }
+        assert!(key(Kind::Responses, json!({"prompt_cache_key": id, "input": "go"})).ends_with(id));
+        assert!(!key(Kind::Anthropic, json!({"metadata": {"user_id": "someone"}, "messages": []})).contains("someone"));
     }
 
     #[test]

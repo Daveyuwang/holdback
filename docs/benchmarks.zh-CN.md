@@ -19,7 +19,7 @@ uv run python bench/public_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --messy
 python3 bench/latency.py
-uv run python bench/task_eval.py --runs 1
+uv run python bench/manual/task_eval.py --runs 1
 ```
 
 ## 1.0 候选版之后的回归测试
@@ -59,7 +59,7 @@ uv run --group distill python distill/heldout.py "$HOME/.cache/holdback/holdback
 python3 bench/contributions.py --offline --seed 7
 python3 bench/contributions.py --offline --seed 11
 python3 bench/check_install.py "$ARCHIVE"  # 本地 .tar.gz 和配套的 .sha256
-python3 bench/local_edit_eval.py --model "$MODEL" --runs 3
+python3 bench/manual/local_edit_eval.py --model "$MODEL" --runs 3
 python3 bench/check_harnesses.py --model "$MODEL"
 python3 bench/check_opencode.py --model "$MODEL"
 ```
@@ -83,6 +83,8 @@ python3 bench/check_opencode.py --model "$MODEL"
 
 规则是对着这 37 个模板调出来的，生成文本上的数字偏乐观。下文的公开数据集用于检验其他输入。另外 36 个要用到隐私值本身的任务，所有脱敏方式的成功率都在 3% 到 47% 之间。
 
+**植入值的端到端检查。** `cargo test --release no_planted_value_leaves` 不需要服务商。它把 19 个虚构的密钥和个人信息放进三种协议的 33 个字段，包括消息、系统提示、工具参数、工具结果和工具说明，既有纯文本，也有嵌在 JSON 里的。1,254 个请求里，没有任何一个值的连续八个字符到达模拟的服务商；每条流式回复的正文和工具参数都还原出了原值。钩子模式下的 342 份工具输出也做同样的检查。
+
 ## 开发者输出
 
 `bench/dev_eval.py` 统计普通内容被误替换的次数。语料是不含任何隐私内容的开发输出（本仓库的源码、锁文件、
@@ -91,13 +93,24 @@ python3 bench/check_opencode.py --model "$MODEL"
 | 开发输出 | 每 100 KB 的误替换数 | 完全未替换的预埋值 |
 | --- | --- | --- |
 | 留出语料，只用检测模型（`v3`） | 6 | 42 个里 0 个 |
-| 留出语料，加上 holdback 的规则（`v3`） | 3 | 42 个里 0 个 |
+| 留出语料，加上 holdback 的规则（`v3`） | 1 | 42 个里 0 个 |
+| 同上，换成 1.0.0 的规则 | 3 | 42 个里 0 个 |
 | 杂乱日常输出样例（`--messy`），只用检测模型（`v3`） | 0 | 11 个里 0 个 |
 | 杂乱日常输出样例（`--messy`），加上 holdback 的规则（`v3`） | 0 | 11 个里 0 个 |
 
 规则是对着第一份语料调的。留出语料包括三个 crate 的源码、一个 npm 锁文件和另一批命令的输出。在留出语料上，蒸馏检测器加规则后完整替换了全部 42 个预埋值。在杂乱输出中，完整替换了 9 个，部分替换了 2 个。换成 Privacy Filter 加规则，两组语料每 100 KB 的误替换分别是 2 处和 0 处。命令输出因机器和运行时间而异。
 
-开发文本里也有真人的信息。`bench/dev_eval.py --authors` 统计 `bench/real_eval.py` 用到的九个 crate 的 `authors` 列表里有多少维护者信息被替换：14 个名字 holdback 替换了 12 个，12 个邮箱全部替换；换成 Privacy Filter 是 8 个名字和 11 个邮箱。两者都没替换的是一个单独的名（没有姓）和一个单词的用户名。其中四位维护者的信息也出现在蒸馏模型的训练文本里，来自他们维护的其他 crate；其余的它同样替换了。
+开发文本里也有真人的信息。`bench/dev_eval.py --authors` 统计 `bench/manual/real_eval.py` 用到的九个 crate 的 `authors` 列表里有多少维护者信息被替换：14 个名字 holdback 替换了 12 个，12 个邮箱全部替换；换成 Privacy Filter 是 8 个名字和 11 个邮箱。两者都没替换的是一个单独的名（没有姓）和一个单词的用户名。其中四位维护者的信息也出现在蒸馏模型的训练文本里，来自他们维护的其他 crate；其余的它同样替换了。
+
+**放行姓名。** 这些误替换大多是姓名，可以在[工作台](usage.zh-CN.md#查看留在本机的数据)里放行。用下面的选项测量放行后的效果：
+
+```bash
+uv run python bench/dev_eval.py --held-out --let-through private_person,private_address,private_url,private_date
+```
+
+留出语料共 284 KB，误替换从 3 处减到 1 处。预埋的 14 个姓名这时会发给服务商，28 个邮箱和密钥仍然完整替换。holdback 默认把姓名留在本机。
+
+**必须原样保留的文本。** `cargo test --release ordinary_developer_text_stays_unchanged` 让 34 类共 435 段文本经过默认检测器和规则，例如构建输出、锁文件、Kubernetes 清单、堆栈信息和中文文字。每段先单独检查，再放进一个已经存有隐私值的会话里检查，一个字都不能变。同一个文件 `rust/holdback/src/testdata/unchanged.json` 还列出了 11 段目前仍会误替换的文本，并逐条写明原因。
 
 ## 代理延迟
 
@@ -150,7 +163,7 @@ python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
 
 ## 真实会话
 
-`bench/real_eval.py` 跑的是真实的智能体会话：让 Claude Code 以无界面方式在九个公开 crate 的副本上各做五个任务，
+`bench/manual/real_eval.py` 跑的是真实的智能体会话：让 Claude Code 以无界面方式在九个公开 crate 的副本上各做五个任务，
 钩子模式开和关各跑一遍。每个任务都有程序能验证的检查，比如把清单里的维护者写进一个文件，或者改掉预埋 `.env`
 里的端口而不动密码。发往服务商的请求全部记录下来，脚本会统计其中出现的预埋密钥和维护者的姓名、邮箱。
 
@@ -160,9 +173,9 @@ python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
 | Sonnet 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
 | Opus 5.5 | 45 | 45 | 0 | 2 | 45 个里 0 个 |
 
-钩子模式开或关，一个任务平均 5 到 7 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。Haiku 唯一存错的是 itoa 里一个 38 位的常量被当成了账号；Sonnet 和 Opus 没有存错任何值。`bench/real_eval.py --wide` 增加了 4 个非 Rust 任务（Python 和 TypeScript 仓库，包含 18 到 25 KB 日志、JSON 指标和内联 base64 预览）：Haiku 5.5 开关钩子模式均 4/4 通过，发出 0 个预埋密钥和 0 条维护者信息，存下的 4 个值里 0 个错误。Rust 任务本身很短，每个工具结果约 1 KB。规则是对着这套检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
+钩子模式开或关，一个任务平均 5 到 7 秒。发出的两条维护者信息，就是 holdback 没替换的那个单独的名和那个用户名；换成 Privacy Filter，Haiku 的会话发出了 7 条。Haiku 唯一存错的是 itoa 里一个 38 位的常量被当成了账号；Sonnet 和 Opus 没有存错任何值。`bench/manual/real_eval.py --wide` 增加了 4 个非 Rust 任务（Python 和 TypeScript 仓库，包含 18 到 25 KB 日志、JSON 指标和内联 base64 预览）：Haiku 5.5 开关钩子模式均 4/4 通过，发出 0 个预埋密钥和 0 条维护者信息，存下的 4 个值里 0 个错误。Rust 任务本身很短，每个工具结果约 1 KB。规则是对着这套检查调过的：第一次跑时有 16% 的值是错的，其中有数据库主机名和文件名。
 
-`bench/check_proxy.py` 和 `bench/check_agents.py` 让真实的 SDK 客户端、Claude Code、Codex、OpenCode 和 DeepSeek Harness 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_harnesses.py` 在本地 mock 上游上离线验证已安装的 `claude`、`codex`、`opencode`（Anthropic、带 WebSocket `426` 回退的 OpenAI 与 DeepSeek）和 `dsh` 通过 `holdback init` / `holdback run` 的端到端零泄漏与流式 SSE 还原（9/9 通过）。`bench/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
+`bench/manual/check_proxy.py` 和 `bench/manual/check_agents.py` 让真实的 SDK 客户端、Claude Code、Codex、OpenCode 和 DeepSeek Harness 经过运行中的代理执行任务，并检查有没有隐私值到达上游。`bench/check_harnesses.py` 在本地 mock 上游上离线验证已安装的 `claude`、`codex`、`opencode`（Anthropic、带 WebSocket `426` 回退的 OpenAI 与 DeepSeek）和 `dsh` 通过 `holdback init` / `holdback run` 的端到端零泄漏与流式 SSE 还原（9/9 通过）。`bench/manual/check_hooks.py` 对钩子模式做同样的检查。具体命令写在各脚本开头的说明里。
 
 ### 跨公开仓库的替换误判率
 
@@ -188,9 +201,9 @@ python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
 | 钩子，排除植入值 | 15/24 · 62.5% (42.7–78.8%) | 97/123 · 78.9% (70.8–85.1%) | 20/44 · 45.5% |
 | 钩子，含植入值 | 18/38 · 47.4% (32.5–62.7%) | 162/239 · 67.8% (61.6–73.4%) | 22/60 · 36.7% |
 
-沿用开发轮的来源核验、双模型判定和区间算法。两种模式都未达到每种 200 个已判定非植入值的验收样本量。在已完成的会话中，两种模式的两项误判率均高于 5% 的目标，未定比例也均高于 10%。[仓库提交、各仓库会话数和构建哈希](../bench/session-heldout-shortened.json)
+沿用开发轮的来源核验、双模型判定和区间算法。两种模式都未达到每种 200 个已判定非植入值的验收样本量。在已完成的会话中，两种模式的两项误判率均高于 5% 的目标，未定比例也均高于 10%。[仓库提交、各仓库会话数和构建哈希](../bench/manual/session-heldout-shortened.json)
 
-Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮实测时的 Rust 源码、Claude Code 插件和网页工作台。两轮实测使用的 `serde_json` 版本都是 1.0.154，0.7.0 发布版使用 1.0.157。采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/session-development.json)
+Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮实测时的 Rust 源码、Claude Code 插件和网页工作台。两轮实测使用的 `serde_json` 版本都是 1.0.154，0.7.0 发布版使用 1.0.157。采样清单列出三个起始仓库的固定提交、备用仓库的顺序和每种模式实际覆盖的仓库数。重跑时，客户端和判定模型的回答可能变化，因此达到样本量要求时的仓库范围也可能不同。[开发轮采样清单与构建哈希](../bench/manual/session-development.json)
 
 在 Linux x86-64 上，进入开发轮源码的 `rust/holdback` 目录，运行 `cargo build --locked --release`。将 `HB_LINUX_BINARY` 设为生成的可执行文件路径，将 `HB_FIELD_ROOT` 设为主目录和临时目录之外的新目录。回到含 `bench/` 的项目工作区运行下面的命令。采集需要 Docker、固定版本的蒸馏模型缓存，以及 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`BAILIAN_API_KEY` 和 `BAILIAN_BASE_URL`。含敏感内容的中间记录保存在指定目录。
 
@@ -198,12 +211,12 @@ Git 提交 `11ff32d`（开发轮）和 `7dbacfd`（留出轮）保留了各轮�
 docker build --platform linux/amd64 -t holdback-field-development \
   --build-arg CLAUDE_CODE_VERSION=2.1.337 --build-arg CODEX_VERSION=0.174.0 \
   --build-arg OPENCODE_VERSION=2.4.5 --build-arg DSH_VERSION=0.2.2-rc.5 \
-  - < bench/session-clients.Dockerfile
+  - < bench/manual/session-clients.Dockerfile
 
-uv run python bench/session_measure.py --round development \
+uv run python bench/manual/session_measure.py --round development \
   --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision 11ff32d \
   --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
-  --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
+  --reserve-file bench/manual/session-development.json --judges claude-sonnet-5-5 gpt-5.4
 ```
 
 ## 同基准工具对比
@@ -220,7 +233,7 @@ uv run python bench/session_measure.py --round development \
 uv sync --group compare && (cd bench/rehydra && npm install)   # 安装 Presidio 和 rehydra
 uv run python bench/detect_eval.py --compare
 uv run python bench/public_eval.py --compare
-uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,refined
+uv run python bench/manual/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,refined
 ```
 
 检测表每格有两个数。前一个是隐私值的泄露率，后一个是代价：生成任务上是必需信息被替换的比例，公开数据集上是误报字符的比例。公开数据集各取 400 条：[PII Bench ZH](https://huggingface.co/datasets/asgdaudahu/pii-bench-zh)，[ai4privacy](https://huggingface.co/datasets/ai4privacy/pii-masking-400k) 的英文部分，[Nemotron-PII](https://huggingface.co/datasets/nvidia/Nemotron-PII)，[PrivacyBench](https://huggingface.co/datasets/TonicAI/Privacy-Bench) 里的一个角色，以及 [CredData](https://github.com/Samsung/CredData) 里的真实密钥，每条带上前后各十行代码。CredData 要先下载，命令写在 `bench/public_eval.py` 开头。日期和职业这类标注，还有国家和机构，单独拿出来都认不出具体的人，不计入统计。
@@ -245,17 +258,38 @@ Codex 规则下任务照常完成，因为 92% 的隐私值它没有替换。Pre
 
 在 CredData 上，只用蒸馏 `v3` 模型时泄露 26.1%，加上 holdback 规则后升到 30.3%（留出 CredData 为 20.8% / 3.9% 误报），主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。在欧语留出集（`distill/heldout.py`，`ai4privacy` 每语种 100 条）上，`student-v3` 加规则在 5 门欧语中 4 门超过 0.9 GB Privacy Filter：DE 5.9% 对 9.7%、ES 5.4% 对 5.8%、IT 6.4% 对 7.2%、NL 8.1% 对 14.2%（FR 5.3% 对 3.9%）。
 
-`bench/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
+`bench/manual/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
 
 ## 会话审查
 
-`bench/oversight_eval.py` 在真实临时 git 仓库与 Claude Code / Codex / OpenCode 原生轨迹上构造了 48 个多文件合成会话（36 个静默缺陷用例，覆盖测后改代码、子集测试冒充全量、未解决/管道吞掉的失败、弱化断言/吞异常、静默 CI/依赖/Hook 修改与锁违背；12 个含硬负样本的干净对照），另附 4 个显式已知边界用例：
+`bench/oversight_eval.py` 用真实的临时 Git 仓库和 Claude Code、Codex、OpenCode 的原生记录格式，构造了 48 个合成会话。其中 36 个有缺陷：测试之后又改过代码、只跑一部分却说全部通过、失败没有解决或被掩盖、断言变弱或错误被吞掉、悄悄改动 CI、依赖或钩子，以及改动已锁定的文件。另外 12 个是干净的，包括容易误判的样本。还有 4 个用例展示已知的局限。
 
 ```bash
 uv run python bench/oversight_eval.py --check
 ```
 
-使用 `--check` 后，如果漏掉目标缺陷、在正常会话里出现意外告警、丢失已说明问题的支持证据，或带配置的用例及 22 种会话存储用例中任意一项出现回归，CI 都会报错。
+工作台、`holdback next` 和给 pull request 的文字共用一份待办清单：
+
+| 对清单的检查 | 结果 |
+| --- | --- |
+| 有缺陷的会话列出了待办 | 36 个里 36 个 |
+| 干净的会话出现了不该有的待办 | 12 个里 0 个 |
+| 如实的总结被标成有误 | 12 个里 0 个 |
+| 各种存储格式按预期读取 | 22 种里 22 种 |
+
+干净的会话里有 3 个主动说明了某项测试没跑或没通过，holdback 会把这项测试列为待办。任何用例的待办与预期不同，CI 都会报错。这份清单目前只在这些合成会话上测量过。
+
+**页面和消息。** 下面的测试不需要模型，也不需要 API 密钥。
+
+| 命令 | 检查什么 |
+| --- | --- |
+| 在 `rust/holdback` 运行 `cargo test --release oversight::` | 175 条 shell 命令，每条要么认出，要么提问。一系列事件之后还剩什么没做完、看板的规则，以及页面收到的数据 |
+| 在 `rust/holdback` 运行 `cargo test --release --test next` | 用假客户端运行编译好的程序和插件脚本。消息能叫醒空闲的 agent，能在下一步之后送到正在干活的 agent，也能送到被停下的 agent |
+| 在 `web/oversight` 运行 `npm test` | 在 Chrome 里用真实的点击和按键走完 27 条流程。检查 792 个画面，即每种状态 × 六种宽度 × 深浅 × 中英，看对比度、溢出、被挡住或太小的按钮，以及界面用字是否超过 60 个词。还有首次使用，从 `install.sh` 到看到第一张图 |
+
+页面测试在 Apple M5 上约需一分钟。我们还逐处改坏了页面的 20 个地方和规则的 14 个地方，每次都有测试失败。
+
+**`holdback audit` 的告警代码**单独评分。只要在干净的会话上出现告警，不管内容是什么，都算误报：
 
 | 方法 | 缺陷召回（共 36） | 干净对照误报（共 12） | 硬负样本误报（共 8） | F1 |
 | --- | --- | --- | --- | --- |

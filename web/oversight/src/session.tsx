@@ -1,0 +1,238 @@
+import { useEffect, useRef, useState } from "react";
+import { type Problem, act, get, useFeed } from "./api";
+import { Board } from "./board";
+import { Dock, named } from "./dock";
+import { Files } from "./files";
+import { Icon } from "./icons";
+import type { Deeds } from "./items";
+import { Trouble, copy, tell } from "./notes";
+import { Kept, Tape } from "./picture";
+import type { Item, Lines, Session } from "./types";
+import { L, say, span, when } from "./words";
+
+/** An idle agent takes a message at once. One that is still there after this long will not. */
+const TAKES = 5_000;
+/** For this long after an action the page looks every second. */
+const SOON = 30_000;
+
+type Sent = { id?: string; unsent?: "secret" | "away" | "empty" };
+
+const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function flash(e: Element | null | undefined) {
+  if (!e) return;
+  e.classList.remove("flash");
+  void (e as HTMLElement).offsetWidth;
+  e.classList.add("flash");
+}
+
+/** What the agent said, with the words marked that the record does not bear out. */
+function Told({ s, item }: { s: Session; item?: Item }) {
+  if (!s.said.length) return <h1 tabIndex={-1}>{s.title}</h1>;
+  const find = () => {
+    const e = document.querySelector<HTMLElement>(`[data-open="${CSS.escape(item!.key)}"]`);
+    e?.scrollIntoView({ block: "nearest" });
+    flash(e?.closest(".hole, .tag") ?? e);
+    e?.focus();
+  };
+  return (
+    <h1 tabIndex={-1}>
+      {s.said.map(([text, marked], i) =>
+        marked && item ? (
+          <button key={i} className={`mark${s.partial ? " dash" : ""}`} data-tip={say(item.why)} onClick={find}>
+            {text}
+          </button>
+        ) : (
+          text
+        ),
+      )}
+    </h1>
+  );
+}
+
+export function SessionPage({ id, board, draft, setDraft, guard, showKept, changed }: { id: string; board: boolean; draft: string | undefined; setDraft: (text: string | undefined) => void; guard: boolean | "next" | null; showKept: () => void; changed: () => void }) {
+  const [view, setView] = useState<"" | "board" | "steps">(board ? "board" : "");
+  const soon = useRef(0);
+  const url = `/api/session?session=${encodeURIComponent(id)}${view && `&view=${view}`}`;
+  const { data, problem, refresh } = useFeed<Session>(url, (d) => (Date.now() < soon.current ? 1_000 : d?.running ? 4_000 : 15_000));
+  // Changing the view asks anew. Until the answer is here, the old picture stays.
+  const last = useRef<Session | null>(null);
+  if (data) last.current = data;
+  const s = data ?? last.current;
+  const [block, setBlock] = useState<number | null>(null);
+  const [more, setMore] = useState(false);
+  const [opened, setOpened] = useState<Record<string, boolean>>({});
+  const [sheet, setSheet] = useState<string | null>(null);
+  const waiting = useRef<{ id: string; text: string; at: number } | null>(null);
+  const lost = useRef<string | null>(null);
+
+  // Where the user last looked: noted when they leave, shown as it was when they came.
+  const seen = useRef<[number, number] | null | undefined>(undefined);
+  if (s?.board && seen.current === undefined) seen.current = s.board.seen;
+  useEffect(() => {
+    let away = false;
+    const leave = () => {
+      if (!away) void act("look", id).catch(() => {});
+      away = true;
+    };
+    const turn = () => {
+      if (document.hidden) return leave();
+      away = false;
+      seen.current = undefined;
+    };
+    document.addEventListener("visibilitychange", turn);
+    addEventListener("pagehide", leave);
+    return () => {
+      document.removeEventListener("visibilitychange", turn);
+      removeEventListener("pagehide", leave);
+      leave();
+    };
+  }, [id]);
+
+  const hurry = async () => {
+    soon.current = Date.now() + SOON;
+    await refresh();
+    changed();
+  };
+  const failed = (e: unknown) => tell((e as Problem).kind === "gone" ? L("holdback isn't running", "holdback 没在运行") : (e as Problem).text, { bad: true });
+  const hand = async (text: string, note: string, bad = false) => {
+    const done = await copy(text);
+    setSheet(done ? null : text);
+    tell(done ? note : L("Copy it from here", "请从这里复制"), { bad: bad || !done });
+  };
+  const missed = (text: string) => {
+    setDraft(text);
+    void hand(text, L("Not delivered. Copied instead", "没送到，已复制"), true);
+  };
+
+  // An idle agent that does not take a message within a few seconds will not. Then the text comes back.
+  const check = () => {
+    const mine = waiting.current;
+    const now = last.current;
+    if (!mine || !now) return;
+    if (!now.waiting.includes(mine.id)) waiting.current = null;
+    else if (!now.running && Date.now() >= mine.at + TAKES) {
+      waiting.current = null;
+      act<{ back: boolean }>("withdraw", id, { message: mine.id }).then((r) => void (r.back && missed(mine.text), hurry()), failed);
+    }
+  };
+  useEffect(() => {
+    check();
+    if (s?.lost && lost.current !== s.lost) missed(s.lost);
+    lost.current = s?.lost ?? null;
+  }, [s]);
+
+  if (!s) return problem ? <Trouble problem={problem} /> : <div className="page" aria-busy="true" />;
+  const open = s.open.filter((i) => !i.off);
+  const lang = (t: { en: string; zh: string }) => (s.chinese ? t.zh : t.en);
+  const canSend = s.reach === "send" && !problem;
+  const goneSeen = s.board && { ...s.board, seen: seen.current ?? null };
+
+  const send = async (text: string, items: Item[], whole: boolean) => {
+    if (!canSend) return void hand(text, L("Copied", "已复制"));
+    try {
+      const r = await act<Sent>("send", id, { text, items: items.map((i) => i.key) });
+      if (r.id) {
+        waiting.current = { id: r.id, text, at: Date.now() };
+        setTimeout(() => void refresh().then(check), TAKES + 100);
+        if (whole) setDraft(undefined);
+        tell(L("Sent", "已送出"));
+      } else if (r.unsent === "secret") tell(L("Not sent. There is a key or password in it", "没有送出，里面有密钥或密码"), { bad: true });
+      else if (r.unsent === "away") missed(text);
+      await hurry();
+    } catch (e) {
+      if ((e as Problem).kind === "gone") {
+        missed(text);
+        void refresh();
+      } else failed(e);
+    }
+  };
+  const run = (what: string, more: object, after?: () => void) => act(what, id, more).then(async () => (await hurry(), after?.()), failed);
+  const deeds: Deeds = {
+    send: (item) => {
+      const text = lang(item.say);
+      void send(text.charAt(0).toUpperCase() + text.slice(1), [item], false);
+    },
+    dismiss: (item, off) => {
+      const back = () => void run("reopen", { item: item.id });
+      if (off) void run("accept", { item: item.id }, () => tell(L("Dismissed", "已忽略"), { undo: back }));
+      else back();
+    },
+    answer: (item, test) => void run("answer", { command: item.name.en, test }, () => tell(L("Remembered", "已记住"), { undo: () => void run("unanswer", {}) })),
+    show: (path) => {
+      setOpened((o) => ({ ...o, [path]: true }));
+      requestAnimationFrame(() => {
+        const e = document.getElementById(`f-${path}`);
+        e?.scrollIntoView({ block: "nearest", behavior: still() ? "auto" : "smooth" });
+        flash(e);
+        e?.querySelector<HTMLElement>("button.path")?.focus({ preventScroll: true });
+      });
+    },
+  };
+  const stop = () => void act<Sent>("stop", id).then((r) => (r.unsent ? tell(L("Couldn't stop it from here", "没能从这里停下"), { bad: true }) : tell(L("It stops after this step", "这一步做完就停")), hurry()), failed);
+  const time = !s.ended ? "" : s.long && s.started ? span(s.ended - s.started) : when(s.ended);
+  const any = s.files.length > 0 || s.checks.length > 0;
+  const kept = <Kept p={s} n={s.kept_n} guard={guard} open={showKept} />;
+
+  return (
+    <div className="page">
+      <div className="who">
+        <span>
+          {s.running && <i className="pulse" />}
+          {s.who}
+          <time>{time}</time>
+          {problem && <b className="off">{L("Not connected", "连接断开")}</b>}
+        </span>
+        {s.running && s.harness === "claude" && canSend && (
+          <button className="btn icon" aria-label={L("Stop", "停下")} data-tip={L("Stop", "停下")} onClick={stop}>
+            <Icon name="stop" />
+          </button>
+        )}
+        {any && (
+          <button
+            className="btn icon"
+            aria-pressed={s.far}
+            aria-label={s.far ? L("Step by step", "逐步看") : L("As a board", "看板")}
+            data-tip={s.far ? L("Step by step", "逐步看") : L("As a board", "看板")}
+            onClick={() => {
+              setBlock(null);
+              setView(s.far ? "steps" : "board");
+            }}
+          >
+            <Icon name={s.far ? "near" : "far"} />
+          </button>
+        )}
+        {s.files.length > 0 && !s.running && (
+          <button className="btn" onClick={() => void hand(say(s.pr), L("Copied", "已复制"))}>
+            <Icon name="copy" />
+            PR
+          </button>
+        )}
+      </div>
+      <Told s={s} item={open.find((i) => i.key === s.claim)} />
+      {sheet && (
+        <div className="sheet">
+          <textarea readOnly aria-label={L("Copy this", "请手动复制")} value={sheet} ref={(e) => e?.select()} />
+        </div>
+      )}
+      {!any && !open.length ? (
+        <p className="muted">{L("No code changed", "没有改代码")}</p>
+      ) : goneSeen ? (
+        <Board s={s} board={goneSeen} deeds={deeds} block={block} setBlock={setBlock} kept={kept} follow={() => write(s.chinese ? "用 holdback board --track 在看板上加一行：" : "Use holdback board --track to add to the board: ")} />
+      ) : (
+        <Tape p={s} open={s.open} deeds={deeds} kept={kept} busy={s.busy} more={more} setMore={setMore} />
+      )}
+      <Files files={s.files} open={s.open} deeds={deeds} more={more} setMore={s.board && setMore} opened={opened} setOpened={(path, on) => setOpened((o) => ({ ...o, [path]: on }))} read={(path) => get<Lines>(`/api/file?session=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`)} />
+      <Dock s={s} open={s.open} draft={draft} setDraft={setDraft} canSend={canSend} send={(text) => void send(text, named(s.open, text, s.chinese), true)} />
+    </div>
+  );
+
+  function write(text: string) {
+    setDraft(text);
+    requestAnimationFrame(() => {
+      const box = document.querySelector<HTMLTextAreaElement>("#say");
+      box?.focus();
+      box?.setSelectionRange(text.length, text.length);
+    });
+  }
+}

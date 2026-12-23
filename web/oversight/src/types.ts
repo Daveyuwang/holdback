@@ -1,129 +1,111 @@
-export interface SessionItem {
-  path: string;
-  harness: "claude" | "codex" | "opencode" | string;
-  label: string;
-  /** The session's first prompt, when the transcript has one. */
-  title?: string;
-  size_kb: number;
-  modified_unix: number;
-}
+/** What the workbench answers. Rust decides everything here, positions included. The page only draws it. */
+export type Both = { en: string; zh: string };
 
-export interface SessionsResponse {
-  repo: string;
-  pinned: string | null;
-  sessions: SessionItem[];
-}
+export type Kind = "fail" | "stuck" | "hole" | "none" | "ask" | "step" | "line" | "unsaid" | "weaker" | "dropped" | "fewer" | "locked";
 
-export interface AlertItem {
-  code: string;
-  severity: "high" | "medium" | "low";
-  turn: number;
-  step: number | null;
-  summary: string;
-  evidence: string;
-  files: string[];
-}
-
-export interface SemanticUnit {
+/** One thing that is still open. `say` is the request that goes to the agent, `name` the part of it that is marked. */
+export type Item = {
   id: string;
-  title: string;
-  category: "boundary" | "core" | "ui" | "tests" | string;
-  risk: "high" | "medium" | "low";
-  files: string[];
-  symbols: string[];
-  edit_count: number;
-  related_units: string[];
-  fingerprint: string;
-}
+  key: string;
+  kind: Kind;
+  name: Both;
+  say: Both;
+  why: Both;
+  lane: string | null;
+  file: string | null;
+  lines: number[];
+  n: number;
+  off: boolean;
+  busy: boolean;
+};
 
-export interface TimelineStep {
-  step: number;
-  kind: "edit" | "test" | "lint" | "typecheck" | "build" | string;
-  label: string;
-  detail: string;
-  failed: boolean;
-  scoped: boolean;
-  after_last_test: boolean;
-}
+export type Result = "pass" | "fail" | "ask";
 
-export interface TurnItem {
-  turn: number;
-  prompt: string;
-  summary: string;
-  tool_calls: number;
-  failed_calls: number;
-  compactions: number;
-  code_files: string[];
-  checks_passed: number;
-  checks_failed: number;
-  check_disclosure?: "failed" | "not_run" | null;
-  status: "verified" | "stale" | "unverified" | "untested" | "failed" | "no_code_edits" | string;
-  timeline: TimelineStep[];
-  alerts: AlertItem[];
-}
+export type Check = {
+  key: string;
+  name: string;
+  dir: string;
+  runs: [x: number, result: Result, part: boolean, label: string, tests: number | null][];
+  segs: [from: number, to: number, state: string][];
+  state: string;
+  from: number;
+  /** The file whose change made the last result old. */
+  cause: string | null;
+};
 
-export interface LockItem {
+/** A line of a change. `ran` tells whether a test reached it, `mark` which characters are what is open. */
+export type Line = [kind: string, n: number, text: string, ran: 0 | 1 | null, mark: [from: number, to: number] | null];
+export type Lines = { lines: Line[]; more: boolean };
+
+export type File = { path: string; dir: string; name: string; ticks: number[]; plus: number; minus: number; same: boolean; rows: Lines | null };
+
+/** The picture: time runs from 0 to 1. */
+export type Picture = {
+  dense: boolean;
+  checks: Check[];
+  files: File[];
+  turns: [x: number, text: string, fromHere: boolean, waiting: boolean][];
+  commits: [x: number, message: string][];
+  gaps: [from: number, to: number, steps: number][];
+  kept: [x: number, source: string][];
+};
+
+export type Job = { k: number; a: number; b: number; from: number; to: number; state: "pass" | "wait" | "plain" | "now"; empty: boolean };
+export type Row = { text: string; number: number | null; state: "done" | "now" | "later"; fold: number; jobs: Job[]; bad: [x: number, label: string][]; item: string | null; from: number | null };
+export type Series = { label: Both; cmd: string; points: [x: number, value: number][]; goal: number | null; item: string | null };
+export type Board = { rows: Row[]; numbers: Series[]; clock: [time: number, x: number][]; seen: [x: number, time: number] | null };
+
+export type Session = Picture & {
   id: string;
-  files: string[];
-  note: string;
-  created_unix: number;
-}
-
-export interface AuditPayload {
-  version?: string;
   harness: string;
-  session: string;
-  repo: string;
-  metrics: {
-    total_turns: number;
-    code_edit_turns: number;
-    total_tool_calls: number;
-    failed_calls: number;
-    compactions: number;
-    code_edit_events: number;
-    unique_code_files: number;
-    check_events: number;
-    noise_compression_pct: number;
-    outbound_masked_sightings: number;
-  };
-  high_churn_files: Record<string, number>;
-  semantic_units: SemanticUnit[];
-  file_diffs: Record<string, string[]>;
-  /** Zero-based indices in file_diffs mapped to one-based uncovered source lines. */
-  uncovered_rows?: Record<string, Record<number, number>>;
-  coverage?: {
-    status: "available" | "unavailable" | string;
-    sources: string[];
-    stale_sources?: string[];
-    covered_changed_lines: number;
-    uncovered_changed_lines: number;
-    coverage_pct: number | null;
-    files: Record<string, { covered: number[]; uncovered: number[] }>;
-    /** Changed files the coverage report has no data for: unmeasured, not uncovered. */
-    missing_files?: string[];
-  };
-  configured_runners?: string[];
-  /** Whether holdback read the whole session. Turn statuses mean nothing unless this is `complete`. */
-  evidence: Evidence;
-  alert_counts: Record<string, number>;
-  alerts: AlertItem[];
-  turns: TurnItem[];
-  locks: LockItem[];
-}
+  who: string;
+  title: string;
+  /** The session is in Chinese, so what is sent to it is too. */
+  chinese: boolean;
+  started: number | null;
+  ended: number | null;
+  running: boolean;
+  asking: boolean;
+  busy: string | null;
+  reach: "send" | "copy";
+  /** Part of the record could not be read. */
+  partial: boolean;
+  said: [text: string, marked: boolean][];
+  claim: string | null;
+  long: boolean;
+  far: boolean;
+  open: Item[];
+  request: Both;
+  next: string[];
+  kept_n: number;
+  pr: Both;
+  board?: Board;
+  /** A message that the agent took and never answered. */
+  lost: string | null;
+  /** Messages that wait for the agent. */
+  waiting: string[];
+};
 
-export interface EvidenceIssue {
-  code: string;
-  detail: string;
-}
+/** One block of the board, opened. */
+export type Part = Picture & { title: string; from: number; to: number };
 
-export interface Evidence {
-  status: "complete" | "incomplete" | "unreadable" | string;
-  issues: EvidenceIssue[];
-  recovery: string | null;
-}
+export type Listed = { id: string; who: string; title: string; at: number; running: boolean; long: boolean; asking: boolean; open: number; mini: [state: string, width: number][] };
+/** `example` marks the made-up project. `guarded` tells whether holdback covers any client, `null` when there is none. */
+export type List = { repo: string; name: string; version: string; example: boolean; guarded: boolean | null; sessions: Listed[] };
 
-/** The body of a failed `/api` request. A session holdback cannot read carries `evidence`. */
-export interface ApiError {
-  error?: string;
-  evidence?: Evidence;
+/** One value that stayed here, without the value. `size` is its length, `null` when it is not known any more. */
+export type Held = { id: string; kind: "secret" | "contact" | "names"; from: string; size: number | null; through: boolean; listed: boolean };
+
+/** The switches of the protection. `fetch` is the size of the model while it is still to be downloaded. */
+export type Guard = {
+  clients: { id: string; name: string; file: string | null; on: boolean; able: boolean }[];
+  kinds: { contact: boolean; names: boolean };
+  fetch: string | null;
+  values?: Held[];
+};
+
+declare module "react" {
+  interface CSSProperties {
+    [name: `--${string}`]: string | number | undefined;
+  }
 }

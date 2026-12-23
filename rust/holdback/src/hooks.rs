@@ -627,7 +627,9 @@ pub(crate) mod tests {
     #[test]
     fn plugin_and_hook_support_the_same_withheld_outputs() {
         let plugin: Value = serde_json::from_str(include_str!("../../../plugins/claude-code/hooks/hooks.json")).unwrap();
-        let entries = plugin["hooks"]["PostToolUse"].as_array().unwrap();
+        // next.sh brings messages from the workbench and has no part in this.
+        let checks = |e: &&Value| e["hooks"][0]["command"].as_str().unwrap().contains("/hook.sh ");
+        let entries: Vec<&Value> = plugin["hooks"]["PostToolUse"].as_array().unwrap().iter().filter(checks).collect();
         assert_eq!(entries.len(), super::WITHHELD.lines().count());
         for line in super::WITHHELD.lines() {
             let (tool, template) = line.split_once('\t').unwrap();

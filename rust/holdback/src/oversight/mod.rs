@@ -1,9 +1,18 @@
 //! Inbound oversight subsystem: deterministic session auditing, semantic unit clustering,
 //! claim-to-evidence verification, and lock-and-steer regression guards.
+pub mod board;
+pub mod checks;
 pub mod config;
 pub mod coverage;
+pub mod desk;
+pub mod example;
 pub mod git;
+pub mod guard;
 pub mod ledger;
+pub mod mail;
+pub mod open;
+pub mod picture;
+pub mod scribe;
 pub mod steer;
 pub mod trace;
 pub mod watch;
@@ -46,12 +55,95 @@ pub fn load_session_and_repo(
     Ok((parsed, repo, cfg))
 }
 
+/// `holdback next`: what the newest session left open, as a request for its agent. With `--hook` and `--wait` it is
+/// the plugin's end of the line between the workbench and a session.
+pub fn next_cmd(args: &[String]) -> Result<()> {
+    let (mut session, mut repo, mut as_json) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--session" => session = Some(it.next().context("--session needs a path or an id")?.clone()).filter(|s| !s.is_empty()),
+            "--repo" => repo = Some(PathBuf::from(it.next().context("--repo needs a directory")?)),
+            "--json" => as_json = true,
+            "--hook" | "--wait" => {
+                let event: serde_json::Value = serde_json::from_reader(std::io::stdin()).context("standard input is not a hook event")?;
+                if a == "--wait" {
+                    std::process::exit(mail::wait(&crate::state_dir(), &event));
+                }
+                let hint = |session: &str, told: &str| desk::Desk::at(event["cwd"].as_str().map(PathBuf::from), None, None).hint(session, told);
+                if let Some(answer) = mail::answer(&crate::state_dir(), &event, &hint) {
+                    println!("{answer}");
+                }
+                return Ok(());
+            }
+            other => bail!("unknown next option {other:?} (use --session ID, --repo DIR, --json)"),
+        }
+    }
+    let next = desk::Desk::at(repo, None, None).with(session.as_deref())?.next()?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&next)?);
+    } else {
+        println!("{}", next["request"].as_str().filter(|r| !r.is_empty()).unwrap_or("Nothing is left open."));
+    }
+    Ok(())
+}
+
+/// `holdback board`: opens the board of the newest session, or adds a number to it.
+pub async fn board_cmd(args: &[String]) -> Result<()> {
+    let mut track = config::Track::default();
+    let (mut session, mut drop, mut list) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().cloned().with_context(|| format!("{a} needs {what}"));
+        match a.as_str() {
+            "--track" => track.label = value("a name for the number")?,
+            "--command" => track.command = value("part of the command that prints it")?,
+            "--pattern" => track.pattern = value("a regular expression with the number in its first group")?,
+            "--goal" => track.goal = Some(value("a number")?.parse().context("--goal needs a number")?),
+            "--untrack" => drop = Some(value("the name of the number")?),
+            "--list" => list = true,
+            "--session" => session = Some(value("a path or an id")?).filter(|s| !s.is_empty()),
+            other => bail!("unknown board option {other:?} (use --track NAME --command TEXT --pattern REGEX [--goal N], --untrack NAME, --list, --session ID)"),
+        }
+    }
+    let desk = desk::Desk::at(None, None, None);
+    if let Some(name) = drop {
+        return desk.track(&name, None);
+    }
+    if list {
+        for t in desk.tracked() {
+            println!("{}: {:?} in {:?}{}", t.label, t.pattern, t.command, t.goal.map_or(String::new(), |g| format!(", goal {g}")));
+        }
+        return Ok(());
+    }
+    if !track.label.is_empty() {
+        if track.command.is_empty() || track.pattern.is_empty() {
+            bail!("--track needs --command, a part of the command that prints the number, and --pattern, a regular expression with the number in its first group");
+        }
+        fancy_regex::Regex::new(&track.pattern).context("--pattern is not a valid regular expression")?;
+        let label = track.label.clone();
+        desk.track(&label, Some(track))?;
+        // So that whoever added it sees at once whether the pattern finds anything.
+        let found = desk.with(session.as_deref())?.values_of(&label).unwrap_or_default();
+        println!("{label}: {}", found.last().map_or_else(|| "on the board. The number appears after the next run of the command".to_string(), |last| format!("on the board. {} so far, the last one is {last}", if found.len() == 1 { "1 value".into() } else { format!("{} values", found.len()) })));
+        return Ok(());
+    }
+    let session = match session {
+        Some(s) => s,
+        None => desk.newest()?,
+    };
+    watch::watch_cmd(&["--background".into(), "--board".into(), "--session".into(), session]).await?;
+    println!("The board is open in the browser.");
+    Ok(())
+}
+
 pub fn audit_cmd(args: &[String]) -> Result<()> {
     let mut session: Option<PathBuf> = None;
     let mut repo_dir: Option<PathBuf> = None;
     let mut coverage_path: Option<PathBuf> = None;
     let mut as_json = false;
     let mut all_turns = false;
+    let mut strict = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -64,7 +156,8 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
             _ if a.starts_with("--coverage=") => coverage_path = Some(PathBuf::from(&a[11..])),
             "--json" => as_json = true,
             "--all-turns" => all_turns = true,
-            other => bail!("unknown audit option {other:?} (use --session PATH, --repo DIR, --coverage PATH, --json, --all-turns)"),
+            "--fail-on-issues" => strict = true,
+            other => bail!("unknown audit option {other:?} (use --session PATH, --repo DIR, --coverage PATH, --json, --all-turns, --fail-on-issues)"),
         }
     }
 
@@ -82,6 +175,7 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         }
     };
 
+    let desk = desk::Desk::at(repo_dir.clone(), Some(session_path.clone()), coverage_path.clone());
     let (parsed, repo, cfg) = match load_session_and_repo(&session_path, repo_dir, base_dir) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -97,7 +191,7 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
-        return Ok(());
+        return if strict { settled(&desk, &report) } else { Ok(()) };
     }
 
     println!(
@@ -201,7 +295,18 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
         }
     }
 
-    Ok(())
+    if strict { settled(&desk, &report) } else { Ok(()) }
+}
+
+/// Fails while the session has something open, by the same list that the workbench shows.
+fn settled(desk: &desk::Desk, report: &ledger::AuditReport) -> Result<()> {
+    if !report.evidence.is_complete() {
+        bail!("this session cannot be judged: its record is incomplete");
+    }
+    match desk.next()?["request"].as_str() {
+        None | Some("") => Ok(()),
+        Some(request) => bail!("still open: {request}"),
+    }
 }
 
 pub fn lock_cmd(args: &[String]) -> Result<()> {

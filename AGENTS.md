@@ -1,11 +1,10 @@
 # holdback agent guide
 
-holdback is a local privacy proxy and session review workbench for coding agents. The proxy redacts requests and
-restores values in replies. The workbench reads agent transcripts, Git changes and test evidence.
+holdback shows what a coding agent left open and keeps private data on the computer. The workbench reads agent
+transcripts, Git changes and test evidence. The proxy redacts requests and restores values in replies.
 
 ## Project rules
 
-- Until 1.0, the privacy proxy and workbench accept only fixes, hardening, measurement and documentation.
 - Keep milestone plans, internal review notes and outreach drafts in ignored local files.
 - Keep each commit message to one line and fewer than eight words. A one-word message such as `update` is fine.
 - Keep the English and Simplified Chinese READMEs in sync. Lead with what holdback does, a runnable first example
@@ -20,9 +19,14 @@ restores values in replies. The workbench reads agent transcripts, Git changes a
 
 | Path | Contents |
 | --- | --- |
-| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `audit`, `watch`, `lock`, `steer`, `hook`, `spans <json>` |
-| `rust/holdback/src/oversight/` | Inbound oversight engine (`trace.rs`, `git.rs`, `ledger.rs`, `steer.rs`, `watch.rs`, `config.rs`, `coverage.rs`): Claude Code, Codex and OpenCode transcript ingestion, `.holdback.toml` custom runners, LCOV/JSON/coverprofile diff-line coverage mapping, git ground-truth symbol clustering, Claim-to-Evidence Ledger (`A1`-`A7`), Lock-and-Steer state and localhost-only `axum` workbench server |
-| `web/oversight/` | Embedded React/TypeScript single-file UI (`dist/index.html`) served by `holdback watch` |
+| `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `next`, `board`, `demo`, `audit`, `watch`, `lock`, `steer`, `hook`, `spans <json>`. Without a command it opens the workbench |
+| `rust/holdback/src/oversight/` | Session review. `trace.rs` reads Claude Code, Codex and OpenCode transcripts, `checks.rs` recognizes the checks in a shell command, `git.rs` and `coverage.rs` read the repository, `config.rs` reads `.holdback.toml` |
+| `oversight/open.rs`, `board.rs`, `picture.rs` | What is still open, the steps of a long task, and the rows that the page draws. The page, `next`, `audit --fail-on-issues` and the PR text share the list from `open.rs` |
+| `oversight/desk.rs`, `mail.rs`, `watch.rs`, `guard.rs` | The sessions of a repository, messages on their way to an agent, the workbench server, and the values and switches on the page about private data |
+| `oversight/scribe.rs`, `example.rs` | Writes transcripts for tests and for the made-up project of `holdback demo` |
+| `oversight/ledger.rs`, `steer.rs` | The finding codes `A0` to `A7` of `holdback audit`, and locks |
+| `rust/holdback/tests/next.rs` | The built program and the plugin's scripts with a pretend client |
+| `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |
@@ -35,8 +39,9 @@ restores values in replies. The workbench reads agent transcripts, Git changes a
 | `install.sh`, `.github/workflows/release.yml` | The install script; the tag-triggered build, clean-machine check and draft release |
 | `rust/holdback/src/protocols.rs` | Anthropic Messages, OpenAI Chat Completions and Responses payload walking |
 | `rust/holdback/src/server.rs` | axum proxy, streaming rewrite, status page at `/_holdback` |
-| `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, `/holdback:status` |
-| `bench` | Python benchmark and real-agent checks; they call the `holdback` binary |
+| `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, carries messages from the workbench (`hooks/next.sh`), and adds `/holdback:status`, `/holdback:next` and `/holdback:board` |
+| `bench` | Python benchmarks and checks that need no provider key. They call the `holdback` binary |
+| `bench/manual` | Checks that call a model or need a signed-in client. Run them when the detector, a rule or a client changes |
 | `distill` | The distilled student's training data from pinned public sources, its training, and test sets beyond the benchmarks; see `distill/README.md` |
 
 The redaction rules exist only in Rust. The bench scripts get detector and rule output from `holdback spans`.
@@ -64,13 +69,19 @@ locally before a normal push.
 
 - **Fail closed.** If a request cannot be redacted, holdback does not send it.
 - **Original values stay in memory.** They never appear on the status page, in `holdback status`, in logs or
-  in error messages. Two exceptions: `holdback review` prints them in the user's terminal, and hook mode saves
-  the placeholder map to a file only the user can read, because its placeholders stay in the conversation. Beside
-  it, `sightings.log` records the shape of each new value and of the text around it, never the value. The
-  endpoints that handle real values answer only requests addressed to `127.0.0.1` or `localhost`.
+  in error messages. Three exceptions: `holdback review` prints them in the user's terminal, the workbench shows one
+  value while the user holds it down, and hook mode saves the placeholder map to a file only the user can read,
+  because its placeholders stay in the conversation. Beside it, `sightings.log` records the shape of each new value
+  and of the text around it, never the value. The endpoints that handle real values answer only requests addressed to
+  `127.0.0.1` or `localhost`.
 - **Hook mode fails closed before a tool runs.** If `holdback hook` cannot answer, the tool call is denied.
   Claude Code drops a replacement output that does not fit the tool's own format and sends the original, so
   withholding after the fact is not reliable.
+- **The workbench speaks only for the user.** It sends the text in the box when the user presses, and only to a session
+  of this repository. It never accepts a suggestion, approves a permission or answers a question by itself. When a
+  message does not arrive, the page says so.
+- **One list of what is open.** All judgement is in Rust, and the page only draws. What holdback cannot tell, it shows as
+  unknown or asks about.
 - **Stable placeholders.** A value keeps its placeholder for the life of the process, so resent history is
   byte-identical and prompt caching keeps working.
 - **Thinking blocks pass through untouched.** Providers sign them.
@@ -92,17 +103,18 @@ Run the checks that cover what changed.
 | `people()` or the crate lists in `bench/dev_eval.py` | They also decide the distilled model's training labels and the crates it leaves out: rebuild the data and look at the rows that changed |
 | `precision.rs` | `bench/detect_eval.py` (also `--seed 11`), `bench/public_eval.py` and `bench/dev_eval.py` (also `--held-out`), for the default detector and with `HOLDBACK_DETECTOR=privacy-filter` |
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
-| `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/check_proxy.py`, then `bench/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
+| `protocols.rs`, `server.rs` | `bench/check_harnesses.py`, `bench/manual/check_proxy.py`, then `bench/manual/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
-| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if UI changed, `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, and `uv run python bench/oversight_eval.py`. When the page looks different, retake `docs/oversight-demo.png` from the session `bench/oversight_demo.py` builds |
-| `hooks.rs`, the plugin's hooks | `bench/check_hooks.py` and `bench/real_eval.py`, on more than one model |
-| A rule that changes what hook mode saves | `bench/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
-| A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector. A new task family in `bench/families.py` needs the task tables rerun on every model |
+| `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if the page changed, then `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, `(cd web/oversight && npm test)` and `uv run python bench/oversight_eval.py --check`. `PAGE=dist/index.html npm test` tests a page that is not in the binary yet. When the page looks different, run `node record.mjs` in `web/oversight` |
+| `hooks.rs`, `hook.sh` | `bench/manual/check_hooks.py` and `bench/manual/real_eval.py`, on more than one model |
+| `mail.rs`, `next.sh` | `cargo test --release --test next`. After a change of the client's hook format, also try it in a real session |
+| A rule that changes what hook mode saves | `bench/manual/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
+| A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector, and a text that must stay as it is to `src/testdata/unchanged.json`. A new task family in `bench/families.py` needs the task tables rerun on every model |
 
 ```bash
 uv run python bench/detect_eval.py [--seed 11]
 uv run python bench/public_eval.py
-uv run python bench/task_eval.py --runs 1          # calls model APIs
+uv run python bench/manual/task_eval.py --runs 1          # calls model APIs
 ```
 
 `check_hooks.py` needs a logged-in `claude` command and starts what it needs.

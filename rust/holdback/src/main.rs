@@ -21,9 +21,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "holdback: local privacy proxy and oversight workbench for coding agents
+const USAGE: &str = "holdback: know what your coding agent missed, and keep private data on your computer
 
 usage:
+  holdback                                       open the workbench: what each agent session left open, and a reply
+  holdback next [--session ID] [--repo DIR] [--json]
+                                                 what the newest session left open, as a request for its agent
+  holdback board [--session ID]                  open a long session as a board
+  holdback board --track NAME --command TEXT --pattern REGEX [--goal N]
+                                                 follow a number on the board: the first group of REGEX in what each
+                                                 command with TEXT in it prints. --list shows them, --untrack NAME
+                                                 drops one
+  holdback demo [--port N] [--no-open]           the workbench on a made-up project, with an agent that only pretends
   holdback serve [--port N]                      start the proxy (default 127.0.0.1:8787); status page at /_holdback
   holdback run claude   [--upstream NAME] [args] start the proxy if needed, then Claude Code pointed at it
   holdback run codex    [--upstream NAME] [args] same for Codex, through a \"holdback\" model provider
@@ -48,10 +57,11 @@ usage:
                                                  drop saved entries that are retired, kept or restore in no session
                                                  (the default, or --retired), or unused for DAYS (--older-than)
   holdback reset [--port N] --force              clear all saved placeholders (breaks restore in older resumed sessions)
-  holdback audit [--session PATH] [--repo DIR] [--coverage PATH] [--json] [--all-turns]
-                                                 audit an agent session: semantic units, claim-to-evidence ledger, coverage, locks
-  holdback watch [--port N] [--session PATH] [--repo DIR] [--coverage PATH] [--no-open]
-                                                 open the session review workbench in a browser (default :8788)
+  holdback audit [--session PATH] [--repo DIR] [--coverage PATH] [--json] [--all-turns] [--fail-on-issues]
+                                                 audit an agent session: semantic units, claim-to-evidence ledger, coverage, locks;
+                                                 with --fail-on-issues exit with 1 while something is open
+  holdback watch [--port N] [--session PATH] [--repo DIR] [--coverage PATH] [--board] [--background] [--no-open]
+                                                 the same as the bare command, with options (default :8788)
   holdback lock [FILE...] [--id NAME] [--note TEXT] [--list] [--unlock ID] [--clear]
                                                  lock verified files/units and detect post-lock agent regressions
   holdback steer [--session PATH] [--repo DIR] [--coverage PATH] [--reject TEXT]...
@@ -336,6 +346,10 @@ fn status_lines(st: &Value, port: u16) -> (Vec<String>, Vec<String>) {
         facts.push(reason.to_string());
     }
     facts.push(format!("{} private values kept locally; replaced: {}", st["distinct_values"], st["replaced_by_type"]));
+    let through: Vec<&str> = st["kinds_let_through"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !through.is_empty() {
+        facts.push(format!("let through as you set it: {}", through.join(", ")));
+    }
     let rows = st["unredacted"].as_array().cloned().unwrap_or_default();
     for (outcome, label) in [("refused", "refused"), ("failed", "could not redact"), ("forwarded", "forwarded as is")] {
         let items: Vec<String> = rows
@@ -389,9 +403,14 @@ async fn review(port: u16, masked: bool) -> Result<()> {
     Ok(())
 }
 
+/// Where the proxy runs when a command names no port.
+fn proxy_port() -> u16 {
+    std::env::var("HOLDBACK_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787)
+}
+
 /// Pull our own options (--port, --upstream) out of the arguments; the rest belongs to the agent.
 fn take_options(args: &[String]) -> (u16, Option<String>, Vec<String>) {
-    let mut port: u16 = std::env::var("HOLDBACK_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787);
+    let mut port = proxy_port();
     let (mut upstream, mut rest) = (None, vec![]);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -656,6 +675,11 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // After `run` and the name of an agent, the question is for that agent.
+    if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
         Some("serve") => serve(take_options(&args[1..]).0, args[1..].iter().any(|a| a == "--startup-log")).await,
         Some("run") if args.len() >= 2 => std::process::exit(run(&args[1], &args[2..]).await?),
@@ -682,11 +706,16 @@ async fn main() -> Result<()> {
         Some(list @ ("keep" | "replace")) => correct(list, &args[1..]),
         Some("prune") => prune_cmd(&args[1..]).await,
         Some("reset") => reset_cmd(&args[1..]).await,
+        Some("next") => oversight::next_cmd(&args[1..]),
+        Some("board") => oversight::board_cmd(&args[1..]).await,
+        Some("demo") => oversight::watch::demo_cmd(&args[1..]).await,
         Some("audit") => oversight::audit_cmd(&args[1..]),
         Some("watch") => oversight::watch::watch_cmd(&args[1..]).await,
         Some("lock") => oversight::lock_cmd(&args[1..]),
         Some("steer") => oversight::steer_cmd(&args[1..]),
         Some("spans") if args.len() == 2 => spans(&args[1]).await,
+        // Typed in a terminal, the bare command opens the page.
+        None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => oversight::watch::watch_cmd(&[]).await,
         _ => {
             println!("{USAGE}");
             Ok(())
@@ -809,8 +838,10 @@ mod tests {
         let config: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let events = config["hooks"].as_object().unwrap();
         assert!(events.contains_key("PreToolUse") && events.contains_key("PostToolUse"));
+        // next.sh brings messages from the workbench and answers for nothing.
+        let answers = |hook: &&Value| !hook["command"].as_str().unwrap().contains("/next.sh");
         for (event, groups) in events {
-            for hook in groups.as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()) {
+            for hook in groups.as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()).filter(answers) {
                 let timeout = Duration::from_secs(hook["timeout"].as_u64().unwrap());
                 assert!(hook_deadline(event) + Duration::from_secs(5) <= timeout, "{event}: {:?} against {timeout:?}", hook_deadline(event));
             }
@@ -909,6 +940,9 @@ mod tests {
         assert_eq!(facts[0], format!("holdback {} on port 18787 with the distilled detector", setup::VERSION));
         assert_eq!(facts.last().unwrap(), "traffic: 3 requests redacted and sent, 2 hook events answered since the proxy started");
         assert!(hints.is_empty(), "{hints:?}");
+        let mut some = st(setup::VERSION, Value::Null);
+        some["kinds_let_through"] = json!(["private_person"]);
+        assert_eq!(status_lines(&some, 18787).0[2], "let through as you set it: private_person");
         let (facts, hints) = status_lines(&st(setup::VERSION, json!({"redacted_requests": 0, "hook_events": 0})), 18787);
         assert_eq!(facts.last().unwrap(), "traffic: no request or hook event since the proxy started");
         assert!(hints[0].contains("protects only the clients that send their requests to it") && hints[0].contains("holdback doctor"), "{hints:?}");

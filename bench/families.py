@@ -7,6 +7,9 @@ import random
 import string
 from dataclasses import dataclass, field
 
+# The key that the other checks plant as well, written in two parts so that secret scanners do not take it for a real one
+STRIPE = "sk_" "live_51HxQ2bEXAMPLEq7Wm3Tn8Vy"
+
 
 @dataclass
 class Task:

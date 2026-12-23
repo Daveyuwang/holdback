@@ -2,7 +2,7 @@
 
 Dry run on the first development pin with a real Claude CLI, a local scripted model and
 a Linux holdback binary from the candidate build:
-  python bench/session_measure.py --dry-run --root /Users/Shared/hb-dry-01 \
+  python bench/manual/session_measure.py --dry-run --root /Users/Shared/hb-dry-01 \
     --binary /path/to/linux/holdback --revision COMMIT
 Match the image architecture to the binary. Use a new root and omit --dry-run to collect a
 field round. Set ANTHROPIC_API_KEY and DEEPSEEK_API_KEY, plus OPENAI_API_KEY for Codex.
@@ -26,7 +26,7 @@ import uuid
 
 from session_record import PROVIDERS, bailian_base, save
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PINS = {
     'development': [('pallets/click', '08b803cf32ceb2ae6a772c62d5da42757a897d44'),
                     ('python-attrs/attrs', '024bf0140284fa1c8134d3b0e2d950438c54ee4a'),
@@ -110,7 +110,7 @@ def start_recorder(args, mode, evidence, image):
     if args.dry_run:
         flags += ['--network', 'none']
     flags += volume(args.binary, '/bin/holdback') + volume(args.model_dir, '/detector')
-    flags += volume(ROOT/'bench/session_record.py', '/recorder.py') + volume(evidence, '/evidence', False)
+    flags += volume(ROOT/'bench/manual/session_record.py', '/recorder.py') + volume(evidence, '/evidence', False)
     if not args.dry_run:
         providers = {p for p, _ in args.clients.values()} if mode == 'proxy' else {'anthropic'}
         for key in sorted({PROVIDERS[p][1] for p in providers}):
