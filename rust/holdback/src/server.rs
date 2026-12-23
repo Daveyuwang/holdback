@@ -384,11 +384,12 @@ fn counts<'a>(items: impl Iterator<Item = (&'a str, usize)>) -> String {
 /// The status page shows the status without the secret, because a browser cannot send it.
 async fn page(State(st): State<Arc<AppState>>) -> Html<String> {
     Html(format!(
-        r#"<!doctype html><meta charset="utf-8"><title>Holdback</title>
-<style>body{{font:14px -apple-system,system-ui,sans-serif;margin:32px;color:#222;background:#fff}}
-code{{font:13px ui-monospace,SFMono-Regular,Menlo,monospace}}@media(prefers-color-scheme:dark){{body{{background:#161616;color:#ddd}}}}</style>
-<h1>Holdback</h1><p>holdback {} is running on this machine with the {} detector.</p>
-<p>Original values are never shown here. Run <code>holdback status</code> for what it has replaced and the requests it did not redact: those counts need the secret of this holdback serve, which only you can read.</p>"#,
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>holdback</title>
+<style>:root{{color-scheme:light dark}}body{{max-width:36em;margin:16vh auto;padding:0 24px;font:16px/1.6 -apple-system,system-ui,sans-serif;color:light-dark(#3d434c,#c4c9d1);background:light-dark(#fff,#0f1114)}}
+h1{{margin:0 0 24px;line-height:0}}svg{{height:34px}}svg path:first-child{{fill:light-dark(#101216,#f3f5f7)}}code{{font:.88em ui-monospace,SFMono-Regular,Menlo,monospace}}</style>
+<h1>{}</h1><p>holdback {} is running on this computer with the {} detector.</p>
+<p>Original values are never shown here. Run <code>holdback status</code> for what it has replaced and the requests it did not redact: those counts need the token of this holdback serve, which only you can read.</p></html>"#,
+        include_str!("../../../docs/logo.svg"),
         crate::setup::VERSION,
         st.detector
     ))

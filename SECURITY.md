@@ -20,15 +20,15 @@ value that holdback detected but that still reached the provider, a web page or 
 reading a value through holdback, or content the agent reads making holdback restore a value where it should not.
 
 For a missed detection or a wrong replacement, open a [regular issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
-with a made-up example. The user guide describes [detector limits](docs/usage.md#limits) and
-[which channels Claude Code hooks cover](docs/usage.md#hook-mode-for-the-desktop-app).
+with a made-up example. The user guide describes [detector limits](docs/en/limits.md#what-the-detector-misses) and
+[which channels Claude Code hooks cover](docs/en/claude-code.md#what-hook-mode-does-not-cover).
 
 ## Threat model
 
 This model describes holdback 0.7.0 and later. For each party that could try to get at your values, it gives
 holdback's guarantees, the test or check that shows each one, and the limits. The Rust tests run with
 `cargo test --release` in `rust/holdback`, and each script under `bench/` says in its docstring what it needs.
-The [user guide](docs/usage.md#supported-platforms-and-clients) lists the supported clients and protocols.
+The [user guide](docs/en/clients.md) lists the supported clients and protocols.
 
 ### What holdback protects
 
@@ -55,17 +55,17 @@ The provider receives everything your client sends through holdback.
 
 Limits:
 
-- holdback protects only the values it detects. The [limits](docs/usage.md#limits) give the share of values that
+- holdback protects only the values it detects. The [limits](docs/en/limits.md#what-the-detector-misses) give the share of values that
   the detector misses on public data, and a missed value reaches the provider.
 - The provider sees what holdback keeps on purpose (hosts, ports, paths, dates, versions, commit hashes and the
-  other kinds under [Behavior](docs/usage.md#behavior)), the text around each placeholder, and the kind of value
+  other kinds under [What is replaced](docs/en/privacy.md#what-is-replaced)), the text around each placeholder, and the kind of value
   that each placeholder stands for.
-- Protocol settings and identifiers outside tool arguments can reach the provider unchanged. The [user guide](docs/usage.md#limits)
+- Protocol settings and identifiers outside tool arguments can reach the provider unchanged. The [user guide](docs/en/limits.md#what-still-leaves-your-computer)
   lists the top-level fields and gives examples of nested fields.
 - Hook mode covers less than the proxy. The system prompt, your instruction files, what you type and the output of
   a failed tool call are sent as they are, and Claude Code can send a typed prompt in a background request before
   the hook blocks the main prompt. A missing executable or an unanswered prompt check can also let the main prompt
-  through unchecked. [Hook mode](docs/usage.md#hook-mode-for-the-desktop-app) lists each gap.
+  through unchecked. [Hook mode](docs/en/claude-code.md#what-hook-mode-does-not-cover) lists each gap.
 - The proxy forwards query strings and forwarded header values as supplied. Images, PDFs, encoded binary data
   and Anthropic image or document source URLs also pass through, as do OpenAI `image_url` fields outside tool arguments.
   Tool definitions are left as supplied except for their descriptions. Signed thinking blocks pass through unchanged.

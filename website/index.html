@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>holdback</title>
+<meta name="description" content="See what a coding agent left open, send it back with one key, and keep private data on your computer.">
+<link rel="canonical" href="{{ site }}/en/">
+<script>
+let lang = null;
+try { lang = localStorage.getItem("holdback-docs-lang"); } catch {}
+location.replace((lang ?? (navigator.language.startsWith("zh") ? "zh" : "en")) + "/" + location.hash);
+</script>
+<noscript><meta http-equiv="refresh" content="0;url=en/"></noscript>
+<p><a href="en/">English</a> <a href="zh/">简体中文</a></p>
+</html>

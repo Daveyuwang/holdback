@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.3
+
+holdback has a [documentation site](https://daveyuwang.github.io/holdback/) in English and Chinese.
+
+- **Try it before you install it.** The start page holds a [working example](https://daveyuwang.github.io/holdback/demo/):
+  the real page with a made-up project. Press Enter, and a pretend agent works through everything yellow.
+- **One page for each subject.** The guide replaces a single long file. It has a search, a dark theme and a list of
+  what works with which client. Every page is also there as Markdown for your agent, listed in
+  [llms.txt](https://daveyuwang.github.io/holdback/llms.txt).
+- **The guide says what the program does.** A test compares the commands, flags and variables in the guide with those
+  of the program, and a link that leads nowhere stops the build of the site.
+- **Help is closer.** The menu beside the lock links to the documentation, and `holdback --help` ends with its address.
+  The status page of the proxy has the new logo.
+- **Fix.** While the workbench was open, its `git diff` could hold the lock of the index for an instant, and a
+  `git add` or `git commit` of an agent failed at that moment. holdback no longer writes the index.
+- **Fix.** When the agent took your message just as the page asked for news, the box could show the agent's earlier
+  suggestion for an instant.
+
 ## 1.1.2
 
 The page now shows what just changed. Nothing moves for longer than 0.3 seconds, what stayed the same keeps still, and
@@ -36,7 +54,7 @@ The workbench is faster and quieter, and holdback has a new logo. [Measured befo
 ## 1.1.0
 
 holdback now opens with what your coding agent left open and sends it back to the agent. The proxy and its
-placeholders work as before, and the [1.x stability commitments](docs/usage.md#stability-in-1x) still hold. Update
+placeholders work as before, and the [1.x stability commitments](docs/en/stability.md) still hold. Update
 the Claude Code plugin together with the program. From now on both have the same version number. The install script
 restarts a background proxy. After a Homebrew upgrade, `holdback doctor` tells you whether to restart it yourself.
 
@@ -44,14 +62,14 @@ restarts a background proxy. After a Homebrew upgrade, `holdback doctor` tells y
   agent said above a picture of what it ran and changed. Yellow marks what is still open, such as a failed test that
   never ran again, code changed after the last test, a changed line that no test reached, or a CI change that the
   agent did not mention. It has a light and a dark theme, in English and Chinese. `holdback demo` opens a made-up
-  project with an agent that only pretends. [Session review](docs/usage.md#session-review)
+  project with an agent that only pretends. [Session review](docs/en/review.md)
 - **Send the rest back.** The page writes a request for everything open, and Enter hands it to the same Claude Code or
   Codex session. An idle Claude Code agent starts at once. A working one reads it after its current step and can be
   stopped from the page. Tab adds the next step that the agent suggested. For other sessions the page copies the text.
-  Claude Code needs plugin 1.1.0. [Send the rest back](docs/usage.md#send-the-rest-back)
+  Claude Code needs plugin 1.1.0. [Send the rest back](docs/en/send.md)
 - **Boards for long tasks.** A long session opens as a board with a row for each step of the agent's plan, the number
   of tests over time and a mark where you last looked. `holdback board --track` follows a number that a command
-  prints. [Follow a long task](docs/usage.md#follow-a-long-task)
+  prints. [Follow a long task](docs/en/long-tasks.md)
 - **In the terminal.** `holdback next` prints what is open as a request, and `/holdback:next` hands it to the agent in
   Claude Code. The plugin says in one line when a turn leaves something open. `holdback audit --fail-on-issues` exits
   with 1 while something is open. **PR** copies a table for a pull request. `--help` after any command now prints the
@@ -81,7 +99,7 @@ restarts a background proxy. After a Homebrew upgrade, `holdback doctor` tells y
 
 ## 1.0.0
 
-The [1.x stability commitments](docs/usage.md#stability-in-1x) cover privacy commands, proxy routes,
+The [1.x stability commitments](docs/en/stability.md) cover privacy commands, proxy routes,
 placeholder syntax and saved formats. Tests check upgrades from 0.6.1 and 0.7.0, including recovery from a
 failed save. Session review remains a preview.
 
@@ -96,7 +114,7 @@ failed save. Session review remains a preview.
   explains what failed and where to look for the cause.
 - **Setup and undo.** `holdback doctor` reports model, proxy, client and traffic readiness with the next step.
   `holdback run codex` stops if the upstream key is missing. Undo preserves Codex comments, an explicit OpenAI
-  selection and custom provider settings. Each backup gets a unique name. [Setup guide](docs/usage.md#check-the-setup)
+  selection and custom provider settings. Each backup gets a unique name. [Setup guide](docs/en/quickstart.md#check-the-setup)
 - **Session review.** The workbench groups related findings and links them to diffs, test runs and coverage.
   It shows when the agent acknowledged a failed or missing test and keeps the check open. An incomplete session
   raises `A0_INCOMPLETE_EVIDENCE`, and an outdated report no longer presents a current verdict.
@@ -147,7 +165,7 @@ including one that hook mode started on its own, and how to restart it.
   Inside tool arguments every string is now redacted, except binary media.
 - **Tools that pass their input to a model, in hook mode:** Hook mode put real values back into the input of every
   tool, so a subagent's prompt, a web search or a scheduled prompt could carry values to the provider that the
-  session held only as placeholders. These tools, listed in the [user guide](docs/usage.md#hook-mode-for-the-desktop-app),
+  session held only as placeholders. These tools, listed in the [user guide](docs/en/claude-code.md#tools-in-hook-mode),
   now receive the placeholders, and a subagent's own file and command tools still get the real values.
 - **Tool output under `signature`, `encrypted_content` and `file_data`, in hook mode:** These keys were skipped as if
   they held signed or binary data, so text under them, such as an email signature, reached the model. It is now

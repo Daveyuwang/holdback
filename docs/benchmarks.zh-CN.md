@@ -102,7 +102,7 @@ python3 bench/check_opencode.py --model "$MODEL"
 
 开发文本里也有真人的信息。`bench/dev_eval.py --authors` 统计 `bench/manual/real_eval.py` 用到的九个 crate 的 `authors` 列表里有多少维护者信息被替换：14 个名字 holdback 替换了 12 个，12 个邮箱全部替换；换成 Privacy Filter 是 8 个名字和 11 个邮箱。两者都没替换的是一个单独的名（没有姓）和一个单词的用户名。其中四位维护者的信息也出现在蒸馏模型的训练文本里，来自他们维护的其他 crate；其余的它同样替换了。
 
-**放行姓名。** 这些误替换大多是姓名，可以在[工作台](usage.zh-CN.md#查看留在本机的数据)里放行。用下面的选项测量放行后的效果：
+**放行姓名。** 这些误替换大多是姓名，可以在[工作台](zh/privacy.md#放行一部分)里放行。用下面的选项测量放行后的效果：
 
 ```bash
 uv run python bench/dev_eval.py --held-out --let-through private_person,private_address,private_url,private_date

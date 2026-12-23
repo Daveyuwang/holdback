@@ -146,7 +146,7 @@ On developer text that does name real people, `bench/dev_eval.py --authors` coun
 names and 11 emails with the Privacy Filter. Both keep a lone first name and a one-word handle. Four of these
 maintainers also appear in the distilled model's training text, from their other crates; it replaces the others too.
 
-**Letting names through.** Names cause most of these false replacements, and [the workbench](usage.md#see-what-stayed-on-your-computer)
+**Letting names through.** Names cause most of these false replacements, and [the workbench](en/privacy.md#let-something-through)
 can let them through. This option measures it:
 
 ```bash

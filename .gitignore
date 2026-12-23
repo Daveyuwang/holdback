@@ -8,6 +8,8 @@ rust/**/target/
 node_modules/
 distill/data/
 distill/runs/
+website/dist/
+website/.demo/
 
 # Local planning, review notes, and outreach drafts
 /docs/plan.md

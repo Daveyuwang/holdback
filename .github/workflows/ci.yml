@@ -1,5 +1,6 @@
 # Linux build, lint, and the tests of both detectors, including their parity with ONNX Runtime and PyTorch. macOS is
-# checked locally before each push. The audit job checks the Rust and npm dependencies.
+# checked locally before each push. The audit job checks the Rust and npm dependencies. The docs job builds the
+# documentation site, and `main` publishes it.
 name: ci
 on:
   push:
@@ -84,6 +85,45 @@ jobs:
         run: |
           npm run build
           git diff --exit-code --stat -- dist/index.html
+
+  # The start page of the site plays what the program of this commit answers, so the site needs the program.
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: cargo build --release --locked
+        working-directory: rust/holdback
+      - run: uv run website/build.py
+      - name: Read the site as a visitor does
+        run: node --test website/site.test.mjs
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: website/dist
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: docs
+    runs-on: ubuntu-latest
+    concurrency: pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.site.outputs.page_url }}
+    steps:
+      - id: site
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # Known advisories in the Rust and npm dependencies, and the licenses and sources that rust/holdback/deny.toml
   # allows. Each check runs even when an earlier one fails.

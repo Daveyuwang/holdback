@@ -1,0 +1,32 @@
+{% extends "frame.html" %}
+{% block title %}{{ title }} | holdback{% endblock %}
+{% block about %}{{ page.lead or title }}{% endblock %}
+{% block body %}
+    <article{% if not page.translated %} lang="en"{% endif %}>
+      <h1>{{ title }}</h1>
+      {% if intro %}<p>{{ intro|safe }}</p>{% endif %}
+
+      {% if page.heads|length > 2 %}
+      <details class="contents">
+        <summary>{{ tr("On this page", "本页内容") }}{{ icon("right") }}</summary>
+        {% for h in page.heads if h.level == 2 %}<a href="#{{ h.id }}">{{ h.label }}</a>{% endfor %}
+      </details>
+      {% endif %}
+      {{ page.html|safe }}
+      <footer>
+        <nav class="pager" aria-label="{{ tr('Next pages', '前后页') }}">
+          {% if around[0] %}<a href="{{ to(around[0][0]) }}">{{ icon("left") }}<span>{{ around[0][1] }}</span></a>{% endif %}
+          {% if around[1] %}<a class="next" href="{{ to(around[1][0]) }}"><span>{{ around[1][1] }}</span>{{ icon("right") }}</a>{% endif %}
+        </nav>
+        <p class="source"><a href="{{ repo }}/edit/main/{{ file }}">{{ tr("Edit this page", "修改本页") }}</a><button id="markdown" data-from="../{{ slug }}.md">{{ tr("Copy as Markdown", "复制为 Markdown") }}</button></p>
+      </footer>
+    </article>
+    <aside>
+      {% if page.heads|length > 1 %}
+      <nav class="toc" aria-label="{{ tr('On this page', '本页内容') }}">
+        <h2>{{ tr("On this page", "本页内容") }}</h2>
+        {% for h in page.heads if h.level == 2 %}<a href="#{{ h.id }}">{{ h.label }}</a>{% endfor %}
+      </nav>
+      {% endif %}
+    </aside>
+{% endblock %}

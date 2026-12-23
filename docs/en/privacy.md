@@ -1,0 +1,39 @@
+# Keep data private
+
+A small model on your computer finds names, emails, keys and other private values in what an agent sends. holdback puts a placeholder such as `[PRIVATE_EMAIL_2]` in place of each value and restores it in the replies, so a file that the agent writes holds the real address.
+
+## Proxy or hook mode
+
+| | Proxy | Hook mode |
+| --- | --- | --- |
+| Works with | Claude Code in a terminal, Codex and DeepSeek Harness with an API key, OpenCode, and any client with a base URL | Claude Code, in the desktop app and in a terminal |
+| Replaces values in | The whole request: instructions, your words and tool output | The output of tools that succeed |
+| Leaves alone | Images, PDFs and [a few fields](limits.md#what-still-leaves-your-computer) | Also what you type, your instruction files and the output of failed tools |
+| Switch it on | `holdback init`, or `holdback run` for one session | `holdback init --harness claude` |
+
+Use the proxy where you can. It covers more. [Set up your client](clients.md)
+
+## What is replaced
+
+- **Replaced:** names, emails, phone numbers, addresses, account and card numbers, dates of birth, passwords, API keys and tokens, and the user name in file paths and `ls -l` listings. In a URL or connection string, holdback replaces only the password, token or key.
+- **Kept by default.** Hosts, ports, paths, dates, versions, package names, UUIDs, commit hashes, private IP addresses, cloud regions, ticket and order numbers, counts and process IDs usually stay visible so agents can use them.
+- **Credentials.** A field such as `password` or `api_key` can make even a short string or a UUID sensitive in configuration text and tool arguments. A lookup such as `os.getenv("DB_PASSWORD")` can stay visible while a literal fallback is hidden. For `curl --user`, holdback targets the password after the first colon.
+- **Repeated values.** If a later message repeats a known secret in the same session, holdback can reuse its full placeholder even when the detector sees only fragments. This can also hide an unrelated word spelled exactly like a password, such as a directory name. Check replacements locally with `holdback review --masked`.
+
+## See what stayed
+
+The lock icon lists the values that holdback kept from the model in this session, each with its placeholder and the file or command it came from. Press and hold a value to look at it. The switch beside it lets the agent see the value from now on, like `holdback keep`.
+
+`holdback status` prints the totals. [Correct a replacement](correct.md)
+
+## Let something through
+
+The switches on the same page turn protection on or off for each client, from its next session. Two more decide which kinds stay: email addresses and phone numbers, and names, addresses, private links and dates. Both are on by default. Passwords, keys and account numbers always stay. `holdback status` and `holdback doctor` name every kind that you let through.
+
+## What happens to a request
+
+- **Fail closed:** if holdback cannot redact a request, it does not send it. It refuses every other request that it does not redact, except the few under [Proxy routes](proxy.md) that carry no content.
+- **One system line** tells the model that placeholders stand for real values and must be used as written. Some models still drop the brackets (`PRIVATE_PERSON_1`); holdback restores that form too.
+- **Prompt caching.** In one conversation, an upstream can receive the same bytes again for earlier turns, the system prompt and tool descriptions. If the first send missed a value, that cached text can still contain it after a later turn recognizes it. Switching upstream starts a fresh redaction for that destination. A keep/replace edit clears the cached prefixes. A value keeps its placeholder while the proxy runs.
+- **Structured tool arguments.** The proxy checks data keys and values. If redaction would merge argument keys or the input has duplicate keys, the request is refused. On a reply, colliding keys keep the model's spellings where this preserves all members. If any arguments cannot be preserved, the client receives HTTP 502 for the whole nonstreaming reply, or the stream ends with an error. Streamed tool arguments are checked in full before delivery. Pending arguments share a 32 MiB limit per response stream. Exceeding it ends the stream with an error. Ordinary reply text can stream while arguments are pending.
+- **Thinking blocks** pass through untouched, because providers sign them.

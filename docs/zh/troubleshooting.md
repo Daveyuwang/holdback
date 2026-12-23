@@ -1,0 +1,54 @@
+# 排查问题
+
+先运行 `holdback doctor`，它的最后一行会给出下一步。
+
+## doctor 检查什么
+
+端口在监听，不等于请求受到保护，所以 doctor 分开报告四件事：
+
+| 行 | 含义 |
+| --- | --- |
+| model ready | 固定版本的检测模型已缓存，且每个文件的 SHA-256 都对得上。doctor 不会下载模型。 |
+| proxy listening | 端口上是本版本的 holdback。若是其他版本，或端口被别的程序占用，doctor 会指明。 |
+| client configured | 哪些客户端把请求发给代理，哪些用钩子模式，哪些保留了自己的网关。 |
+| traffic observed | 代理启动以来已脱敏并发往上游的请求数，以及已回答的钩子事件数。 |
+
+doctor 最后给出一条 `next:`。加 `--json` 时，stdout 仍是可解析的 JSON，并在原有字段之外增加 `state`、`next`、`readiness` 和 `limits`。需要修复时退出码为 1，stderr 也会给出下一步。
+
+## doctor 的结果
+
+| `state` | 情况 | 下一步 |
+| --- | --- | --- |
+| `ready` | 代理在运行且已有流量，或已配置的客户端不需要代理 | `holdback status` 查看替换了什么 |
+| `port_in_use` | 端口被别的程序占用 | doctor 给出查找该程序的 `lsof` 命令，以及可用于 `holdback serve --port` 和 `holdback init --port` 的空闲端口 |
+| `stale_binary` | 正在运行的代理与当前可执行文件版本不同 | `holdback service install --port <port>` 用当前版本重启服务 |
+| `missing_model` | 有客户端需要代理，但检测模型尚未缓存 | `holdback serve --port <port>` 会下载一次（约 115 MB），`HF_ENDPOINT` 可指定镜像 |
+| `missing_key` | Codex 已接入代理，但没有 API key | 设置 key，或执行 `holdback init --undo --harness codex`。用 ChatGPT 登录时，`holdback watch` 可以事后审查会话，但不保护任何请求 |
+| `proxy_down` | 客户端已接入代理，但没有代理应答 | `holdback service install` 或 `holdback serve` |
+| `custom_gateway` | 客户端保留了自己的网关地址 | `HOLDBACK_UPSTREAMS="gateway=<URL>" holdback service install --port <port>`，再把客户端指向 `http://127.0.0.1:<port>/gateway` |
+| `needs_fix` | 其他检查未通过 | 按该检查给出的修法处理 |
+| `not_configured` | 没有配置任何客户端 | `holdback init` |
+
+`holdback status` 第一行给出代理的版本、端口和检测模型，最后一行给出启动以来的流量。`holdback serve` 会在加载模型前检查端口，端口被占用时立即失败，并给出同样的建议。
+
+## 消息没有送到 agent
+
+- 页面会把文字复制下来，并留在输入框里，不会丢失。
+- 插件要 1.1.0 或更新的版本。[更新插件](install.md#更新)，并重启会话。
+- OpenCode、已关闭的会话和没装插件的会话，靠剪贴板带走文字。[你的话会送到哪里](send.md#你的话会送到哪里)
+
+## 页面要求重新打开
+
+每次启动都有自己的密钥。再运行一次 `holdback`，打开它打印的链接。
+
+## 测试通过了，黄色还在
+
+一次运行要覆盖原来的失败才算数：同一条命令或范围更大的命令，并且在最后一次改动之后。看不到结果的运行不算，例如输出经过管道、又没有打印总结。[写明你自己的测试命令](project.md#写明你的检查命令)；确实没问题的，点对勾忽略。
+
+## 所有工具调用都被拒绝
+
+钩子模式无法检查时就会拒绝工具调用。先运行 `holdback doctor`。如果 `holdback` 命令已经不在，重新安装它，或在 `~/.claude/settings.json` 里关掉钩子模式。
+
+## 漏掉或误替换了一个值
+
+先[纠正它](correct.md)，再用虚构的样例[报告](correct.md#报告错误)。

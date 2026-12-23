@@ -19,6 +19,7 @@ const PATHS = {
   stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" />,
   eye: <><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.8" /></>,
   plus: <path d="M12 5v14M5 12h14" />,
+  out: <path d="M7.5 16.5 16.5 7.5M9 7.5h7.5V15" />,
   cloud: <path d="M7 18.5a4 4 0 0 1-.5-8A6 6 0 0 1 18 11a3.8 3.8 0 0 1-.5 7.5z" />,
   far: <path d="M4 5h16M4 12h9M4 19h16" />,
   near: <><path d="M4 12h16" /><circle cx="9" cy="12" r="2.6" fill="var(--bg)" /><path d="M16 8v8" /></>,

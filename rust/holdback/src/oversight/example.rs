@@ -65,6 +65,8 @@ struct Place {
     touched: Mutex<HashMap<String, usize>>,
     /// Which session read which of `COVERED`.
     covered: Mutex<Vec<(usize, String)>>,
+    /// Git takes one command at a time.
+    git: Mutex<()>,
     over: AtomicBool,
 }
 
@@ -74,6 +76,7 @@ impl Place {
     }
 
     fn git(&self, at: u64, args: &[&str]) -> Result<()> {
+        let _turn = self.git.lock().expect("lock");
         let mut git = Command::new("git");
         // Nothing of the user's own settings, such as signed commits or hooks, belongs in here.
         git.args(["-c", "user.name=Demo", "-c", "user.email=demo@example.invalid"]).args(args).current_dir(&self.repo);
@@ -385,7 +388,7 @@ impl Example {
             let _ = std::fs::remove_dir_all(p);
         }
         let dir = parent.canonicalize()?.join(format!("{}-{}", std::process::id(), now_ms()));
-        let place = Arc::new(Place { repo: dir.join("acme-billing"), home: dir.join("home"), state: dir.join("state"), zh, pace, tested: Mutex::default(), touched: Mutex::default(), covered: Mutex::default(), over: AtomicBool::new(false) });
+        let place = Arc::new(Place { repo: dir.join("acme-billing"), home: dir.join("home"), state: dir.join("state"), zh, pace, tested: Mutex::default(), touched: Mutex::default(), covered: Mutex::default(), git: Mutex::default(), over: AtomicBool::new(false) });
         std::fs::create_dir_all(&place.repo)?;
         let now = now_ms() / 1000;
         for (rel, text) in FILES {
