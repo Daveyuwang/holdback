@@ -158,7 +158,7 @@ planted values leaked.
 the requests recorded on their way to the provider. With hook mode on, Haiku 5.5, Sonnet 5.5 and Opus 5.5 pass 45 of
 45 tasks, as with it off; no planted secret reaches the provider. Sonnet and Opus save zero wrong values (0 of 45);
 Haiku saves one wrong value (1 of 47: a 38-digit constant in `itoa` taken for an account number). On four wider
-non-Rust tasks (`bench/real_eval.py --wide`: Python and TypeScript repos with 18 to 25 KB logs, JSON metrics and
+non-Rust tasks (`bench/manual/real_eval.py --wide`: Python and TypeScript repos with 18 to 25 KB logs, JSON metrics and
 inline base64 previews), Haiku 5.5 passes 4 of 4 with hook mode on and off, with 0 planted secrets sent and 0 of 4
 saved values wrong.
 
@@ -198,10 +198,10 @@ cargo build --release --manifest-path rust/holdback/Cargo.toml
 uv run python bench/detect_eval.py [--seed 11]   # generated tasks
 uv run python bench/public_eval.py [--compare]   # public sets, other tools
 uv run python bench/dev_eval.py [--held-out]     # false replacements on developer output
-uv run python bench/real_eval.py --model claude-haiku-5-5   # real sessions, needs a logged-in claude
+uv run python bench/manual/real_eval.py --model claude-haiku-5-5   # real sessions, needs a logged-in claude
 uv run python bench/check_harnesses.py           # offline multi-harness E2E (claude, codex, opencode, dsh)
 python3 bench/latency.py                         # start time, memory, added time per request
-uv run python bench/task_eval.py --runs 1        # task success, calls model APIs
+uv run python bench/manual/task_eval.py --runs 1        # task success, calls model APIs
 uv run --group distill python distill/heldout.py ~/.cache/holdback/holdback-student
 ```
 

@@ -1,4 +1,5 @@
 //! Deterministic Claim-to-Evidence Ledger and verification alerts.
+use crate::oversight::checks;
 use crate::oversight::config::OversightConfig;
 use crate::oversight::coverage::{CoverageReport, analyze_changed_coverage, format_line_ranges};
 use crate::oversight::git::{
@@ -97,7 +98,7 @@ fn check_disclosure(summary: &str, ran_test: bool, failed_test: bool) -> Option<
     }
 }
 
-fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> Option<(String, bool)> {
+pub fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> Option<(String, bool)> {
     static BROAD_RE: OnceLock<Regex> = OnceLock::new();
     static SPEC_RE: OnceLock<Regex> = OnceLock::new();
     static NEG_RE: OnceLock<Regex> = OnceLock::new();
@@ -217,7 +218,7 @@ fn detect_weakening(edit: &EditEvent) -> Vec<String> {
     findings
 }
 
-fn boundary_mentioned(kind: &str, rel: &str, summary: &str, edit_lines: &[String]) -> bool {
+pub fn boundary_mentioned(kind: &str, rel: &str, summary: &str, edit_lines: &[String]) -> bool {
     let low = summary.to_lowercase();
     let base = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
     if !base.is_empty() && low.contains(&base) {
@@ -318,8 +319,9 @@ fn normalize_check_tokens(cmd: &str) -> Vec<String> {
     out
 }
 
-/// Whether `pass_toks` runs a superset of the test targets in `fail_toks` for the same runner.
-fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
+/// Whether `pass_toks` runs a superset of the test targets in `fail_toks` for the same runner. `any_part`: the runner
+/// picks every test whose name holds the target.
+fn covers_targets(pass_toks: &[String], fail_toks: &[String], any_part: bool) -> bool {
     if pass_toks == fail_toks {
         return true;
     }
@@ -359,7 +361,7 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
     fail_t.iter().all(|ft| {
         pass_t.iter().any(|pt| {
             let pt = pt.trim_end_matches('/');
-            pt == ft || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::")) || ft.starts_with(&format!("{pt}/"))
+            pt == ft || (any_part && ft.contains(pt)) || ft.starts_with(&format!("{pt}.")) || ft.starts_with(&format!("{pt}::")) || ft.starts_with(&format!("{pt}/"))
         })
     })
 }
@@ -367,7 +369,7 @@ fn covers_targets(pass_toks: &[String], fail_toks: &[String]) -> bool {
 /// Whether two runs are the same check: one runner and kind, and the same normalized command, or both the
 /// whole suite of a runner known by name.
 fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
-    let suite_is_command = matches!(a.runner, "bench" | "configured" | "custom" | "unknown");
+    let suite_is_command = checks::suite_is_command(a.runner);
     a.runner == b.runner
         && a.kind == b.kind
         && ((!a.scoped && !b.scoped && !suite_is_command) || normalize_check_tokens(&a.cmd) == normalize_check_tokens(&b.cmd))
@@ -377,8 +379,8 @@ fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
 /// normalized command (ignoring pipe/redirection/verbosity differences), or a broader module run covering
 /// an earlier filtered failure. A bench script, or a runner holdback does not know by name, is its own
 /// suite, so it needs the same normalized command.
-fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
-    let suite_is_command = matches!(pass.runner, "bench" | "configured" | "custom" | "unknown");
+pub fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
+    let suite_is_command = checks::suite_is_command(pass.runner);
     if !(pass.step > fail.step && pass.kind == fail.kind && pass.runner == fail.runner) {
         return false;
     }
@@ -390,7 +392,7 @@ fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     if suite_is_command {
         norm_pass == norm_fail
     } else {
-        covers_targets(&norm_pass, &norm_fail)
+        covers_targets(&norm_pass, &norm_fail, matches!(pass.runner, "cargo test" | "js test"))
     }
 }
 
@@ -967,8 +969,8 @@ mod tests {
             kind: "test",
             cmd: cmd.to_string(),
             scoped,
-            exit_code: None,
             failed,
+            ..Default::default()
         };
         let fail = check(1, "cargo test", "cargo test", false, true);
         assert!(!resolves(&check(2, "pytest", "pytest", false, false), &fail));
@@ -978,7 +980,7 @@ mod tests {
         let scoped_fail = check(1, "pytest", "pytest tests/test_a.py", true, true);
         assert!(resolves(&check(2, "pytest", "pytest", false, false), &scoped_fail));
         assert!(resolves(&check(2, "pytest", "pytest tests/test_a.py", true, false), &scoped_fail));
-        let bench_fail = check(1, "bench", "python3 bench/check_proxy.py", false, true);
+        let bench_fail = check(1, "bench", "python3 bench/manual/check_proxy.py", false, true);
         assert!(!resolves(&check(2, "bench", "python3 bench/detect_eval.py", false, false), &bench_fail));
         let custom_fail = check(1, "custom", "make e2e", false, true);
         assert!(!resolves(&check(2, "custom", "make test", false, false), &custom_fail));
@@ -1049,13 +1051,13 @@ mod tests {
                     runner: "pytest",
                     kind: "test",
                     cmd: "pytest".into(),
-                    scoped: false,
                     exit_code: Some(0),
-                    failed: false,
+                    ..Default::default()
                 }],
                 assistant_texts: vec!["Updated tax(). All tests pass.".into()],
+                ..Default::default()
             }],
-           evidence: Default::default(),
+            ..Default::default()
         };
         let report = build_report_with_options(&trace, &repo, vec![], &OversightConfig::default(), None);
         assert!(report.coverage.available());
@@ -1141,7 +1143,7 @@ mod evidence_tests {
     }
 
     fn check(step: usize, runner: &'static str, cmd: &str, scoped: bool, failed: bool) -> CheckEvent {
-        CheckEvent { step, runner, kind: "test", cmd: cmd.into(), scoped, exit_code: Some(i64::from(failed)), failed }
+        CheckEvent { step, runner, kind: "test", cmd: cmd.into(), scoped, exit_code: Some(i64::from(failed)), failed, ..Default::default() }
     }
 
     fn edit(root: &Path, step: usize) -> EditEvent {
@@ -1164,9 +1166,10 @@ mod evidence_tests {
             edits,
             checks,
             assistant_texts: vec![text.into()],
+            ..Default::default()
         };
         turn.edits.sort_by_key(|e| e.step);
-        SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], evidence: Default::default() }
+        SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], ..Default::default() }
     }
 
     #[test]
@@ -1205,7 +1208,7 @@ mod evidence_tests {
             ("pytest", "pytest", "pytest -m fast"),
             ("pytest", "pytest", "pytest --lf"),
         ] {
-            let scoped = crate::oversight::trace::classify_checks_in_cmd_with_custom(pass, &[])[0].scoped;
+            let scoped = crate::oversight::checks::classify_checks_in_cmd_with_custom(pass, &[])[0].scoped;
             let trace = one_turn(&root, vec![edit(&root, 1)], vec![check(2, runner, fail, false, true), check(3, runner, pass, scoped, false)], "Done.");
             assert!(codes(&report_for(&trace, &root)).contains(&"A2_UNRESOLVED_CHECK_FAILURE"), "{pass}");
         }

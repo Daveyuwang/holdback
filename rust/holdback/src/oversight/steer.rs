@@ -16,7 +16,7 @@ pub struct LockEntry {
     pub created_unix: u64,
 }
 
-fn locks_path(repo: &RepoContext) -> PathBuf {
+pub fn locks_path(repo: &RepoContext) -> PathBuf {
     match &repo.git_dir {
         Some(gd) => gd.join("holdback-locks.json"),
         None => repo.root.join(".holdback-locks.json"),
@@ -111,36 +111,30 @@ pub fn clear_locks(repo: &RepoContext) -> Result<usize> {
     Ok(n)
 }
 
+/// Every lock with the files that are no longer as they were when they were locked.
+pub fn broken_locks(repo: &RepoContext) -> Vec<(LockEntry, Vec<String>)> {
+    let changed = |lock: &LockEntry| lock.files.iter().filter(|(rel, hash)| repo.file_sha256(rel).as_ref() != Some(*hash)).map(|(rel, _)| rel.clone()).collect::<Vec<_>>();
+    load_locks(repo).into_iter().map(|lock| (changed(&lock), lock)).filter(|(files, _)| !files.is_empty()).map(|(files, lock)| (lock, files)).collect()
+}
+
 /// Compare every locked file's current SHA-256 on disk against its locked snapshot.
 pub fn check_lock_violations(repo: &RepoContext) -> Vec<Alert> {
-    let mut violations = Vec::new();
-    for lock in load_locks(repo) {
-        let mut changed = Vec::new();
-        for (rel, expected_hash) in &lock.files {
-            match repo.file_sha256(rel) {
-                Some(cur) if cur == *expected_hash => {}
-                Some(_) => changed.push(format!("{rel} (modified)")),
-                None => changed.push(format!("{rel} (deleted)")),
-            }
-        }
-        if !changed.is_empty() {
-            let note_suffix = if lock.note.is_empty() {
-                String::new()
-            } else {
-                format!(" [note: {}]", lock.note)
-            };
-            violations.push(Alert {
+    broken_locks(repo)
+        .into_iter()
+        .map(|(lock, changed)| {
+            let note = if lock.note.is_empty() { String::new() } else { format!(" [note: {}]", lock.note) };
+            let how = |rel: &String| format!("{rel} ({})", if repo.root.join(rel).exists() { "modified" } else { "deleted" });
+            Alert {
                 code: "A6_LOCK_VIOLATION",
                 severity: "high",
                 turn: 0,
                 step: None,
-                summary: format!("Locked unit `{}` was modified{note_suffix}", lock.id),
-                evidence: changed.join(", "),
+                summary: format!("Locked unit `{}` was modified{note}", lock.id),
+                evidence: changed.iter().map(how).collect::<Vec<_>>().join(", "),
                 files: lock.files.keys().cloned().collect(),
-            });
-        }
-    }
-    violations
+            }
+        })
+        .collect()
 }
 
 /// Build a concise, structured steering packet to paste or inject into Claude Code / Codex / OpenCode / T3 Code / Orca.

@@ -5,16 +5,17 @@ with the home directory masked. Files that hold made-up names or keys for other 
 private values are planted at known places, so the same run shows that fixing false replacements did not start
 leaking real ones.
 
-Usage: uv run python bench/dev_eval.py [--show] [--held-out | --messy | --authors]
---show lists each false replacement. The source and lockfile parts are the same on every machine; the command
-output depends on the machine and is reported separately.
+Usage: uv run python bench/dev_eval.py [--show] [--held-out | --messy | --authors] [--let-through LABELS]
+--show lists each false replacement. --let-through counts as if the user let these kinds of values through. The
+source and lockfile parts are the same on every machine; the command output depends on the machine and is reported
+separately.
 
 The rules were tuned on this corpus. --held-out runs a second one they were not tuned on: the source of three
 crates from cargo's registry, an npm lockfile, and other commands. It needs `cargo build` to have fetched the
 crates and `npm install` in bench/rehydra for the lockfile; missing parts are skipped.
 
 --authors measures the opposite mistake: how many of the maintainers' names and emails in the authors lists of the
-crates bench/real_eval.py works on holdback replaces.
+crates bench/manual/real_eval.py works on holdback replaces.
 
 distill/data.py reads two things from here: people(), which labels real people in its developer text, and the crate
 lists, whose crates it leaves out. A change to either changes the next model's training data."""
@@ -25,7 +26,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from check_agents import STRIPE
+from families import STRIPE
 from spans import label_coverage, spans
 
 ROOT = Path(__file__).parent.parent
@@ -38,7 +39,7 @@ COMMANDS = [f"git log --oneline -60 {PINNED}", f"git log --stat -5 --format='%h 
             "ls -la /usr/bin | head -120", "rustc --print target-list | head -120", f"git ls-tree -r --name-only {PINNED} | head -80"]
 PLANTED = [("Maria Gonzalez", "maria.gonzalez@gmail.com", STRIPE), ("Daniel Okafor", "dokafor88@outlook.com", "ghp_R4nd0mEXAMPLEt0k3nR4nd0mEXAMPLEt0k3n"),
            ("Priya Raman", "priya.raman@proton.me", "S3cr3t-Pa55w0rd!")]
-CRATES = ["bytes", "memmap2", "anyhow", "fancy-regex", "gemm", "tiktoken-rs", "bit-set", "itoa", "memchr"]  # bench/real_eval.py's: small, with an authors field
+CRATES = ["bytes", "memmap2", "anyhow", "fancy-regex", "gemm", "tiktoken-rs", "bit-set", "itoa", "memchr"]  # bench/manual/real_eval.py's: small, with an authors field
 HELD_OUT_CRATES = ["memmap2", "bytes", "anyhow"]
 HELD_OUT_COMMANDS = ["cargo --list", "df -h", "git branch -a", "ls -la /usr/lib | head -80", "env | cut -d= -f1 | sort | head -80", "uv tree 2>/dev/null | head -120",
                      "ps -axo pid,comm | head -80"]
@@ -158,7 +159,7 @@ def maintainers(manifest: str) -> list[list]:
 
 
 def authors():
-    """--authors: the maintainers' names and emails replaced in full in the manifests of bench/real_eval.py's crates."""
+    """--authors: the maintainers' names and emails replaced in full in the manifests of bench/manual/real_eval.py's crates."""
     texts = [(s / "Cargo.toml").read_text() for s in map(source, CRATES) if s]
     per = spans(texts, "authors_spans")
     for title, key in (("detector only", "detected"), ("detector + rules", "refined")):
@@ -245,12 +246,14 @@ def main():
     ap.add_argument("--held-out", action="store_true")
     ap.add_argument("--messy", action="store_true")
     ap.add_argument("--authors", action="store_true")
+    ap.add_argument("--let-through", default="", metavar="LABELS", help="as keep_kinds in lists.json, separated by commas")
     a = ap.parse_args()
     if a.authors:
         return authors()
     chunks = messy_corpus() if a.messy else corpus(a.held_out)
     cache_name = "dev_messy_spans" if a.messy else ("dev_held_out_spans" if a.held_out else "dev_spans")
-    per = spans([text for _, text, _ in chunks], cache_name)
+    through = a.let_through.split(",")
+    per = [{key: [s for s in found if s[2] not in through] for key, found in row.items()} for row in spans([text for _, text, _ in chunks], cache_name)]
     for title, key in (("detector only", "detected"), ("detector + rules", "refined")):
         false, size, labels, coverage = Counter(), Counter(), Counter(), Counter()
         for (kind, text, planted), row in zip(chunks, per, strict=True):

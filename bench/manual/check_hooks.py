@@ -4,7 +4,7 @@ Claude Code runs headless with the plugin in hook mode on a small repo with plan
 the provider through a recording pass-through, so the check reads exactly what was sent. Values are synthetic.
 
 Needs the `claude` command, logged in, and a built holdback binary. Usage:
-  uv run python bench/check_hooks.py [--model claude-haiku-5-5] [--desktop]
+  uv run python bench/manual/check_hooks.py [--model claude-haiku-5-5] [--desktop]
 --desktop sets the entrypoint the Claude desktop app uses.
 
 The checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
@@ -29,10 +29,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the modules in bench/
 from check_agents import PEOPLE, SECRETS, STRIPE, workspace
 from spans import BINARY
 
-PLUGIN = Path(__file__).parent.parent / "plugins/claude-code"
+PLUGIN = Path(__file__).parents[2] / "plugins/claude-code"
 SENT = []  # every request body Claude Code sent to the provider
 LINES = [f"Hello {n} <{e}>" for n, e in PEOPLE] + [f"STRIPE={STRIPE}"]
 WRITE = ("Read customers.csv and .env. Create welcome.txt with one line per customer, formatted as: Hello NAME <EMAIL>, "

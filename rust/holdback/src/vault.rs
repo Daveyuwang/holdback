@@ -22,6 +22,8 @@ static PLACEHOLDER: LazyLock<Regex> =
 static WHOLE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[[A-Z][A-Z_]*_\d+\]$").unwrap());
 static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Z0-9_]{0,48}$|(?<![\w\[])[A-Z][A-Z0-9_]{0,47}$").unwrap());
 const CACHE_LIMIT: usize = 4096;
+/// The labels that `keep_kinds` in `lists.json` may name. Keys, passwords and account numbers are always replaced.
+pub const KINDS: [&str; 6] = ["private_email", "private_phone", "private_person", "private_address", "private_url", "private_date"];
 
 /// Test-only switches that remove one component, for `vault::contrib`. The shipped binary has no such state.
 #[cfg(test)]
@@ -55,6 +57,7 @@ struct Lists {
     loaded: Option<String>, // last successfully parsed file, including same-timestamp edits
     failed: bool,
     keep: HashSet<String>,       // never replaced
+    kinds: HashSet<String>,      // labels that are never replaced, except for values in `replace`
     replace: HashSet<String>,    // always replaced, whatever the detector says
 }
 
@@ -241,7 +244,7 @@ impl Vault {
         self.active
             .values()
             .flatten()
-            .filter(|v| !self.retired.contains(*v) && !self.lists.keep.contains(*v))
+            .filter(|v| !self.retired.contains(*v) && !self.lists.keep.contains(*v) && !self.lists.kinds.contains(&placeholder_label(&self.to_ph[*v])))
             .collect::<HashSet<_>>()
             .len()
     }
@@ -251,12 +254,20 @@ impl Vault {
         self.retired.len()
     }
 
-    /// Every replaced value with its placeholder, counts and first context, most replaced first.
+    /// The kinds that the user lets through, in order.
+    pub fn kinds_let_through(&self) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self.lists.kinds.iter().map(String::as_str).collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    /// Every replaced value with its placeholder, counts, first context and the sessions it was found in, most
+    /// replaced first.
     /// These are the real values: only `holdback review` may show them.
     pub fn review(&self) -> Vec<Value> {
         let mut rows: Vec<_> = self.seen.iter().filter(|(v, _)| self.to_ph.contains_key(*v)).collect();
         rows.sort_by_key(|(v, s)| (std::cmp::Reverse(s.total), *v));
-        rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context})).collect()
+        rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context, "sessions": s.evidence.keys().collect::<Vec<_>>()})).collect()
     }
 
     /// A cache hit says only that text classification can be reused, never that a policy decision can.
@@ -567,6 +578,7 @@ impl Vault {
             }
         }
         self.lists.keep = list_items(&file, "keep").map(str::to_owned).collect();
+        self.lists.kinds = list_items(&file, "keep_kinds").map(str::to_owned).collect();
         self.lists.replace = replace;
         self.lists.loaded = text;
         self.history_cache.clear();
@@ -575,7 +587,7 @@ impl Vault {
 
     /// How many private values `text` holds, without learning them. For text that cannot be redacted.
     pub fn count(&mut self, text: &str) -> Result<usize> {
-        Ok(self.spans(text)?.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end])).count())
+        Ok(self.spans(text)?.iter().filter(|sp| !self.lists.keep.contains(&text[sp.start..sp.end]) && !self.lists.kinds.contains(&sp.label)).count())
     }
 
     /// How many high-confidence structural secrets `text` holds (not kept by the user), without learning them.
@@ -621,6 +633,9 @@ impl Vault {
             return true;
         }
         let ph = self.to_ph[value].as_str();
+        if self.lists.kinds.contains(&placeholder_label(ph)) {
+            return false;
+        }
         let high_precision = ph.starts_with("[PRIVATE_EMAIL_")
             || (ph.starts_with("[PRIVATE_PERSON_") && value.contains(char::is_whitespace))
             || (ph.starts_with("[SECRET_") && chars >= 8 && !value.chars().all(|c| c.is_ascii_digit() || c == '.'))
@@ -706,6 +721,7 @@ impl Vault {
             let value = &text[sp.start..sp.end];
             if WHOLE_PLACEHOLDER.is_match(value.trim()).unwrap_or(false)
                 || self.lists.keep.contains(value)
+                || self.lists.kinds.contains(&sp.label)
                 || listed.iter().any(|&(s, e)| s <= sp.start && sp.end <= e)
             {
                 continue;
@@ -1097,7 +1113,7 @@ fn optional_private(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn lock_file(path: &Path) -> Result<File> {
+pub fn lock_file(path: &Path) -> Result<File> {
     private_dir(path.parent().context("lock file needs a parent directory")?)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -1154,9 +1170,10 @@ fn parse_lists(text: Option<&str>) -> Result<Value> {
     let Some(text) = text else { return Ok(json!({})) };
     let invalid = || anyhow::anyhow!("invalid lists.json: expected an object with string lists");
     let file = crate::checked_json::parse(text.as_bytes()).map_err(|_| invalid())?;
-    if !file.is_object() || ["keep", "replace"].iter().any(|key| {
-        file.get(key).is_some_and(|items| !items.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
-    }) {
+    if !file.is_object()
+        || ["keep", "replace", "keep_kinds"].iter().any(|key| file.get(key).is_some_and(|items| !items.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+        || list_items(&file, "keep_kinds").any(|kind| !KINDS.contains(&kind))
+    {
         return Err(invalid());
     }
     Ok(file)
@@ -1166,27 +1183,60 @@ fn list_items<'a>(file: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
     file[key].as_array().into_iter().flatten().filter_map(Value::as_str)
 }
 
-/// `holdback keep` and `holdback replace`: adds `values` to `list` ("keep" or "replace") in the lists file and takes
-/// them off the other list. Writes the file only when there are values, and returns both lists.
-pub fn correct(path: &Path, list: &str, values: &[String]) -> Result<Value> {
-    // Renaming the policy replaces its inode. Serialize edits on a separate, stable file beside the target.
-    let _lock = if values.is_empty() { None } else {
-        let lock = lock_file(&link_target(path)?.with_file_name("lists.lock"))?;
-        lock.lock().context("could not lock lists.json for editing")?;
-        Some(lock)
-    };
+/// The kinds that the lists file lets through, for `holdback doctor`.
+pub fn kinds_kept(lists: &Value) -> Vec<&str> {
+    list_items(lists, "keep_kinds").collect()
+}
+
+/// Changes the lists file with `edit`. Renaming the policy replaces its inode, so edits are serialized on a separate,
+/// stable file beside the target.
+fn edit_lists(path: &Path, edit: impl FnOnce(&mut Value)) -> Result<Value> {
+    let lock = lock_file(&link_target(path)?.with_file_name("lists.lock"))?;
+    lock.lock().context("could not lock lists.json for editing")?;
     let mut file = read_lists(path)?;
-    for key in ["keep", "replace"] {
-        let mut items: Vec<String> = list_items(&file, key).map(str::to_owned).filter(|v| !values.contains(v)).collect();
-        if key == list {
-            items.extend(values.iter().cloned());
-        }
-        file[key] = json!(items);
-    }
-    if !values.is_empty() {
-        write_private(path, serde_json::to_string_pretty(&file)?.as_bytes())?;
-    }
+    edit(&mut file);
+    write_private(path, serde_json::to_string_pretty(&file)?.as_bytes())?;
     Ok(file)
+}
+
+/// `holdback keep` and `holdback replace`: adds `values` to `list` ("keep" or "replace") in the lists file and takes
+/// them off the other list. With no list they come off both. Writes the file only when there are values, and returns
+/// both lists.
+pub fn correct(path: &Path, list: &str, values: &[String]) -> Result<Value> {
+    let edit = |file: &mut Value| {
+        for key in ["keep", "replace"] {
+            let mut items: Vec<String> = list_items(file, key).map(str::to_owned).filter(|v| !values.contains(v)).collect();
+            if key == list {
+                items.extend(values.iter().cloned());
+            }
+            file[key] = json!(items);
+        }
+    };
+    if values.is_empty() {
+        let mut file = read_lists(path)?;
+        edit(&mut file);
+        return Ok(file);
+    }
+    edit_lists(path, edit)
+}
+
+/// Lets every value of these `kinds` through to the agents, or keeps them here again. The user's own `replace` list
+/// is stronger.
+pub fn keep_kinds(path: &Path, kinds: &[&str], through: bool) -> Result<()> {
+    edit_lists(path, |file| {
+        let mut left: Vec<String> = list_items(file, "keep_kinds").filter(|k| !kinds.contains(k)).map(str::to_owned).collect();
+        if through {
+            left.extend(kinds.iter().map(|k| k.to_string()));
+        }
+        file["keep_kinds"] = json!(left);
+    })?;
+    Ok(())
+}
+
+/// The values that a saved map gave to the hook session `session`, by placeholder.
+pub fn saved_in(saved: &Value, session: &str) -> HashMap<String, String> {
+    let given = |ph: &str| saved["meta"][ph]["sessions"].as_array().is_some_and(|s| s.iter().any(|s| s == session));
+    saved["values"].as_object().into_iter().flatten().filter(|(ph, _)| given(ph)).filter_map(|(ph, v)| Some((ph.clone(), v.as_str()?.to_string()))).collect()
 }
 
 /// Prune `store` offline (without loading the neural model) when no local proxy is running. A map from holdback 0.6
@@ -1273,6 +1323,7 @@ pub fn reset_file(store: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
+    use crate::detect::Span;
     use crate::models::DISTILLED;
     use serde_json::{Value, json};
     use std::collections::{HashMap, HashSet};
@@ -1350,7 +1401,8 @@ mod tests {
         assert!(super::lock_state(&dir).is_err());
         assert!(super::lock_state(&dir.join("other")).is_ok());
         drop(owner);
-        assert!(super::lock_state(&dir).is_ok());
+        // A program that another test starts right now shares the open file until it runs.
+        assert!((0..200).any(|_| super::lock_state(&dir).is_ok() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1860,6 +1912,50 @@ mod tests {
         vault.cache.insert(bare.clone(), vec![]);
         assert_eq!(sources(&mut vault, &bare, "s3", None, &mut HashSet::new()), (bare.clone(), vec![]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kind that the user lets through is not replaced, also where the session knows the value already. Keys always
+    /// are, and so is what the user listed.
+    #[test]
+    fn kinds_that_the_user_lets_through_are_not_replaced() {
+        let dir = scratch("kinds");
+        let lists = dir.join("lists.json");
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &dir.join("values.json")).unwrap();
+        let (name, mail, key) = ("Mina Okafor", "mina.okafor@northwind.example", "fixture-key-4471-aa");
+        let text = format!("{name} <{mail}> uses {key}");
+        let span = |value: &str, label: &str| Span { start: text.find(value).unwrap(), end: text.find(value).unwrap() + value.len(), label: label.into() };
+        vault.cache.insert(text.clone(), vec![span(name, "private_person"), span(mail, "private_email"), span(key, "secret")]);
+        let again = format!("Ask {name} about {key}");
+        vault.cache.insert(again.clone(), vec![]);
+        let kept = |vault: &mut Vault, text: &str| {
+            let out = vault.redact_in(text, Some("s1")).unwrap();
+            [name, mail, key].map(|v| text.contains(v) && !out.contains(v))
+        };
+        assert_eq!(kept(&mut vault, &text), [true, true, true]);
+        assert_eq!(kept(&mut vault, &again), [true, false, true]);
+
+        super::keep_kinds(&lists, &["private_person", "private_address"], true).unwrap();
+        vault.refresh().unwrap();
+        assert_eq!(kept(&mut vault, &text), [false, true, true]);
+        assert_eq!(kept(&mut vault, &again), [false, false, true], "a known name was replaced");
+        assert_eq!(vault.count(&text).unwrap(), 2);
+
+        super::correct(&lists, "replace", &[name.to_string()]).unwrap();
+        vault.refresh().unwrap();
+        assert_eq!(kept(&mut vault, &again), [true, false, true], "the user's own list is stronger");
+
+        super::correct(&lists, "", &[name.to_string()]).unwrap();
+        super::keep_kinds(&lists, &["private_person"], false).unwrap();
+        vault.refresh().unwrap();
+        assert_eq!(kept(&mut vault, &text), [true, true, true]);
+        assert_eq!(super::read_lists(&lists).unwrap(), json!({"keep": [], "replace": [], "keep_kinds": ["private_address"]}));
+
+        // nothing may let keys through, whoever wrote the file
+        for kinds in [r#"["secret"]"#, r#"["account_number"]"#, r#"["names"]"#, r#""private_person""#] {
+            std::fs::write(&lists, format!(r#"{{"keep_kinds": {kinds}}}"#)).unwrap();
+            assert!(vault.refresh().is_err(), "{kinds}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A field declared with a type, or filled from a variable, holds no secret, so the type or the variable never

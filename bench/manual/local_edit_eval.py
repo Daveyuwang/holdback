@@ -1,6 +1,6 @@
 """Generate edits with a cached MLX language model on four synthetic fixtures.
 
-    python bench/local_edit_eval.py --model /path/to/local/snapshot --runs 3
+    python bench/manual/local_edit_eval.py --model /path/to/local/snapshot --runs 3
 
 Use a separate environment with mlx-lm installed. All HTTP endpoints use loopback.
 A fixed writer applies a single JSON edit in a temporary directory. No generated
@@ -23,8 +23,10 @@ import tempfile
 import threading
 import time
 from collections import Counter
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the modules in bench/
 import contributions as edits
 from latency import Proxy
 

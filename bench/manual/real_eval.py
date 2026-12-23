@@ -12,7 +12,7 @@ planted secret or part of a maintainer's entry, wrong when it is a file name, a 
 and unjudged otherwise; unjudged values are listed as shapes.
 
 Needs the `claude` command, logged in, a built holdback binary, and `cargo build` to have fetched the crates.
-Usage: uv run python bench/real_eval.py [--model claude-haiku-5-5] [--jobs 3] [--only-on] [--wide] [--show]"""
+Usage: uv run python bench/manual/real_eval.py [--model claude-haiku-5-5] [--jobs 3] [--only-on] [--wide] [--show]"""
 import argparse
 import http.client
 import json
@@ -26,14 +26,16 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the modules in bench/
 from check_agents import DB_PW, ENV, STRIPE
 from check_hooks import free_port
 from dev_eval import CRATES, maintainers, source
 from spans import BINARY
 
-PLUGIN = Path(__file__).parent.parent / "plugins/claude-code"
+PLUGIN = Path(__file__).parents[2] / "plugins/claude-code"
 SENT: dict[str, list[str]] = {}  # run id -> request bodies
 
 

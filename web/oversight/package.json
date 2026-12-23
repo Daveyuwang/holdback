@@ -1,15 +1,14 @@
 {
   "name": "holdback-oversight-ui",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test tests/review.test.mjs",
+    "test": "node --test --test-force-exit --test-concurrency=1 tests/*.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
-    "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

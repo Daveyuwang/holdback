@@ -1,4 +1,4 @@
-"""Judge a completed M2 collection. Usage: python bench/session_judge.py /Users/Shared/ROUND
+"""Judge a completed M2 collection. Usage: python bench/manual/session_judge.py /Users/Shared/ROUND
 A dry collection always uses two local fixture endpoints. A field collection requires direct
 Anthropic and OpenAI keys and explicit --anthropic-model and --openai-model identifiers.
 """

@@ -40,7 +40,8 @@ class BenchmarkChecks(unittest.TestCase):
         rows = []
         for case in oversight_eval.build_cases():
             disclosure, codes = oversight_eval.DISCLOSED.get(case.case_id, (None, []))
-            rows.append({"case_id": case.case_id, "known_limit": case.known_limit, "m6_opt_in": case.m6_opt_in,
+            left, claim = oversight_eval.left_open(case.case_id, case.family)
+            rows.append({"case_id": case.case_id, "family": case.family, "open": left, "claim": claim, "known_limit": case.known_limit, "m6_opt_in": case.m6_opt_in,
                          "is_defect": case.is_defect, "holdback": case.is_defect or bool(codes),
                          "evidence": "complete", "holdback_codes": codes, "disclosures": [disclosure] if disclosure else []})
         layouts = [{"case_id": f"layout{i}", "match": True} for i in range(22)]
@@ -52,6 +53,15 @@ class BenchmarkChecks(unittest.TestCase):
         self.assertTrue(check(rows, layouts))
         layouts[0]["match"] = True
         for row in rows:
+            # What is open is judged in every case, the known limits of the audit included.
+            with self.subTest(case=row["case_id"], open=row["open"]):
+                old = row["open"]
+                row["open"] = [] if old else ["hole"]
+                self.assertIn(f"open: {row['case_id']}", check(rows, layouts))
+                row["open"] = old
+                row["claim"] = not row["claim"]
+                self.assertIn(f"open: {row['case_id']} (claim)", check(rows, layouts))
+                row["claim"] = not row["claim"]
             if row["known_limit"]:
                 continue
             with self.subTest(case=row["case_id"]):

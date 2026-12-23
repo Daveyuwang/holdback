@@ -36,6 +36,14 @@ jobs:
           python3 -m unittest discover -s bench -p test_benchmarks.py
           python3 bench/quick.py edit
           python3 bench/oversight_eval.py --check
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # The tests drive the page in the Chrome that the runner has. They need the binary and no npm package.
+      - name: Use the workbench as a user does, and look at every state of it
+        working-directory: web/oversight
+        run: npm test
       - name: Check setup and undo in a clean home
         working-directory: .
         run: |
@@ -68,7 +76,6 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm test
       - name: Verify the workbench embedded in the binary
         run: |
           npm run build

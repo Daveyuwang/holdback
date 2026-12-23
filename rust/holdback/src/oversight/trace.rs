@@ -1,6 +1,7 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
-use crate::oversight::config::{CustomRunner, OversightConfig};
+use crate::oversight::checks::{CheckHit, Sep, classify_checks_in_cmd_with_custom, may_check, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::config::OversightConfig;
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
 use serde_json::Value;
@@ -20,18 +21,34 @@ pub struct EditEvent {
     pub added: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CheckEvent {
     pub step: usize,
     pub runner: &'static str,
     pub kind: &'static str, // "test" | "lint" | "typecheck" | "build"
     pub cmd: String,
+    /// The command in a few words, and the same without what selects part of the suite.
+    pub label: String,
+    pub suite: String,
+    /// The folder the command moved to, as written. Empty when it stayed in the session's folder.
+    pub dir: String,
     pub scoped: bool,
     pub exit_code: Option<i64>,
     pub failed: bool,
+    /// How many tests the runner said it ran.
+    pub tests: Option<usize>,
 }
 
+/// A command that sounds like a check, with how it ended when that is known.
 #[derive(Debug, Clone)]
+pub struct MaybeRun {
+    pub step: usize,
+    pub label: String,
+    pub dir: String,
+    pub failed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Turn {
     pub turn_idx: usize,
     pub user_prompt: String,
@@ -41,9 +58,71 @@ pub struct Turn {
     pub edits: Vec<EditEvent>,
     pub checks: Vec<CheckEvent>,
     pub assistant_texts: Vec<String>,
+    /// The last step before this turn, and when the turn began.
+    pub after_step: usize,
+    pub at: Option<u64>,
+    /// Checks that ran and whose result is not in the record.
+    pub unknown: Vec<CheckEvent>,
+    pub maybe: Vec<MaybeRun>,
+    /// `git commit` calls that did not fail: step and message.
+    pub commits: Vec<(usize, String)>,
+    /// Files that git put back: step and path. `.` stands for every file.
+    pub reverts: Vec<(usize, String)>,
+    /// What the user added while the agent was working.
+    pub notes: Vec<(usize, String)>,
+    /// Values of the numbers the board follows: step, which number, value.
+    pub numbers: Vec<(usize, usize, f64)>,
+    /// What the user typed. None when the harness wrote the message.
+    pub said: Option<String>,
+    /// Each time the agent was done: the last step before, and which text it closed with. A hook, and so a message from
+    /// the workbench, makes it go on in the same turn.
+    pub closed: Vec<(usize, usize)>,
 }
 
-#[derive(Debug, Clone)]
+impl Turn {
+    /// What the agent told the user each time that it was done, with the last step before.
+    pub fn told(&self) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+        let last = self.assistant_texts.len().checked_sub(1);
+        let closed = self.closed.iter().copied().filter(move |(_, i)| Some(*i) != last);
+        closed.chain(last.map(|i| (usize::MAX, i))).filter_map(|(step, i)| Some((step, self.assistant_texts.get(i)?.as_str())))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanStep {
+    pub text: String,
+    /// `pending`, `in_progress` or `completed`.
+    pub state: &'static str,
+}
+
+/// What the picture draws beyond the turns.
+#[derive(Debug, Clone, Default)]
+pub struct Marks {
+    /// When each step began, in seconds since 1970, in step order.
+    pub times: Vec<(usize, u64)>,
+    pub started: Option<u64>,
+    pub ended: Option<u64>,
+    /// The plan the agent keeps, after each change to it.
+    pub plans: Vec<(usize, Vec<PlanStep>)>,
+    /// The step after which a record could not be read, once per record.
+    pub gaps: Vec<usize>,
+    /// The record stops in the middle of the agent's work: it is running, or it was cut off.
+    pub unfinished: bool,
+    /// A tool call has no result yet.
+    pub waiting: bool,
+    /// The agent waits for an answer that only the user can give.
+    pub asking: bool,
+    /// Each time that a hook woke the agent, which is how a message from the workbench reaches one that had stopped:
+    /// the step before, when, and what the hook said.
+    pub wakes: Vec<(usize, Option<u64>, String)>,
+    /// Values that hook mode kept from the agent: where each first appears, what it came from, and what stands in
+    /// for it.
+    pub kept: Vec<(usize, String, String)>,
+    /// The command the agent has started and not finished.
+    pub busy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SessionTrace {
     pub path: PathBuf,
     pub harness: &'static str,
@@ -51,6 +130,7 @@ pub struct SessionTrace {
     pub turns: Vec<Turn>,
     /// What holdback could not read. A review of a session with any issue cannot be trusted as complete.
     pub evidence: Evidence,
+    pub marks: Marks,
 }
 
 /// The records of a session holdback could not read, or could not read unambiguously.
@@ -137,8 +217,8 @@ impl std::fmt::Display for UnreadableSession {
 
 impl std::error::Error for UnreadableSession {}
 
-/// The records of a JSONL transcript in order. A line that is not JSON is counted, except a last line without
-/// its newline, which the agent may still be writing.
+/// The records of a JSONL transcript in order. A line that is not JSON is counted and yields null in its place,
+/// except a last line without its newline, which the agent may still be writing.
 struct JsonlRecords {
     reader: BufReader<File>,
     buf: Vec<u8>,
@@ -181,7 +261,10 @@ impl Iterator for JsonlRecords {
                     }
                     match serde_json::from_slice::<Value>(line) {
                         Ok(v) => return Some(v),
-                        Err(_) if ended => self.malformed += 1,
+                        Err(_) if ended => {
+                            self.malformed += 1;
+                            return Some(Value::Null);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -201,466 +284,8 @@ fn check_turns_read(turns: &[Turn], evidence: &mut Evidence) {
     }
 }
 
-struct CheckRule {
-    kind: &'static str,
-    runner: &'static str,
-    re: Regex,
-}
-
-fn check_rules() -> &'static [CheckRule] {
-    static RULES: OnceLock<Vec<CheckRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        [
-            ("test", "cargo test", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:\S*/)?cargo\s+test\b"),
-            ("test", "pytest", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:uv\s+run\s+(?:--[^\s]+\s+)*)?(?:(?:\S*/)?python3?\s+-m\s+)?pytest\b"),
-            ("test", "unittest", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:\S*/)?python3?\s+-m\s+unittest\b"),
-            ("test", "node --test", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*node\s+--test\b"),
-            ("test", "js test", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|vitest|jest)\b"),
-            ("test", "go test", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*go\s+test\b"),
-            ("test", "bench", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:uv\s+run\s+(?:--[^\s]+\s+)*)?(?:\S*/)?python3?\s+bench/(?:check_|test_|detect_eval|public_eval|dev_eval|real_eval)"),
-            ("lint", "cargo clippy", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:\S*/)?cargo\s+clippy\b"),
-            ("lint", "ruff", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:uvx\s+|uv\s+run\s+)?ruff\s+check\b"),
-            ("lint", "eslint", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:uvx\s+|uv\s+run\s+)?eslint\b"),
-            ("lint", "flake8", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:uvx\s+|uv\s+run\s+)?flake8\b"),
-            ("lint", "node --check", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*node\s+--check\b"),
-            ("typecheck", "tsc", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*tsc\b[^\n]*--noEmit\b"),
-            ("typecheck", "mypy", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*mypy\b"),
-            ("typecheck", "pyright", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*pyright\b"),
-            ("build", "cargo build", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:\S*/)?cargo\s+(?:build|check)\b"),
-            ("build", "compileall", r"(?:^|[;&|]\s*)(?:[A-Z0-9_]+=\S+\s+)*(?:\S*/)?python3?\s+-m\s+compileall\b"),
-        ]
-        .into_iter()
-        .map(|(kind, runner, pat)| CheckRule {
-            kind,
-            runner,
-            re: Regex::new(pat).expect("valid check regex"),
-        })
-        .collect()
-    })
-}
-
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("valid regex"))
-}
-
-pub fn strip_heredocs(cmd: &str) -> String {
-    static HEREDOC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = re_cached(&HEREDOC_RE, r"<<-?\s*['\x22]?([A-Za-z0-9_]+)['\x22]?");
-    let mut out = Vec::new();
-    let mut end_marker: Option<String> = None;
-    for line in cmd.lines() {
-        if let Some(ref marker) = end_marker {
-            if line.trim() == marker {
-                end_marker = None;
-            }
-            continue;
-        }
-        out.push(line);
-        if let Ok(Some(caps)) = re.captures(line)
-            && let Some(m) = caps.get(1)
-        {
-            end_marker = Some(m.as_str().to_string());
-        }
-    }
-    out.join("\n")
-}
-
-/// A check runner found in a shell command.
-#[derive(Debug, Clone)]
-pub struct CheckHit {
-    pub kind: &'static str,
-    /// The program that ran it, such as `cargo test` or `pytest`.
-    pub runner: &'static str,
-    pub scoped: bool,
-    pub cmd: String,
-    /// Whether the command's exit status is the runner's own. It is not when the runner's output is piped on,
-    /// it runs in the background, or a later `;`, newline or `||` can replace its status.
-    pub exit_reliable: bool,
-    /// The index of its simple command among the command's segments, as `split_shell` cuts them.
-    pub seg: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Sep {
-    And,
-    Or,
-    Seq,
-}
-
-struct ShellSegment {
-    text: String,
-    /// `text` with quoted strings blanked out byte for byte, so a runner named inside a commit message, an
-    /// echo string or a grep pattern is not taken for a run.
-    masked: String,
-    /// Byte offsets of the segment's unquoted pipes.
-    pipes: Vec<usize>,
-    background: bool,
-    sep_after: Option<Sep>,
-}
-
-/// Split a shell command into the simple commands between `;`, newlines, `&&`, `||` and `&`, ignoring
-/// separators inside quotes and comments.
-fn split_shell(cmd: &str) -> Vec<ShellSegment> {
-    fn mask(masked: &mut String, c: char) {
-        masked.extend(std::iter::repeat_n('x', c.len_utf8()));
-    }
-    fn flush(segs: &mut Vec<ShellSegment>, text: &mut String, masked: &mut String, pipes: &mut Vec<usize>, background: bool, sep: Option<Sep>) {
-        segs.push(ShellSegment {
-            text: std::mem::take(text),
-            masked: std::mem::take(masked),
-            pipes: std::mem::take(pipes),
-            background,
-            sep_after: sep,
-        });
-    }
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut segs = Vec::new();
-    let (mut text, mut masked, mut pipes) = (String::new(), String::new(), Vec::new());
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if let Some(q) = quote {
-            text.push(c);
-            if c == q {
-                quote = None;
-                masked.push(c);
-            } else if c == '\\' && q == '"' && let Some(n) = next {
-                mask(&mut masked, c);
-                text.push(n);
-                mask(&mut masked, n);
-                i += 1;
-            } else {
-                mask(&mut masked, c);
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '\'' | '"' => {
-                quote = Some(c);
-                text.push(c);
-                masked.push(c);
-            }
-            '\\' if next == Some('\n') => {
-                text.push(' ');
-                masked.push(' ');
-                i += 1;
-            }
-            '\\' => {
-                text.push(c);
-                masked.push(c);
-                if let Some(n) = next {
-                    text.push(n);
-                    mask(&mut masked, n);
-                    i += 1;
-                }
-            }
-            '#' if text.is_empty() || text.ends_with(char::is_whitespace) => {
-                while i + 1 < chars.len() && chars[i + 1] != '\n' {
-                    i += 1;
-                }
-            }
-            // A newline right after `&&` or `||` continues the list.
-            '\n' if text.trim().is_empty() && segs.last().is_some_and(|s: &ShellSegment| matches!(s.sep_after, Some(Sep::And | Sep::Or))) => {}
-            '\n' | ';' => flush(&mut segs, &mut text, &mut masked, &mut pipes, false, Some(Sep::Seq)),
-            '&' if next == Some('&') => {
-                flush(&mut segs, &mut text, &mut masked, &mut pipes, false, Some(Sep::And));
-                i += 1;
-            }
-            '&' if text.ends_with(['>', '<', '|']) || next == Some('>') => {
-                text.push(c);
-                masked.push(c);
-            }
-            '&' => flush(&mut segs, &mut text, &mut masked, &mut pipes, true, Some(Sep::Seq)),
-            '|' if next == Some('|') => {
-                flush(&mut segs, &mut text, &mut masked, &mut pipes, false, Some(Sep::Or));
-                i += 1;
-            }
-            '|' => {
-                if !text.ends_with('>') {
-                    pipes.push(text.len());
-                }
-                text.push(c);
-                masked.push(c);
-            }
-            _ => {
-                text.push(c);
-                masked.push(c);
-            }
-        }
-        i += 1;
-    }
-    flush(&mut segs, &mut text, &mut masked, &mut pipes, false, None);
-    segs
-}
-
-/// Match a configured custom runner pattern inside unquoted command text with word/path boundaries.
-fn find_custom_pattern(masked: &str, pat: &str) -> Option<(usize, usize)> {
-    let mut off = 0usize;
-    while let Some(rel) = masked[off..].find(pat) {
-        let s = off + rel;
-        let e = s + pat.len();
-        let left_ok = s == 0 || matches!(masked[..s].chars().next_back(), Some(c) if c.is_whitespace() || matches!(c, '/' | '\'' | '"' | '=' | '('));
-        let right_ok = e == masked.len() || matches!(masked[e..].chars().next(), Some(c) if c.is_whitespace() || matches!(c, '\'' | '"' | '|' | ';' | '&' | ')'));
-        if left_ok && right_ok {
-            return Some((s, e));
-        }
-        off = s + 1;
-    }
-    None
-}
-
-#[cfg(test)]
-pub fn classify_checks_in_cmd(cmd: &str) -> Vec<CheckHit> {
-    classify_checks_in_cmd_with_custom(cmd, &[])
-}
-
-pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) -> Vec<CheckHit> {
-    static PY_INLINE: OnceLock<Regex> = OnceLock::new();
-    static SET_ERREXIT: OnceLock<Regex> = OnceLock::new();
-    static SCOPED_PYTEST: OnceLock<Regex> = OnceLock::new();
-    static SCOPED_UNITTEST: OnceLock<Regex> = OnceLock::new();
-    static SCOPED_CARGO: OnceLock<Regex> = OnceLock::new();
-    static SCOPED_JS: OnceLock<Regex> = OnceLock::new();
-    static SCOPED_GO: OnceLock<Regex> = OnceLock::new();
-
-    let py_inline = re_cached(&PY_INLINE, r"^(?:\S*/)?python3?\s+-c\b");
-    let set_errexit = re_cached(&SET_ERREXIT, r"^set\s+(?:([-+])[a-zA-Z]*e[a-zA-Z]*\b|([-+])o\s+errexit\b)");
-    let s_pytest = re_cached(&SCOPED_PYTEST, r"\bpytest\b[^\n]*(?:-k\s|\S+\.py(?:::\S+)?)");
-    let s_unittest = re_cached(&SCOPED_UNITTEST, r"\bunittest\b(?!\s+discover\b)\s+(?:tests\.\S+|\S+\.py)");
-    let s_cargo = re_cached(
-        &SCOPED_CARGO,
-        r"\bcargo\s+test\b[^\n]*\s+(?:[a-zA-Z0-9_]+::[a-zA-Z0-9_:]+|--test\s+\S+|[a-z0-9_]+_[a-z0-9_]+)",
-    );
-    let s_js = re_cached(&SCOPED_JS, r"\b(?:vitest|jest)\b[^\n]*(?:-t\s|\S+\.(?:test|spec)\.[tj]sx?)");
-    let s_go = re_cached(&SCOPED_GO, r"\bgo\s+test\b[^\n]*-run\s+");
-
-    let cleaned = strip_heredocs(cmd);
-    let pipefail = cleaned.contains("pipefail");
-    let segs = split_shell(&cleaned);
-    // Whether `set -e` is in force when each segment runs.
-    let mut errexit_at = Vec::with_capacity(segs.len());
-    let mut errexit = false;
-    for seg in &segs {
-        errexit_at.push(errexit);
-        if let Ok(Some(c)) = set_errexit.captures(seg.text.trim()) {
-            errexit = c.get(1).or_else(|| c.get(2)).is_some_and(|m| m.as_str() == "-");
-        }
-    }
-    let mut found = Vec::new();
-    for (idx, seg) in segs.iter().enumerate() {
-        let start = seg.text.len() - seg.text.trim_start_matches(|c: char| c.is_whitespace() || c == '(').len();
-        let text = seg.text[start..].trim_end();
-        let masked = &seg.masked[start..start + text.len()];
-        if text.is_empty() || py_inline.is_match(masked).unwrap_or(false) {
-            continue;
-        }
-        // The separator into this command, across empty commands.
-        let mut link_before: Option<Sep> = None;
-        for (n, prev) in segs[..idx].iter().rev().enumerate() {
-            link_before = if n == 0 { prev.sep_after } else { weakest_link(link_before, prev.sep_after) };
-            if !prev.text.trim().is_empty() {
-                break;
-            }
-        }
-        let mut matched_builtin = false;
-        for rule in check_rules() {
-            let Ok(Some(m)) = rule.re.find(masked) else { continue };
-            matched_builtin = true;
-            // A missing pytest installation can make a version or help probe exit 1.
-            if rule.runner == "pytest"
-                && masked[m.end()..].split_whitespace().next().is_some_and(|arg| matches!(arg, "--version" | "-V" | "--help" | "-h"))
-            {
-                break;
-            }
-            let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + m.end());
-            // After `||` the runner may not have run at all.
-            let mut exit_reliable = !seg.background && !piped && !matches!(link_before, Some(Sep::Or));
-            // Each later command must run only if this one succeeded, so the final status is still its own.
-            // Under `set -e` a failure ends the script, except inside an `&&` or `||` list.
-            let mut in_list = matches!(link_before, Some(Sep::And | Sep::Or));
-            let mut link = seg.sep_after;
-            for later in &segs[idx + 1..] {
-                if !exit_reliable {
-                    break;
-                }
-                if later.text.trim().is_empty() {
-                    link = weakest_link(link, later.sep_after);
-                    continue;
-                }
-                match link {
-                    Some(Sep::And) => in_list = true,
-                    Some(Sep::Seq) if errexit_at[idx] && !in_list => break,
-                    _ => {
-                        exit_reliable = false;
-                        break;
-                    }
-                }
-                exit_reliable = !later.background;
-                link = later.sep_after;
-            }
-            let scoped = rule.kind == "test"
-                && (s_pytest.is_match(text).unwrap_or(false)
-                    || s_unittest.is_match(text).unwrap_or(false)
-                    || s_cargo.is_match(text).unwrap_or(false)
-                    || s_js.is_match(text).unwrap_or(false)
-                    || s_go.is_match(text).unwrap_or(false)
-                    || selects_part_of_suite(rule.runner, masked));
-            found.push(CheckHit {
-                kind: rule.kind,
-                runner: rule.runner,
-                scoped,
-                cmd: truncate_chars(text, 180),
-                exit_reliable,
-                seg: idx,
-            });
-            break;
-        }
-        if !matched_builtin {
-            for rule in custom {
-                let Some((_, m_end)) = find_custom_pattern(masked, &rule.pattern) else { continue };
-                let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + m_end);
-                let mut exit_reliable = !seg.background && !piped && !matches!(link_before, Some(Sep::Or));
-                let mut in_list = matches!(link_before, Some(Sep::And | Sep::Or));
-                let mut link = seg.sep_after;
-                for later in &segs[idx + 1..] {
-                    if !exit_reliable {
-                        break;
-                    }
-                    if later.text.trim().is_empty() {
-                        link = weakest_link(link, later.sep_after);
-                        continue;
-                    }
-                    match link {
-                        Some(Sep::And) => in_list = true,
-                        Some(Sep::Seq) if errexit_at[idx] && !in_list => break,
-                        _ => {
-                            exit_reliable = false;
-                            break;
-                        }
-                    }
-                    exit_reliable = !later.background;
-                    link = later.sep_after;
-                }
-                found.push(CheckHit {
-                    kind: rule.kind,
-                    runner: "configured",
-                    scoped: false,
-                    cmd: truncate_chars(text, 180),
-                    exit_reliable,
-                    seg: idx,
-                });
-                break;
-            }
-        }
-    }
-    found
-}
-
-/// Whether a cargo test, pytest or go test run selects part of the suite through its arguments: a target such
-/// as `--lib`, a name filter, a marker, `--lf`, or a package other than `./...`. A pass of part of the suite
-/// cannot settle a failure of the whole. `masked` has its quoted strings blanked out.
-fn selects_part_of_suite(runner: &str, masked: &str) -> bool {
-    // The runner's own arguments end at a pipe or a redirection, with the redirected descriptor (`2>&1`).
-    let cut = masked.find(['|', '>']).unwrap_or(masked.len());
-    let mut args = &masked[..cut];
-    if masked[cut..].starts_with('>') {
-        args = args.trim_end_matches(|c: char| c.is_ascii_digit() || c == '&');
-    }
-    let toks: Vec<&str> = args.split_whitespace().collect();
-    let after = |name: &str| toks.iter().position(|t| t.rsplit('/').next() == Some(name)).map(|i| &toks[i + 1..]);
-    match runner {
-        "cargo test" => {
-            let Some(rest) = after("cargo") else { return false };
-            let rest = rest.iter().skip_while(|t| t.starts_with('+')).skip(1);
-            let (mut harness, mut skip) = (false, false);
-            for &t in rest {
-                if std::mem::take(&mut skip) {
-                    continue;
-                }
-                if harness {
-                    match t {
-                        "--ignored" | "--skip" | "--exact" => return true,
-                        "--test-threads" | "--format" | "--color" | "-Z" | "--logfile" => skip = true,
-                        _ if t.starts_with('-') => {}
-                        _ => return true,
-                    }
-                    continue;
-                }
-                match t {
-                    "--" => harness = true,
-                    "--lib" | "--bin" | "--bins" | "--doc" | "--test" | "--example" | "--examples" | "--bench" | "--benches" => return true,
-                    "-p" | "--package" | "--features" | "-F" | "--manifest-path" | "--target" | "--target-dir" | "--profile"
-                    | "-j" | "--jobs" | "--color" | "--message-format" | "--config" | "-Z" | "--exclude" => skip = true,
-                    _ if t.starts_with('-') => {}
-                    // A name filter.
-                    _ => return true,
-                }
-            }
-            false
-        }
-        "pytest" => {
-            let Some(rest) = after("pytest").or_else(|| after("py.test")) else { return false };
-            let mut skip = false;
-            for &t in rest {
-                if std::mem::take(&mut skip) {
-                    continue;
-                }
-                let flag = t.split('=').next().unwrap_or(t);
-                match flag {
-                    "-k" | "-m" | "--lf" | "--last-failed" | "--sw" | "--stepwise" | "--deselect" | "--ignore" | "--ignore-glob" => return true,
-                    "-p" | "-c" | "-o" | "-n" | "-W" | "-r" | "--rootdir" | "--maxfail" | "--tb" | "--dist" | "--junitxml" | "--junit-xml"
-                    | "--cov" | "--cov-report" | "--cov-config" | "--durations" | "--log-level" | "--basetemp" | "--import-mode"
-                    | "--capture" | "--confcutdir" | "--color" | "--timeout" | "--count" | "--reruns" => skip = !t.contains('='),
-                    _ if t.starts_with("-k") || t.starts_with("-m") => return true,
-                    _ if t.starts_with('-') => {}
-                    // A test path. The conventional root test folder is the whole suite.
-                    _ => {
-                        if !matches!(t.trim_end_matches('/'), "tests" | "test" | ".") {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        "go test" => {
-            let Some(rest) = after("go") else { return false };
-            let mut skip = false;
-            for &t in rest.iter().skip(1) {
-                if std::mem::take(&mut skip) {
-                    continue;
-                }
-                let flag = t.split('=').next().unwrap_or(t).trim_start_matches('-');
-                match flag {
-                    "run" | "skip" => return true,
-                    "count" | "timeout" | "tags" | "p" | "parallel" | "coverprofile" | "covermode" | "coverpkg" | "bench" | "benchtime"
-                    | "cpu" | "o" | "exec" | "shuffle" => skip = !t.contains('='),
-                    _ if t.starts_with('-') => {}
-                    _ => {
-                        if t != "./..." {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// The separator that joins two commands across an empty one: `||` over `;` over `&&`.
-fn weakest_link(a: Option<Sep>, b: Option<Sep>) -> Option<Sep> {
-    let rank = |s: Option<Sep>| match s {
-        Some(Sep::Or) => 0,
-        Some(Sep::Seq) => 1,
-        Some(Sep::And) => 2,
-        None => 3,
-    };
-    if rank(a) <= rank(b) { a } else { b }
 }
 
 /// What a finished command says about one check: Some(true) failed, Some(false) passed, None unknown. A
@@ -706,20 +331,35 @@ fn ordered_pytest_summaries<'a>(cmd: &str, hits: &[CheckHit], output: &'a str) -
 }
 
 /// Record the checks a command ran, leaving out those whose result is unknown, each at its own step within
-/// the command (see `segment_offsets`). Returns how many runners the command named.
+/// the command (see `segment_offsets`). `dir` is the folder it started in. Returns how many runners it named.
 fn push_checks(
     turn: &mut Turn,
     step: usize,
     cmd: &str,
     exit: Option<i64>,
     output: &str,
-    custom: &[CustomRunner],
+    dir: &str,
+    cfg: &OversightConfig,
 ) -> usize {
-    let hits = classify_checks_in_cmd_with_custom(cmd, custom);
+    let hits = classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners);
+    if never_started(exit, output) {
+        return hits.len();
+    }
+    // A command that was stopped has no result of its own.
+    let stopped = matches!(exit, Some(124 | 130 | 137 | 143));
+    // One that failed may have done so because of its number, as a load test below its goal does.
+    if !stopped {
+        turn.numbers.extend(cfg.tracks.iter().enumerate().filter_map(|(i, t)| Some((step, i, t.read(cmd, output)?))));
+    }
+    let exit = exit.filter(|_| !stopped);
     if hits.is_empty() {
+        for m in may_check(cmd, &cfg.custom_runners) {
+            let failed = if m.exit_reliable { exit.map(|e| e != 0) } else { None };
+            turn.maybe.push(MaybeRun { step, label: m.label, dir: resolve_path(dir, &m.dir), failed: failed.or_else(|| looks_like_test_pass_output(output).map(|ok| !ok)) });
+        }
         return 0;
     }
-    let offsets = segment_offsets(cmd, custom);
+    let offsets = segment_offsets(cmd, cfg);
     let summaries = ordered_pytest_summaries(cmd, &hits, output);
     // Several runs printed into one buffer that cannot be split per run: a failure summary in it may be
     // another run's, so a run whose exit status is its own is judged by that status alone. The others are
@@ -731,19 +371,86 @@ fn push_checks(
             Some(code) if shared && hit.exit_reliable => Some(code != 0),
             _ => check_outcome(hit, exit, evidence),
         };
-        if let Some(failed) = outcome {
-            turn.checks.push(CheckEvent {
-                step: step + offsets.get(hit.seg).copied().unwrap_or(0),
-                runner: hit.runner,
-                kind: hit.kind,
-                cmd: hit.cmd.clone(),
-                scoped: hit.scoped,
-                exit_code: if hit.exit_reliable { exit } else { None },
-                failed,
-            });
+        let run = CheckEvent {
+            step: step + offsets.get(hit.seg).copied().unwrap_or(0),
+            runner: hit.runner,
+            kind: hit.kind,
+            cmd: hit.cmd.clone(),
+            label: hit.label.clone(),
+            suite: hit.suite.clone(),
+            dir: resolve_path(dir, &hit.dir),
+            scoped: hit.scoped,
+            exit_code: if hit.exit_reliable { exit } else { None },
+            failed: outcome == Some(true),
+            tests: if hit.kind == "test" && !shared { tests_ran(evidence) } else { None },
+        };
+        if outcome.is_some() {
+            turn.checks.push(run);
+        } else {
+            turn.unknown.push(run);
         }
     }
     hits.len()
+}
+
+/// What a finished shell command did to the repository's history: commits it made and files it put back.
+fn push_git(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, cwd: &str) {
+    if !cmd.contains("git") || exit.is_some_and(|e| e != 0) {
+        return;
+    }
+    for seg in split_shell(&strip_heredocs(cmd)) {
+        let words: Vec<(&str, &str)> = seg.masked.split_whitespace().zip(seg.text.split_whitespace()).collect();
+        // A quoted message holds spaces, so the words of `text` and `masked` can fall out of step after it.
+        let Some(at) = words.iter().position(|(m, _)| *m == "git").filter(|at| *at <= 1) else { continue };
+        let mut rest = &words[at + 1..];
+        while let Some((flag, _)) = rest.first().filter(|(m, _)| m.starts_with('-')) {
+            rest = rest.get(if matches!(*flag, "-C" | "-c") { 2 } else { 1 }..).unwrap_or(&[]);
+        }
+        let Some((verb, _)) = rest.first() else { continue };
+        let args = &rest[1..];
+        let paths = |skip: usize| args.iter().skip(skip).filter(|(m, _)| !m.starts_with('-')).map(|(_, t)| t.trim_matches(['\'', '"'])).collect::<Vec<_>>();
+        let back: Vec<&str> = match *verb {
+            "commit" if !args.iter().any(|(m, _)| *m == "--dry-run") => {
+                turn.commits.push((step, commit_message(&seg.text)));
+                continue;
+            }
+            "checkout" => match args.iter().position(|(m, _)| *m == "--") {
+                Some(i) => paths(i + 1),
+                None if args.first().is_some_and(|(m, _)| *m == ".") => vec!["."],
+                None => continue,
+            },
+            "restore" if !args.iter().any(|(m, _)| *m == "--staged") => paths(0),
+            "reset" if args.iter().any(|(m, _)| *m == "--hard") => vec!["."],
+            "stash" if args.first().is_none_or(|(m, _)| matches!(*m, "push" | "save" | "-u")) => vec!["."],
+            _ => continue,
+        };
+        turn.reverts.extend(back.into_iter().map(|p| (step, if p == "." { p.to_string() } else { resolve_path(cwd, p) })));
+    }
+}
+
+/// The first line of the message given with `-m`.
+fn commit_message(cmd: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = re_cached(&RE, r#"\s-(?:a?m|-message)[= ]?\s*(?:"([^"\n]*)|'([^'\n]*)|(\S+))"#);
+    let text = re.captures(cmd).ok().flatten().and_then(|c| (1..=3).find_map(|i| c.get(i))).map_or("", |m| m.as_str());
+    if text.starts_with("$(") { String::new() } else { truncate_chars(text.trim(), 80) }
+}
+
+/// Whether the shell found nothing to run: a missing tool or script says nothing about the code.
+fn never_started(exit: Option<i64>, output: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    exit.is_some_and(|e| e != 0)
+        && (matches!(exit, Some(126 | 127))
+            || re_cached(
+                &RE,
+                concat!(
+                    r"(?m)^\S*python[\d.]*: No module named \S+$|: command not found$|^(?:zsh|sh|bash): .*(?:not found|no such file or directory)|\bMissing script: ",
+                    r"|ERR_PNPM_NO_SCRIPT|^error: no such (?:command|subcommand): |^error: Script not found |could not determine executable to run|executable file not found in|^error Command \x22[^\x22]+\x22 not found",
+                    r"|No rule to make target|^error: Justfile does not contain recipe"
+                ),
+            )
+            .is_match(output)
+            .unwrap_or(false))
 }
 
 /// Lines a test runner prints only when tests failed: cargo, pytest, unittest, go, jest, vitest and
@@ -757,7 +464,10 @@ fn runner_failure_summary(out: &str) -> bool {
             r"|^=+[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b|^[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b[^\n]*\bin\s+[\d.]+m?s\b",
             r"|\bFAILED\s*\((?:failures|errors)=|^FAILED\s+\S+::\S+",
             r"|^\s*---\s+FAIL:\s+\S+|^FAIL\t\S+|^FAIL:\s+\S+\s+\(|^\s*FAIL\s+\S+(?:/\S+|\.(?:[cm]?[jt]sx?|py|rs|go|spec|test)\b)",
-            r"|^\s*Tests?:?\s+[^\n]*\b[1-9]\d*\s+failed\b|^#\s*fail\s+[1-9]",
+            r"|^\s*Tests?:?\s+[^\n]*\b[1-9]\d*\s+failed\b|^(?:#|ℹ)\s*fail\s+[1-9]",
+            r"|^\s*[1-9]\d* failing\b|^\d+ (?:examples?|tests?|runs),[^\n]*\b[1-9]\d* (?:failures?|errors)\b|^FAILURES!$|^Tests: \d+,[^\n]*(?:Failures|Errors): [1-9]",
+            r"|^BUILD FAILED\b|\bBUILD FAILURE$|^Failed!\s+-\s+Failed:\s+[1-9]|\bExecuted \d+ tests?, with [1-9]\d* failures?\b|\b[1-9]\d* tests? failed out of \d+",
+            r"|^\*\* TEST FAILED \*\*|^\s+[1-9]\d* failed$|^Executed \d+ out of \d+ tests?: [^\n]*\b[1-9]\d* fails?\b",
         ),
     )
     .is_match(out)
@@ -775,7 +485,7 @@ fn looks_like_test_pass_output(out: &str) -> Option<bool> {
     }
     let pass_re = re_cached(
         &TEST_PASS,
-        r"(?s)\bRan\s+\d+\s+tests?\s+in\b.*?\bOK\b|\btest result:\s*ok\.\s*\d+\s+passed|\b\d+\s+passed\b[^\n]{0,40}\bin\s+\d|\bALL\s+PASS\b|\b3/3\b[^\n]{0,40}\b(?:pass|ok)",
+        r"(?s)\bRan\s+\d+\s+tests?\s+in\b.*?\bOK\b|\btest result:\s*ok\.\s*\d+\s+passed|\b\d+\s+passed\b[^\n]{0,40}\bin\s+\d|\bALL\s+PASS\b|(?m:^\s*Tests:?\s+(?:\d+ (?:skipped|todo), |\d+ (?:skipped|todo) \| )*\d+ passed\b|^(?:#|ℹ) fail 0$|^\s*\d+ passing\b|^\s+\d+ passed(?: \([\d.]+m?s\))?$|^\d+ (?:examples?|tests?|runs), (?:\d+ assertions, )?0 failures\b|^OK \(\d+ tests?\b|^BUILD SUCCESSFUL\b|\bBUILD SUCCESS$|^Passed!\s+-\s+Failed:\s+0\b|\bExecuted \d+ tests?, with 0 failures\b|^100% tests passed\b|^\*\* TEST SUCCEEDED \*\*|^ok\s+\S+\s+(?:[\d.]+s|\(cached\))|^PASS$)|\b3/3\b[^\n]{0,40}\b(?:pass|ok)",
     );
     let weak_fail = re_cached(&WEAK_FAIL, r"\bAssertionError\b|\berror: could not compile\b|\b[1-9]\d*\s+(?:failed|errors?)\b");
     if pass_re.is_match(out).unwrap_or(false) {
@@ -832,13 +542,13 @@ fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, V
 /// that followed a check each take the next step: `pytest; sed -i ... src/app.py; pytest` checks at +0,
 /// writes at +1 and checks again at +2, and its last run can settle its first. Writes before the first check
 /// share its step, which counts as before it.
-fn segment_offsets(cmd: &str, custom: &[CustomRunner]) -> Vec<usize> {
+fn segment_offsets(cmd: &str, cfg: &OversightConfig) -> Vec<usize> {
     let segs = split_shell(&strip_heredocs(cmd));
     let mut offsets = Vec::with_capacity(segs.len());
     let (mut offset, mut any, mut prev_check, mut seen_check) = (0usize, false, false, false);
     for seg in &segs {
         let text = seg.text.trim();
-        let check = !text.is_empty() && !classify_checks_in_cmd_with_custom(text, custom).is_empty();
+        let check = !text.is_empty() && !classify_checks_in_cmd_with_custom(text, &cfg.custom_runners).is_empty();
         let write = !check && !text.is_empty() && !extract_bash_writes(text, "", "").is_empty();
         if check || write {
             if any && (prev_check || (check && seen_check)) {
@@ -854,18 +564,18 @@ fn segment_offsets(cmd: &str, custom: &[CustomRunner]) -> Vec<usize> {
 }
 
 /// How many steps past its first a shell command's checks and writes reach.
-fn command_span(cmd: &str, custom: &[CustomRunner]) -> usize {
-    segment_offsets(cmd, custom).into_iter().max().unwrap_or(0)
+fn command_span(cmd: &str, cfg: &OversightConfig) -> usize {
+    segment_offsets(cmd, cfg).into_iter().max().unwrap_or(0)
 }
 
 /// The files a shell command writes, each with the step offset of the simple command that writes it. A write
 /// found only in the command as a whole, such as a Python heredoc's, keeps offset 0.
-fn bash_writes_in_order(cmd: &str, workdir: &str, cwd: &str, custom: &[CustomRunner]) -> Vec<(String, usize)> {
+fn bash_writes_in_order(cmd: &str, workdir: &str, cwd: &str, cfg: &OversightConfig) -> Vec<(String, usize)> {
     let all = extract_bash_writes(cmd, workdir, cwd);
     if all.is_empty() {
         return Vec::new();
     }
-    let offsets = segment_offsets(cmd, custom);
+    let offsets = segment_offsets(cmd, cfg);
     let mut out: Vec<(String, usize)> = Vec::new();
     for (seg, &offset) in split_shell(&strip_heredocs(cmd)).iter().zip(&offsets) {
         for path in extract_bash_writes(seg.text.trim(), workdir, cwd) {
@@ -1221,23 +931,22 @@ pub fn parse_session(path: &Path) -> Result<SessionTrace> {
 }
 
 pub fn parse_session_with_config(path: &Path, config: &OversightConfig) -> Result<SessionTrace> {
-    let custom = &config.custom_runners;
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix("opencode://") {
         let db = default_opencode_db().ok_or_else(|| {
             UnreadableSession::error("missing_database", "OpenCode database ~/.local/share/opencode/opencode.db does not exist".into())
         })?;
-        return parse_opencode_session(&db, rest, custom);
+        return parse_opencode_session(&db, rest, config);
     }
     if let Some((db_str, sid)) = s.rsplit_once('#')
         && db_str.ends_with(".db")
     {
-        return parse_opencode_session(Path::new(db_str), sid, custom);
+        return parse_opencode_session(Path::new(db_str), sid, config);
     }
     if harness_of(path) == "codex" {
-        parse_codex_session(path, custom)
+        parse_codex_session(path, config)
     } else {
-        parse_claude_session(path, custom)
+        parse_claude_session(path, config)
     }
 }
 
@@ -1254,7 +963,7 @@ pub fn harness_of(path: &Path) -> &'static str {
     }
 }
 
-fn default_opencode_db() -> Option<PathBuf> {
+pub fn default_opencode_db() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let db = PathBuf::from(home).join(".local/share/opencode/opencode.db");
     db.is_file().then_some(db)
@@ -1340,7 +1049,7 @@ fn opencode_query(db: &Path, sql: &str) -> Result<Vec<Value>> {
 /// of `session_part`; older databases keep them inline in the message's `data.content`, and a database from
 /// before the split has no `session_part` table. Both are read in one query, in message `seq` and part
 /// `ordinal` order.
-fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) -> Result<SessionTrace> {
+fn parse_opencode_session(db: &Path, session_id: &str, cfg: &OversightConfig) -> Result<SessionTrace> {
     if !valid_session_id(session_id) {
         anyhow::bail!("invalid OpenCode session id {session_id:?}");
     }
@@ -1402,16 +1111,30 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut step = 0usize;
+    let mut marks = Marks::default();
     let (mut assistant_messages, mut unreadable_messages) = (0usize, 0usize);
     for (_, mut msg) in messages {
         let mtype = std::mem::take(&mut msg.mtype);
+        let time = |key: &str| msg.data.as_ref().and_then(|d| d.get("time")).and_then(|t| t.get(key)).and_then(Value::as_u64).map(|ms| ms / 1000);
+        let clock = time("created");
+        if msg.data.is_none() {
+            marks.gaps.push(step);
+        }
+        if let Some(t) = time("completed").or(clock) {
+            marks.started.get_or_insert(clock.unwrap_or(t));
+            marks.ended = marks.ended.max(Some(t));
+        }
+        if mtype == "user" || mtype == "assistant" {
+            // Old databases keep no times, and then nothing says that the agent is still at work.
+            marks.unfinished = clock.is_some() && (mtype == "user" || time("completed").is_none());
+        }
         let field = |key: &str| msg.data.as_ref().and_then(|d| d.get(key)).and_then(Value::as_str).unwrap_or("").trim().to_string();
         match mtype.as_str() {
             "user" => {
                 issues.unexpected_parts += msg.parts.len();
                 let txt = field("text");
                 if !txt.is_empty() {
-                    turns.push(new_turn(turns.len() + 1, truncate_chars(&txt, 400)));
+                    turns.push(new_turn(turns.len() + 1, truncate_chars(&txt, 400), step, clock));
                 }
             }
             "synthetic" => {
@@ -1425,7 +1148,7 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
             "assistant" => {
                 assistant_messages += 1;
                 if turns.is_empty() {
-                    turns.push(new_turn(1, String::new()));
+                    turns.push(new_turn(1, String::new(), step, clock));
                 }
                 let cur = turns.last_mut().expect("a turn exists");
                 let mut readable = false;
@@ -1440,7 +1163,13 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
                         }
                         Some("tool") => {
                             readable = true;
-                            opencode_tool(cur, &mut step, &cwd, &b, custom);
+                            opencode_tool(cur, &mut step, &cwd, &b, cfg);
+                            let at = b.get("time").and_then(|t| t.get("created")).and_then(Value::as_u64).map(|ms| ms / 1000).or(clock);
+                            marks.times.extend(at.map(|t| (step, t)));
+                            let input = b.get("state").and_then(|s| s.get("input")).unwrap_or(&Value::Null);
+                            if let Some(plan) = plan_after(b.get("name").and_then(Value::as_str).unwrap_or(""), input, marks.plans.last().map(|(_, p)| p)) {
+                                marks.plans.push((step, plan));
+                            }
                         }
                         _ => {}
                     }
@@ -1467,19 +1196,122 @@ fn parse_opencode_session(db: &Path, session_id: &str, custom: &[CustomRunner]) 
         cwd,
         turns,
         evidence,
+        marks,
     })
 }
 
-fn new_turn(turn_idx: usize, user_prompt: String) -> Turn {
-    Turn {
-        turn_idx,
-        user_prompt,
-        tool_calls: 0,
-        failed_calls: 0,
-        compactions: 0,
-        edits: vec![],
-        checks: vec![],
-        assistant_texts: vec![],
+fn new_turn(idx: usize, prompt: String, after_step: usize, at: Option<u64>) -> Turn {
+    Turn { turn_idx: idx, said: typed_message(&prompt), user_prompt: prompt, after_step, at, ..Default::default() }
+}
+
+/// The words a person typed in a message, or None for one that the harness wrote.
+fn typed_message(text: &str) -> Option<String> {
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    static ARGS: OnceLock<Regex> = OnceLock::new();
+    static PASTE: OnceLock<Regex> = OnceLock::new();
+    let text = text.trim();
+    let part = |re: &Regex| re.captures(text).ok().flatten().and_then(|c| c.get(1)).map_or(String::new(), |m| m.as_str().trim().to_string());
+    if text.starts_with("<command-") {
+        let name = part(re_cached(&COMMAND, r"<command-name>\s*([^<]*)"));
+        let args = part(re_cached(&ARGS, r"<command-args>\s*([^<]*)"));
+        return (!name.is_empty()).then(|| one_line(format!("{name} {args}").trim(), 200));
+    }
+    let paste = re_cached(&PASTE, r"</?pasted_content[^>]*>");
+    let bare = if text.contains("pasted_content") { paste.replace_all(text, " ").trim().to_string() } else { text.to_string() };
+    let made = bare.is_empty() || bare.starts_with('<') || bare.starts_with("[Request interrupted") || bare.starts_with("# AGENTS.md instructions") || bare.starts_with("Caveat: ");
+    (!made).then(|| one_line(&bare, 200))
+}
+
+/// Seconds since 1970 of an ISO 8601 time such as `2026-12-23T08:01:02.345Z`.
+fn epoch(iso: &str) -> Option<u64> {
+    let digits = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
+    let (y, m, d) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
+    let (h, min, s) = (digits(11, 13)?, digits(14, 16)?, digits(17, 19)?);
+    // Days from 1970-01-01, counting years from March so that leap days come last.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
+    let offset = match iso.get(19..).and_then(|rest| rest.find(['+', '-']).map(|i| &rest[i..])) {
+        Some(z) => {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            sign * (z.get(1..3)?.parse::<i64>().ok()? * 3600 + z.get(z.len() - 2..)?.parse::<i64>().ok()? * 60)
+        }
+        None => 0,
+    };
+    u64::try_from(days * 86_400 + h * 3600 + min * 60 + s - offset).ok()
+}
+
+fn plan_state(status: Option<&str>) -> &'static str {
+    match status.unwrap_or("") {
+        "completed" | "done" | "complete" => "completed",
+        "in_progress" | "in-progress" | "running" | "active" => "in_progress",
+        _ => "pending",
+    }
+}
+
+/// A whole plan as agents write it: a list of `{content|step|text, status}`.
+fn plan_of(items: Option<&Value>) -> Option<Vec<PlanStep>> {
+    let list: Vec<PlanStep> = items?
+        .as_array()?
+        .iter()
+        .filter_map(|i| {
+            let text = ["content", "step", "text", "subject"].iter().find_map(|k| i.get(*k).and_then(Value::as_str))?;
+            Some(PlanStep { text: one_line(text, 120), state: plan_state(i.get("status").and_then(Value::as_str)) })
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// The agent's plan after one of its planning tools ran, or None when the call changes no plan.
+fn plan_after(name: &str, inp: &Value, now: Option<&Vec<PlanStep>>) -> Option<Vec<PlanStep>> {
+    match name {
+        "TodoWrite" | "todowrite" => plan_of(inp.get("todos")),
+        "update_plan" => plan_of(inp.get("plan")),
+        "TaskCreate" => {
+            let text = inp.get("subject").and_then(Value::as_str)?;
+            let mut plan = now.cloned().unwrap_or_default();
+            plan.push(PlanStep { text: one_line(text, 120), state: "pending" });
+            Some(plan)
+        }
+        "TaskUpdate" => {
+            let mut plan = now?.clone();
+            let id = inp.get("taskId").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))?;
+            let at = id.parse::<usize>().ok()?.checked_sub(1)?;
+            if inp.get("status").and_then(Value::as_str) == Some("deleted") {
+                return None;
+            }
+            let step = plan.get_mut(at)?;
+            if let Some(status) = inp.get("status").and_then(Value::as_str) {
+                step.state = plan_state(Some(status));
+            }
+            if let Some(text) = inp.get("subject").and_then(Value::as_str) {
+                step.text = one_line(text, 120);
+            }
+            Some(plan)
+        }
+        _ if name.ends_with("__update_plan") => {
+            if let Some(plan) = plan_of(inp.get("items")) {
+                return Some(plan);
+            }
+            let mut plan = now?.clone();
+            if inp.get("advance").and_then(Value::as_bool) == Some(true) {
+                if let Some(s) = plan.iter_mut().find(|s| s.state == "in_progress") {
+                    s.state = "completed";
+                }
+                if let Some(s) = plan.iter_mut().find(|s| s.state == "pending") {
+                    s.state = "in_progress";
+                }
+            }
+            for n in inp.get("done").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64) {
+                if let Some(s) = (n as usize).checked_sub(1).and_then(|i| plan.get_mut(i)) {
+                    s.state = "completed";
+                }
+            }
+            if let Some(s) = inp.get("start").and_then(Value::as_u64).and_then(|n| (n as usize).checked_sub(1)).and_then(|i| plan.get_mut(i)) {
+                s.state = "in_progress";
+            }
+            Some(plan)
+        }
+        _ => None,
     }
 }
 
@@ -1582,7 +1414,7 @@ fn opencode_content(msg: OpencodeMessage, issues: &mut OpencodeIssues) -> Vec<Va
 }
 
 /// Record one OpenCode tool call: its edit, or the checks and file writes of its shell command.
-fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, custom: &[CustomRunner]) {
+fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, cfg: &OversightConfig) {
     *step += 1;
     cur.tool_calls += 1;
     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1650,7 +1482,7 @@ fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, custom:
         "shell" | "bash" => {
             let cmd = text_of("command");
             let base = *step;
-            for (wp, offset) in bash_writes_in_order(cmd, "", cwd, custom) {
+            for (wp, offset) in bash_writes_in_order(cmd, "", cwd, cfg) {
                 cur.edits.push(EditEvent {
                     step: base + offset,
                     path: wp,
@@ -1659,16 +1491,49 @@ fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, custom:
                     added: vec![],
                 });
             }
-            if !no_result {
-                push_checks(cur, base, cmd, ec, &out_s, custom);
+            let dir = resolve_path(cwd, text_of("workdir"));
+            if no_result {
+                push_checks(cur, base, cmd, None, "", &dir, cfg);
+            } else {
+                push_checks(cur, base, cmd, ec, &out_s, &dir, cfg);
+                push_git(cur, base, cmd, ec, &dir);
             }
-            *step = base + command_span(cmd, custom);
+            *step = base + command_span(cmd, cfg);
         }
         _ => {}
     }
 }
 
-fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
+/// A Claude Code tool call, kept until its result arrives.
+#[derive(Debug, Clone)]
+struct ClaudeCall {
+    turn: usize,
+    step: usize,
+    name: String,
+    input: Value,
+    /// The folder the call started in.
+    dir: String,
+}
+
+/// Words of the note that hook mode gives each session, see `protocols::NOTE`.
+const HOOK_MODE_NOTE: &str = "some values in this conversation appear as placeholders such as";
+
+/// Records the placeholders that first appear in the result of `call`.
+fn note_kept(out: &mut Vec<(usize, String, String)>, seen: &mut HashSet<String>, text: &str, call: &ClaudeCall) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("[PRIVATE_") && !text.contains("[SECRET_") && !text.contains("[ACCOUNT_") {
+        return;
+    }
+    for m in re_cached(&RE, r"\[(?:SECRET|PRIVATE_[A-Z]+|ACCOUNT_NUMBER)_\d+\]").find_iter(text).flatten() {
+        if seen.insert(m.as_str().to_string()) {
+            let input = |key: &str| call.input.get(key).and_then(Value::as_str);
+            let from = input("file_path").and_then(|p| p.rsplit('/').next()).or(input("command")).unwrap_or(&call.name);
+            out.push((call.step, one_line(from, 60), m.as_str().to_string()));
+        }
+    }
+}
+
+fn parse_claude_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrace> {
     static EXIT_RE: OnceLock<Regex> = OnceLock::new();
     let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
 
@@ -1676,22 +1541,71 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
     let mut cwd = String::new();
     let mut turns: Vec<Turn> = Vec::new();
     let mut seen_tool_ids: HashSet<String> = HashSet::new();
-    let mut tool_by_id: HashMap<String, (usize, usize, String, Value)> = HashMap::new();
+    let mut tool_by_id: HashMap<String, ClaudeCall> = HashMap::new();
+    // Claude Code keeps the folder of the last `cd`, and each record says where it was.
+    let mut here = String::new();
     let mut step = 0usize;
+    let mut marks = Marks::default();
+    let mut clock: Option<u64> = None;
+    // Tool calls without a result, in the order they started.
+    let mut waiting: Vec<String> = Vec::new();
+    let mut stopped = true;
+    // Whether hook mode covers this session, and the placeholders seen so far.
+    let mut guarded = false;
+    let mut kept: HashSet<String> = HashSet::new();
 
     for obj in records.by_ref() {
+        if obj.is_null() {
+            marks.gaps.push(step);
+            continue;
+        }
         if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        if cwd.is_empty()
-            && let Some(c) = obj.get("cwd").and_then(Value::as_str)
-        {
-            cwd = c.to_string();
+        if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch) {
+            marks.started.get_or_insert(t);
+            marks.ended = marks.ended.max(Some(t));
+            clock = Some(t);
+        }
+        if let Some(c) = obj.get("cwd").and_then(Value::as_str) {
+            if cwd.is_empty() {
+                cwd = c.to_string();
+            }
+            here = c.to_string();
         }
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        // What the user typed while the agent worked, and notes that a background command has ended.
+        let queued = match kind {
+            "attachment" => obj.get("attachment").filter(|a| a.get("type").and_then(Value::as_str) == Some("queued_command")).map(|a| match a.get("prompt") {
+                Some(Value::String(s)) => s.clone(),
+                other => extract_text_content(other),
+            }),
+            "queue-operation" if obj.get("operation").and_then(Value::as_str) == Some("enqueue") => {
+                obj.get("content").and_then(Value::as_str).filter(|c| c.trim_start().starts_with("<task-notification>")).map(str::to_string)
+            }
+            _ => None,
+        };
+        // A hook ended the turn, as when the user stops the agent from the workbench.
+        stopped |= kind == "attachment" && obj.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation");
+        if kind == "attachment" && !guarded {
+            let hook = obj.get("attachment").filter(|a| a.get("hookEvent").and_then(Value::as_str) == Some("SessionStart"));
+            guarded = hook.is_some_and(|a| a.to_string().contains(HOOK_MODE_NOTE));
+        }
+        if let Some(text) = queued {
+            if text.trim_start().starts_with("<task-notification>") {
+                finish_background(&mut turns, &tool_by_id, &text, cfg);
+            } else if let Some(typed) = typed_text(Some(&Value::String(text.clone())))
+                && let Some(cur) = turns.last_mut()
+            {
+                cur.notes.push((step, one_line(typed, 200)));
+            }
+            continue;
+        }
         let Some(msg) = obj.get("message").and_then(Value::as_object) else { continue };
 
         if kind == "user" {
+            let meta = obj.get("isMeta").and_then(Value::as_bool) == Some(true);
+            stopped &= meta;
             match msg.get("content") {
                 Some(Value::String(s)) if !s.trim().is_empty() => {
                     let low = s.to_lowercase();
@@ -1700,30 +1614,18 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                             cur.compactions += 1;
                         }
                     } else if s.trim_start().starts_with("<task-notification>") {
+                        if s.contains("hook blocking error") {
+                            marks.wakes.push((step, clock, s.clone()));
+                        }
+                        finish_background(&mut turns, &tool_by_id, s, cfg);
                         if turns.is_empty() {
-                            turns.push(Turn {
-                                turn_idx: 1,
-                                user_prompt: truncate_chars(s, 400),
-                                tool_calls: 0,
-                                failed_calls: 0,
-                                compactions: 0,
-                                edits: vec![],
-                                checks: vec![],
-                                assistant_texts: vec![],
-                            });
+                            turns.push(new_turn(1, truncate_chars(s, 400), step, clock));
                         }
                     } else {
+                        stopped |= s.trim_start().starts_with("<local-command-");
                         let idx = turns.len() + 1;
-                        turns.push(Turn {
-                            turn_idx: idx,
-                            user_prompt: truncate_chars(s, 400),
-                            tool_calls: 0,
-                            failed_calls: 0,
-                            compactions: 0,
-                            edits: vec![],
-                            checks: vec![],
-                            assistant_texts: vec![],
-                        });
+                        turns.push(new_turn(idx, truncate_chars(s, 400), step, clock));
+                        turns[idx - 1].said.take_if(|_| meta);
                     }
                 }
                 Some(Value::Array(blocks)) => {
@@ -1732,6 +1634,7 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                         let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
                         if bt == "text" {
                             let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                            stopped |= txt.starts_with("[Request interrupted");
                             if !txt.is_empty()
                                 && !txt.starts_with("<system-reminder>")
                                 && !txt.starts_with("[Request interrupted")
@@ -1741,8 +1644,12 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                             }
                         } else if bt == "tool_result" {
                             let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                            waiting.retain(|w| w != tid);
                             let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             let out_s = extract_text_content(b.get("content"));
+                            if guarded && let Some(call) = tool_by_id.get(tid) {
+                                note_kept(&mut marks.kept, &mut kept, &out_s, call);
+                            }
                             let head: String = out_s.chars().take(120).collect();
                             let ec = exit_re
                                 .captures(&head)
@@ -1751,7 +1658,7 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                                 .and_then(|c| c.get(1))
                                 .and_then(|m| m.as_str().parse::<i64>().ok())
                                 .or(if is_err { None } else { Some(0) });
-                            if let Some((t_idx, t_step, t_name, t_inp)) = tool_by_id.get(tid).cloned()
+                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, input: t_inp, dir: t_dir }) = tool_by_id.get(tid).cloned()
                                 && let Some(owner) = turns.get_mut(t_idx)
                             {
                                 let failed = is_err || ec.is_some_and(|c| c != 0);
@@ -1769,10 +1676,15 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                                         // result yet, and the output it printed so far proves nothing.
                                         let background = t_inp.get("run_in_background").and_then(Value::as_bool) == Some(true)
                                             || obj.get("toolUseResult").and_then(|r| r.get("backgroundTaskId")).is_some()
+                                            || out_s.starts_with("Command running in background with ID")
                                             || out_s.contains("moved to the background")
                                             || out_s.contains("manually backgrounded");
-                                        if !background {
-                                            push_checks(owner, t_step, cmd, ec, &out_s, custom);
+                                        if background {
+                                            // Its result comes with a later note, see `finish_background`.
+                                            push_checks(owner, t_step, cmd, None, "", &t_dir, cfg);
+                                        } else {
+                                            push_checks(owner, t_step, cmd, ec, &out_s, &t_dir, cfg);
+                                            push_git(owner, t_step, cmd, ec, &t_dir);
                                         }
                                     }
                                     _ => {}
@@ -1788,16 +1700,8 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                             }
                         } else {
                             let idx = turns.len() + 1;
-                            turns.push(Turn {
-                                turn_idx: idx,
-                                user_prompt: truncate_chars(&joined, 400),
-                                tool_calls: 0,
-                                failed_calls: 0,
-                                compactions: 0,
-                                edits: vec![],
-                                checks: vec![],
-                                assistant_texts: vec![],
-                            });
+                            turns.push(new_turn(idx, truncate_chars(&joined, 400), step, clock));
+                            turns[idx - 1].said.take_if(|_| meta);
                         }
                     }
                 }
@@ -1805,18 +1709,11 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
             }
         } else if kind == "assistant" {
             if turns.is_empty() {
-                turns.push(Turn {
-                    turn_idx: 1,
-                    user_prompt: String::new(),
-                    tool_calls: 0,
-                    failed_calls: 0,
-                    compactions: 0,
-                    edits: vec![],
-                    checks: vec![],
-                    assistant_texts: vec![],
-                });
+                turns.push(new_turn(1, String::new(), step, clock));
             }
             let cur_idx = turns.len() - 1;
+            // `end_turn` and the like end the agent's turn; `tool_use` and a message still being written do not.
+            stopped = matches!(msg.get("stop_reason").and_then(Value::as_str), Some(r) if r != "tool_use" && r != "pause_turn");
             let Some(blocks) = msg.get("content").and_then(Value::as_array) else { continue };
             for b in blocks {
                 let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1831,11 +1728,16 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                         continue;
                     }
                     step += 1;
+                    marks.times.extend(clock.map(|t| (step, t)));
                     turns[cur_idx].tool_calls += 1;
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                     let inp = b.get("input").cloned().unwrap_or(Value::Null);
+                    if let Some(plan) = plan_after(&name, &inp, marks.plans.last().map(|(_, p)| p)) {
+                        marks.plans.push((step, plan));
+                    }
                     if !tid.is_empty() {
-                        tool_by_id.insert(tid, (cur_idx, step, name.clone(), inp.clone()));
+                        waiting.push(tid.clone());
+                        tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), input: inp.clone(), dir: here.clone() });
                     }
                     match name.as_str() {
                         "Edit" => {
@@ -1878,7 +1780,7 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                         "Bash" => {
                             let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
                             let base = step;
-                            for (wp, offset) in bash_writes_in_order(cmd, "", &cwd, custom) {
+                            for (wp, offset) in bash_writes_in_order(cmd, "", &here, cfg) {
                                 turns[cur_idx].edits.push(EditEvent {
                                     step: base + offset,
                                     path: wp,
@@ -1887,14 +1789,24 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
                                     added: vec![],
                                 });
                             }
-                            step = base + command_span(cmd, custom);
+                            step = base + command_span(cmd, cfg);
                         }
                         _ => {}
                     }
                 }
             }
+            if stopped && let Some(i) = turns[cur_idx].assistant_texts.len().checked_sub(1) {
+                turns[cur_idx].closed.push((step, i));
+            }
         }
     }
+
+    if let Some(call) = waiting.last().and_then(|w| tool_by_id.get(w)) {
+        marks.asking = call.name == "AskUserQuestion" || call.name == "ExitPlanMode";
+        marks.busy = (call.name == "Bash").then(|| call.input.get("command").and_then(Value::as_str).unwrap_or("").to_string());
+    }
+    marks.unfinished = !stopped && !marks.asking && !turns.is_empty();
+    marks.waiting = !waiting.is_empty();
 
     let mut evidence = Evidence::default();
     records.finish(&mut evidence);
@@ -1905,7 +1817,29 @@ fn parse_claude_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionT
         cwd,
         turns,
         evidence,
+        marks,
     })
+}
+
+/// A background command has ended: its note names the call that started it and the exit code. The runs of that
+/// call were recorded without a result, and get one now when the exit status is the runner's own.
+fn finish_background(turns: &mut [Turn], tools: &HashMap<String, ClaudeCall>, note: &str, cfg: &OversightConfig) {
+    static ID: OnceLock<Regex> = OnceLock::new();
+    static CODE: OnceLock<Regex> = OnceLock::new();
+    let first = |re: &Regex| re.captures(note).ok().flatten().and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
+    let Some(ClaudeCall { turn, step, input, dir, .. }) = first(re_cached(&ID, r"<tool-use-id>([^<]+)</tool-use-id>")).and_then(|id| tools.get(&id)) else { return };
+    let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
+    let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+    let Some(owner) = turns.get_mut(*turn) else { return };
+    let last = step + command_span(cmd, cfg);
+    let known = |s: usize| (*step..=last).contains(&s);
+    if owner.checks.iter().any(|c| known(c.step)) {
+        // The same note is recorded when it is queued and again when the agent reads it.
+        return;
+    }
+    owner.unknown.retain(|c| !known(c.step));
+    owner.maybe.retain(|m| !known(m.step));
+    push_checks(owner, *step, cmd, Some(code), "", dir, cfg);
 }
 
 /// A Codex tool call waiting for its output: its turn, one step per subcall, and whether the output is a
@@ -1923,10 +1857,13 @@ struct CodexCall {
 struct PendingRun {
     step: usize,
     cmd: String,
+    dir: String,
 }
 
 fn resolve_path(cwd: &str, fp: &str) -> String {
-    if fp.starts_with('/') || cwd.is_empty() {
+    if fp.is_empty() {
+        cwd.to_string()
+    } else if fp.starts_with(['/', '~', '$']) || cwd.is_empty() {
         fp.to_string()
     } else {
         format!("{}/{fp}", cwd.trim_end_matches('/'))
@@ -1997,8 +1934,9 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
 
 /// Record a finished run: the checks its command names, or, for a runner holdback does not know by name,
 /// what its output says about tests.
-fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str, custom: &[CustomRunner]) {
-    if push_checks(turn, step, cmd, exit, output, custom) > 0 {
+fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
+    push_git(turn, step, cmd, exit, dir);
+    if push_checks(turn, step, cmd, exit, output, dir, cfg) > 0 {
         return;
     }
     let failed = match (exit, looks_like_test_pass_output(output)) {
@@ -2007,14 +1945,20 @@ fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output
         (None, _) if runner_failure_summary(output) => true,
         _ => return,
     };
+    // Its own output says that it ran tests, so there is nothing to ask about it.
+    turn.maybe.retain(|m| m.step != step);
     turn.checks.push(CheckEvent {
         step,
         runner: "custom",
         kind: "test",
         cmd: truncate_chars(&strip_heredocs(cmd), 180),
+        label: truncate_chars(&one_line(&strip_heredocs(cmd), 80), 80),
+        suite: truncate_chars(&one_line(&strip_heredocs(cmd), 80), 80),
+        dir: dir.to_string(),
         scoped: false,
         exit_code: exit,
         failed,
+        tests: tests_ran(output),
     });
 }
 
@@ -2026,7 +1970,8 @@ fn record_codex_output(
     call: &CodexCall,
     out_s: &str,
     running: &mut HashMap<i64, PendingRun>,
-    custom: &[CustomRunner],
+    cwd: &str,
+    cfg: &OversightConfig,
 ) {
     if target >= turns.len() || call.turn >= turns.len() {
         return;
@@ -2076,7 +2021,8 @@ fn record_codex_output(
         };
         let step = call.steps[si];
         match &call.subcalls[si] {
-            CodexSubCall::ExecCommand { cmd, .. } => {
+            CodexSubCall::ExecCommand { cmd, workdir } => {
+                let dir = resolve_path(cwd, workdir);
                 let (exit, output) = chunk.map_or((None, ""), |c| (c.exit_code, c.output.as_str()));
                 if exit.is_none()
                     && let Some(sid) = chunk.and_then(|c| c.session_id)
@@ -2084,13 +2030,13 @@ fn record_codex_output(
                     // Still running. A failure summary in what it printed so far decides it; otherwise a later
                     // write_stdin reports how it ended.
                     if runner_failure_summary(output) {
-                        record_run(turn, step, cmd, None, output, custom);
+                        record_run(turn, step, cmd, None, output, &dir, cfg);
                     } else {
-                        running.insert(sid, PendingRun { step, cmd: cmd.clone() });
+                        running.insert(sid, PendingRun { step, cmd: cmd.clone(), dir });
                     }
                     continue;
                 }
-                record_run(turn, step, cmd, exit, output, custom);
+                record_run(turn, step, cmd, exit, output, &dir, cfg);
             }
             CodexSubCall::WriteStdin { session_id } => {
                 let Some(ch) = chunk else { continue };
@@ -2100,7 +2046,7 @@ fn record_codex_output(
                         if (ch.exit_code.is_some() || runner_failure_summary(&ch.output))
                             && let Some(run) = running.remove(&sid)
                         {
-                            record_run(turn, run.step, &run.cmd, ch.exit_code, &ch.output, custom);
+                            record_run(turn, run.step, &run.cmd, ch.exit_code, &ch.output, &run.dir, cfg);
                         }
                     }
                     None => {
@@ -2110,9 +2056,13 @@ fn record_codex_output(
                                 runner: "unknown",
                                 kind: "test",
                                 cmd: "(async test output via write_stdin)".to_string(),
+                                label: "tests".into(),
+                                suite: "tests".into(),
+                                dir: String::new(),
                                 scoped: false,
                                 exit_code: ch.exit_code,
                                 failed: !passed || ch.exit_code.is_some_and(|e| e != 0),
+                                tests: tests_ran(&ch.output),
                             });
                         }
                     }
@@ -2123,7 +2073,7 @@ fn record_codex_output(
     }
 }
 
-fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTrace> {
+fn parse_codex_session(path: &Path, cfg: &OversightConfig) -> Result<SessionTrace> {
     let mut records = JsonlRecords::open(path)?;
     let mut cwd = String::new();
     let mut turns: Vec<Turn> = Vec::new();
@@ -2134,8 +2084,20 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
     let mut waits: HashMap<String, String> = HashMap::new();
     let mut running: HashMap<i64, PendingRun> = HashMap::new();
     let mut step = 0usize;
+    let mut marks = Marks::default();
+    let mut clock: Option<u64> = None;
+    let mut waiting: Vec<String> = Vec::new();
 
     for obj in records.by_ref() {
+        if obj.is_null() {
+            marks.gaps.push(step);
+            continue;
+        }
+        if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch) {
+            marks.started.get_or_insert(t);
+            marks.ended = marks.ended.max(Some(t));
+            clock = Some(t);
+        }
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let pl = obj.get("payload");
 
@@ -2149,18 +2111,13 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
             }
         } else if kind == "event_msg" {
             let pt = pl.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("");
+            if matches!(pt, "task_complete" | "turn_aborted") {
+                marks.unfinished = false;
+            }
             if pt == "task_started" {
+                marks.unfinished = true;
                 let idx = turns.len() + 1;
-                turns.push(Turn {
-                    turn_idx: idx,
-                    user_prompt: String::new(),
-                    tool_calls: 0,
-                    failed_calls: 0,
-                    compactions: 0,
-                    edits: vec![],
-                    checks: vec![],
-                    assistant_texts: vec![],
-                });
+                turns.push(new_turn(idx, String::new(), step, clock));
             } else if pt == "task_complete"
                 && let Some(cur) = turns.last_mut()
                 && let Some(msg_txt) = pl.and_then(|v| v.get("last_agent_message")).and_then(Value::as_str)
@@ -2178,10 +2135,13 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                     && let Some(cur) = turns.last_mut()
                 {
                     if role == "user" {
-                        if cur.user_prompt.is_empty()
-                            && let Some(typed) = typed_text(pobj.get("content"))
-                        {
-                            cur.user_prompt = truncate_chars(typed, 400);
+                        if let Some(typed) = typed_text(pobj.get("content")) {
+                            if cur.user_prompt.is_empty() {
+                                cur.said = typed_message(typed);
+                                cur.user_prompt = truncate_chars(typed, 400);
+                            } else {
+                                cur.notes.push((step, one_line(typed, 200)));
+                            }
                         }
                     } else if role == "assistant" {
                         cur.assistant_texts.push(txt.trim().to_string());
@@ -2189,16 +2149,7 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                 }
             } else if matches!(pt, "custom_tool_call" | "function_call" | "local_shell_call") {
                 if turns.is_empty() {
-                    turns.push(Turn {
-                        turn_idx: 1,
-                        user_prompt: String::new(),
-                        tool_calls: 0,
-                        failed_calls: 0,
-                        compactions: 0,
-                        edits: vec![],
-                        checks: vec![],
-                        assistant_texts: vec![],
-                    });
+                    turns.push(new_turn(1, String::new(), step, clock));
                 }
                 let cur_idx = turns.len() - 1;
                 turns[cur_idx].tool_calls += 1;
@@ -2215,6 +2166,11 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                     let inp = pobj.get("input").or_else(|| pobj.get("arguments")).and_then(Value::as_str);
                     (pobj.get("name").and_then(Value::as_str).unwrap_or(""), inp.unwrap_or("").to_string())
                 };
+                let plan = if name == "exec" { code_mode_plan(&inp) } else { serde_json::from_str(&inp).ok() };
+                let plan_tool = if name == "exec" { "update_plan" } else { name };
+                if let Some(plan) = plan.and_then(|p| plan_after(plan_tool, &p, marks.plans.last().map(|(_, p)| p))) {
+                    marks.plans.push((step + 1, plan));
+                }
                 let (subcalls, plain) = match name {
                     "exec" => (extract_codex_subcalls(&inp), false),
                     "wait" => {
@@ -2233,9 +2189,10 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                 let steps: Vec<usize> = (0..subcalls.len().max(1))
                     .map(|i| {
                         step += 1;
+                        marks.times.extend(clock.map(|t| (step, t)));
                         let s = step;
                         if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i) {
-                            step += command_span(cmd, custom);
+                            step += command_span(cmd, cfg);
                         }
                         s
                     })
@@ -2254,7 +2211,7 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                             }
                         }
                         CodexSubCall::ExecCommand { cmd, workdir } => {
-                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &cwd, custom) {
+                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &cwd, cfg) {
                                 turns[cur_idx].edits.push(EditEvent {
                                     step: s + offset,
                                     path: wp,
@@ -2268,10 +2225,12 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                     }
                 }
                 if !cid.is_empty() {
+                    waiting.push(cid.clone());
                     calls.insert(cid, CodexCall { turn: cur_idx, steps, subcalls, plain });
                 }
             } else if pt == "custom_tool_call_output" || pt == "function_call_output" {
                 let cid = pobj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                waiting.retain(|w| w != cid);
                 let out_s = extract_text_content(pobj.get("output"));
                 // A code-mode script's status is its first line; what it printed follows.
                 let status = out_s.lines().next().unwrap_or("").trim();
@@ -2286,7 +2245,7 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                         && let Some(call) = calls.get(&exec_cid)
                     {
                         let target = calls.get(cid).map_or(call.turn, |w| w.turn);
-                        record_codex_output(&mut turns, target, call, &all, &mut running, custom);
+                        record_codex_output(&mut turns, target, call, &all, &mut running, &cwd, cfg);
                     }
                     continue;
                 }
@@ -2299,10 +2258,25 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
                     cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s.clone()));
                     continue;
                 }
-                record_codex_output(&mut turns, call.turn, call, &out_s, &mut running, custom);
+                record_codex_output(&mut turns, call.turn, call, &out_s, &mut running, &cwd, cfg);
             }
         }
     }
+
+    // A process that never reported how it ended leaves its checks without a result.
+    for run in running.into_values() {
+        let turn = turns.iter().rposition(|t| t.after_step < run.step);
+        if let Some(turn) = turn.and_then(|i| turns.get_mut(i)) {
+            push_checks(turn, run.step, &run.cmd, None, "", &run.dir, cfg);
+        }
+    }
+    marks.waiting = !waiting.is_empty();
+    marks.busy = waiting.last().and_then(|w| calls.get(w)).and_then(|c| {
+        c.subcalls.iter().find_map(|sc| match sc {
+            CodexSubCall::ExecCommand { cmd, .. } => Some(cmd.clone()),
+            _ => None,
+        })
+    });
 
     let mut evidence = Evidence::default();
     records.finish(&mut evidence);
@@ -2313,7 +2287,20 @@ fn parse_codex_session(path: &Path, custom: &[CustomRunner]) -> Result<SessionTr
         cwd,
         turns,
         evidence,
+        marks,
     })
+}
+
+/// The plan in a code-mode script's `tools.update_plan({plan: [{step: "...", status: "..."}]})`, as JSON.
+fn code_mode_plan(js: &str) -> Option<Value> {
+    let start = js.find("tools.update_plan")?;
+    let open = start + js[start..].find('(')?;
+    let body = &js[open..find_matching_paren(js, open)?];
+    let steps: Vec<Value> = body
+        .split('{')
+        .filter_map(|part| Some(serde_json::json!({"step": extract_js_object_field(part, "step")?, "status": extract_js_object_field(part, "status")?})))
+        .collect();
+    (!steps.is_empty()).then(|| serde_json::json!({"plan": steps}))
 }
 
 #[derive(Debug, Clone)]
@@ -2323,28 +2310,32 @@ pub struct SessionInfo {
     pub label: String,
     /// What the session is about: its first typed prompt, or the title OpenCode gave it. Empty when unknown.
     pub title: String,
-    pub size_kb: u64,
     pub modified_unix: u64,
 }
 
 /// Discover Claude Code and Codex transcripts matching `repo_root`, newest first.
 pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
-    let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) else {
-        return Vec::new();
-    };
+    std::env::var("HOME").map(|home| list_sessions_in(Path::new(&home), repo_root)).unwrap_or_default()
+}
+
+/// The same for the clients of the user whose folder is `home`.
+pub fn list_sessions_in(home: &Path, repo_root: &Path) -> Vec<SessionInfo> {
     let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
     let repo_str = canonical.to_string_lossy().to_string();
     let mut candidates: Vec<(SystemTime, &'static str, PathBuf, String)> = Vec::new();
 
-    // 1. Claude Code: ~/.claude/projects/<encoded-cwd>/*.jsonl
-    let encoded = repo_str.replace('/', "-");
-    let claude_proj = home.join(".claude").join("projects").join(&encoded);
-    if let Ok(entries) = std::fs::read_dir(&claude_proj) {
-        for ent in entries.flatten() {
-            let p = ent.path();
+    // 1. Claude Code: ~/.claude/projects/<folder>/*.jsonl, where the folder is the path the session started in with
+    // every character but letters and digits written as a dash. A session may start below the root.
+    let encoded: String = repo_str.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let below = format!("{encoded}-");
+    for dir in std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten() {
+        let name = dir.file_name().to_string_lossy().to_string();
+        if name != encoded && !name.starts_with(&below) {
+            continue;
+        }
+        for p in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().map(|e| e.path()) {
             if p.extension().is_some_and(|e| e == "jsonl")
-                && let Ok(meta) = p.metadata()
-                && let Ok(mt) = meta.modified()
+                && let Ok(mt) = p.metadata().and_then(|m| m.modified())
             {
                 candidates.push((mt, "claude", p, String::new()));
             }
@@ -2363,7 +2354,7 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
     }
 
     // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
-    if let Some(db) = default_opencode_db() {
+    if let Some(db) = default_opencode_db().filter(|db| db.starts_with(home)) {
         let escaped = repo_str.replace('\'', "''");
         let sql = format!(
             "SELECT id, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
@@ -2387,11 +2378,13 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
     }
 
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // `/work/app-2` looks like a folder below `/work/app` once both are written with dashes.
+    let inside = |p: &Path| claude_session_cwd(p).is_none_or(|c| c == repo_str || c.starts_with(&format!("{repo_str}/")));
     candidates
         .into_iter()
+        .filter(|(_, harness, p, _)| *harness != "claude" || inside(p))
         .take(25)
         .map(|(mt, harness, path, title)| {
-            let size_kb = path.metadata().map_or(0, |m| m.len() / 1024);
             let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
                 id.to_string()
@@ -2404,7 +2397,6 @@ pub fn list_sessions(repo_root: &Path) -> Vec<SessionInfo> {
                 harness,
                 label: truncate_chars(&label, 36),
                 title,
-                size_kb,
                 modified_unix,
             }
         })
@@ -2434,6 +2426,12 @@ pub fn session_title(path: &Path) -> String {
         }
     }
     String::new()
+}
+
+/// The folder a Claude Code session started in, from its first record that names one.
+fn claude_session_cwd(path: &Path) -> Option<String> {
+    let lines = BufReader::new(File::open(path).ok()?).lines().map_while(Result::ok).take(40);
+    lines.filter(|l| l.contains("\"cwd\"")).find_map(|l| serde_json::from_str::<Value>(&l).ok()?.get("cwd")?.as_str().map(str::to_string))
 }
 
 /// The text a person typed in a user message. The harness sends its own context as user messages too:
@@ -2517,6 +2515,184 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oversight::checks::classify_checks_in_cmd;
+
+    /// A made-up Claude Code session that `play` writes, read back.
+    fn written(name: &str, play: impl FnOnce(&mut crate::oversight::scribe::Scribe)) -> SessionTrace {
+        let dir = std::env::temp_dir().join(format!("hb-trace-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let mut w = crate::oversight::scribe::Scribe::new(&path, Path::new("/w/app"), 1_790_000_000, 0);
+        play(&mut w);
+        let trace = parse_session(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        trace
+    }
+
+    #[test]
+    fn what_a_person_typed_is_told_from_what_the_client_wrote() {
+        for (row, typed) in [
+            ("Fix the totals", Some("Fix the totals")),
+            ("  two\n lines ", Some("two lines")),
+            ("<command-name>/holdback:next</command-name>\n<command-args>now</command-args>", Some("/holdback:next now")),
+            ("<command-message>x</command-message>", None),
+            ("<pasted_content id=\"1\">log line</pasted_content>\nWhy does this fail?", Some("log line Why does this fail?")),
+            ("<task-notification><status>completed</status></task-notification>", None),
+            ("<system-reminder>x</system-reminder>", None),
+            ("[Request interrupted by user]", None),
+            ("# AGENTS.md instructions for /w/app", None),
+            ("Caveat: the messages below were generated by the user while running local commands", None),
+            ("", None),
+        ] {
+            assert_eq!(typed_message(row).as_deref(), typed, "{row}");
+        }
+    }
+
+    #[test]
+    fn times_are_read_with_their_zone() {
+        for (iso, at) in [("1970-01-02T00:00:00.000Z", Some(86_400)), ("2024-02-29T12:00:00Z", Some(1_709_208_000)), ("2024-02-29T14:30:00+02:30", Some(1_709_208_000)), ("2024-02-29T07:00:00.5-05:00", Some(1_709_208_000)), ("yesterday", None), ("", None)] {
+            assert_eq!(epoch(iso), at, "{iso}");
+        }
+        let now = 1_790_000_123;
+        assert_eq!(epoch(&crate::oversight::scribe::iso(now)), Some(now));
+    }
+
+    #[test]
+    fn commits_and_files_put_back_are_read_from_the_commands() {
+        let read = |cmd: &str, exit: i64| {
+            let t = written("git", |w| {
+                w.user("Go");
+                w.run(cmd, exit, "");
+            });
+            (t.turns[0].commits.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), t.turns[0].reverts.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>())
+        };
+        let made = |cmd: &str| read(cmd, 0).0;
+        assert_eq!(made("git add -A && git commit -m \"Round totals; keep cents\""), ["Round totals; keep cents"]);
+        assert_eq!(made("git -C sub -c user.name=x commit -am 'One'"), ["One"]);
+        assert_eq!(made("git commit -m \"$(cat <<'EOF'\nTwo\nEOF\n)\""), [""], "the message is not on the command line");
+        assert_eq!(made("git commit --dry-run -m x"), Vec::<String>::new());
+        assert_eq!(made("echo 'git commit -m x'"), Vec::<String>::new());
+        assert_eq!(read("git commit -m x", 1).0, Vec::<String>::new(), "a hook refused it");
+        let back = |cmd: &str| read(cmd, 0).1;
+        assert_eq!(back("git checkout -- src/a.rs 'b.rs'"), ["/w/app/src/a.rs", "/w/app/b.rs"]);
+        assert_eq!(back("git restore src/a.rs"), ["/w/app/src/a.rs"]);
+        for all in ["git checkout .", "git reset --hard HEAD~1", "git stash", "git stash push"] {
+            assert_eq!(back(all), ["."], "{all}");
+        }
+        for none in ["git checkout main", "git checkout -b fix", "git restore --staged a.rs", "git reset HEAD a.rs", "git stash pop", "git status"] {
+            assert_eq!(back(none), Vec::<String>::new(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_background_run_gets_its_result_from_the_note() {
+        let run = |end: &'static str| {
+            written("background", |w| {
+                w.user("Go");
+                let id = w.behind("cargo test");
+                w.edit("src/a.rs", "a", "b");
+                for id in ["toolu_99", &id, &id] {
+                    w.ended(id, end);
+                }
+            })
+        };
+        let of = |t: &SessionTrace| (t.turns[0].checks.iter().map(|c| c.failed).collect::<Vec<_>>(), t.turns[0].unknown.len());
+        assert_eq!(of(&run("completed (exit code 0)")), (vec![false], 0), "noted twice, counted once");
+        assert_eq!(of(&run("failed (exit code 101)")), (vec![true], 0));
+        assert_eq!(of(&run("was stopped")), (vec![], 1), "nobody knows how it ended");
+        let t = run("completed (exit code 0)");
+        assert!(t.turns[0].checks[0].step < t.turns[0].edits[0].step, "it ran on the code from before the edit");
+    }
+
+    #[test]
+    fn the_marks_say_where_a_session_stands() {
+        let stands = |t: &SessionTrace| (t.marks.unfinished, t.marks.waiting, t.marks.asking);
+        let ended = written("ended", |w| {
+            w.user("Go");
+            w.run("ls", 0, "a");
+            w.says("Done.");
+        });
+        assert_eq!(stands(&ended), (false, false, false));
+        assert_eq!((ended.marks.started, ended.marks.ended), (Some(1_790_000_000), Some(1_790_000_012)));
+        let busy = written("busy", |w| {
+            w.user("Go");
+            w.start("cargo test --release");
+        });
+        assert_eq!((stands(&busy), busy.marks.busy.as_deref()), ((true, true, false), Some("cargo test --release")));
+        let asks = written("asks", |w| {
+            w.user("Go");
+            w.call("AskUserQuestion", serde_json::json!({"questions": []}));
+        });
+        assert_eq!(stands(&asks), (false, true, true), "it waits for the user, not for a command");
+        let stopped = written("stopped", |w| {
+            w.user("Go");
+            w.run("ls", 0, "a");
+            w.user("[Request interrupted by user]");
+        });
+        assert!(!stopped.marks.waiting);
+        // The way a hook ends a turn, which is how the workbench stops an agent.
+        let halted = written("halted", |w| {
+            w.user("Go");
+            w.run("ls", 0, "a");
+            w.raw(r#"{"type":"attachment","attachment":{"type":"hook_stopped_continuation","hookEvent":"PostToolUse"}}"#);
+        });
+        assert!(!halted.marks.unfinished);
+        let torn = written("torn", |w| {
+            w.user("Go");
+            w.run("ls", 0, "a");
+            w.raw("{torn");
+            w.says("Done.");
+        });
+        assert_eq!(torn.marks.gaps.len(), 1);
+        assert!(!torn.evidence.is_complete());
+    }
+
+    #[test]
+    fn a_plan_is_kept_after_each_change() {
+        let t = written("plan", |w| {
+            w.user("Go");
+            w.plan(&[("now", "Read"), ("later", "Fix")]);
+            w.plan(&[("done", "Read"), ("now", "Fix")]);
+            let create = w.call("TaskCreate", serde_json::json!({"subject": "Test", "description": "x"}));
+            w.result(&create, "Task #3 created", false);
+        });
+        let states: Vec<Vec<&str>> = t.marks.plans.iter().map(|(_, p)| p.iter().map(|s| s.state).collect()).collect();
+        assert_eq!(states[..2], [vec!["in_progress", "pending"], vec!["completed", "in_progress"]]);
+        assert_eq!(t.marks.plans[1].1[1].text, "Fix");
+        assert!(t.marks.plans[0].0 < t.marks.plans[1].0);
+    }
+
+    #[test]
+    fn values_that_hook_mode_kept_are_counted_once() {
+        let ph = |label: &str, n: usize| format!("[{label}_{n}]");
+        let t = written("kept", |w| {
+            w.raw(&serde_json::json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "content": crate::protocols::NOTE}}).to_string());
+            w.user("Go");
+            let id = w.call("Read", serde_json::json!({"file_path": "/w/app/.env"}));
+            w.result(&id, &format!("KEY={} MAIL={}", ph("SECRET", 1), ph("PRIVATE_EMAIL", 2)), false);
+            w.run("cat .env", 0, &ph("SECRET", 1));
+            w.run("cat notes", 0, &format!("{} and [PRIVATE] and [SECRET_x]", ph("PRIVATE_PERSON", 3)));
+        });
+        assert_eq!(t.marks.kept.iter().map(|(_, from, _)| from.as_str()).collect::<Vec<_>>(), [".env", ".env", "cat notes"]);
+        assert_eq!(t.marks.kept[2].2, ph("PRIVATE_PERSON", 3));
+        let open = written("open", |w| {
+            w.user("Go");
+            w.run("cat docs", 0, &ph("SECRET", 1));
+        });
+        assert!(open.marks.kept.is_empty(), "a session without hook mode only quotes one");
+    }
+
+    #[test]
+    fn words_typed_while_the_agent_works_are_notes() {
+        let t = written("notes", |w| {
+            w.user("Go");
+            w.run("ls", 0, "a");
+            w.note("Mind the clock");
+            w.note("<task-notification>x</task-notification>");
+            w.run("ls", 0, "a");
+        });
+        assert_eq!((t.turns.len(), t.turns[0].notes.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>()), (1, vec!["Mind the clock"]));
+    }
 
     #[test]
     fn codex_subcalls_align_slots_with_write_stdin() {
@@ -2525,15 +2701,6 @@ mod tests {
         assert_eq!(sub.len(), 2);
         assert!(matches!(sub[0], CodexSubCall::WriteStdin { .. }));
         assert!(matches!(sub[1], CodexSubCall::ExecCommand { ref cmd, .. } if cmd.contains("node --check")));
-    }
-
-    #[test]
-    fn strip_heredocs_prevents_false_check_classification() {
-        let cmd = "python3 - <<'EOF'\n# cargo clippy --release\nopen('a.txt','w').write('pytest')\nEOF\n";
-        assert!(classify_checks_in_cmd(cmd).is_empty());
-        let real = "cargo clippy --release && cargo test --release";
-        let kinds: Vec<_> = classify_checks_in_cmd(real).into_iter().map(|h| h.kind).collect();
-        assert_eq!(kinds, vec!["lint", "test"]);
     }
 
     #[test]
@@ -2674,30 +2841,6 @@ mod tests {
         let inconsistent = "FAILED tests/test_count.py::test_bound\n5 passed in 0.01s\n42 passed in 0.02s";
         assert!(ordered_pytest_summaries(cmd, &hits, inconsistent).is_none());
         assert!(ordered_pytest_summaries("pytest a & pytest b", &classify_checks_in_cmd("pytest a & pytest b"), output).is_none());
-    }
-
-    #[test]
-    fn quoted_runner_names_are_not_checks() {
-        for cmd in [
-            r#"git commit -m "fix parser; cargo test passes""#,
-            r#"echo "build && pytest""#,
-            "grep -n 'x | pytest' notes.txt",
-        ] {
-            assert!(classify_checks_in_cmd(cmd).is_empty(), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn exit_status_belongs_to_the_runner_only_when_nothing_else_decides_it() {
-        let reliable = |cmd: &str| classify_checks_in_cmd(cmd).iter().find(|h| h.kind == "test").map(|h| h.exit_reliable);
-        assert_eq!(reliable("pytest -q | tail -3"), Some(false));
-        assert_eq!(reliable("cd pkg && pytest -q"), Some(true));
-        assert_eq!(reliable("pytest -q || true"), Some(false));
-        assert_eq!(reliable("pytest -q; echo done"), Some(false));
-        assert_eq!(reliable("set -e\npytest -q\necho done"), Some(true));
-        assert_eq!(reliable("set -o pipefail; pytest -q | tee log.txt"), Some(true));
-        assert_eq!(reliable("pytest -q &"), Some(false));
-        assert_eq!(reliable("cargo test 2>&1 && echo ok"), Some(true));
     }
 
     #[test]
@@ -2923,22 +3066,40 @@ mod tests {
     }
 
     #[test]
-    fn line_continuation_counts_as_whitespace() {
-        for cmd in ["cd repo && \\\n  cargo test --release", "RUST_BACKTRACE=1 \\\n  cargo test", "cd repo; \\\n  pytest -q"] {
-            let hits = classify_checks_in_cmd(cmd);
-            assert_eq!(hits.iter().map(|h| h.kind).collect::<Vec<_>>(), vec!["test"], "{cmd}");
+    fn the_end_of_the_output_tells_how_a_piped_run_ended() {
+        let end = |cmd: &str, out: &str| check_outcome(&classify_checks_in_cmd(&format!("{cmd} 2>&1 | tail -5")).remove(0), Some(0), out).map(|failed| !failed);
+        for (cmd, passed, failed) in [
+            ("npx vitest run", " Test Files  3 passed (3)\n      Tests  41 passed (41)", " Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 40 passed (41)"),
+            ("npx jest", "Tests:       2 skipped, 12 passed, 14 total", "Tests:       1 failed, 12 passed, 13 total"),
+            ("node --test", "ℹ pass 9\nℹ fail 0", "ℹ pass 8\nℹ fail 1"),
+            ("npx mocha", "  24 passing (1s)", "  23 passing (1s)\n  1 failing"),
+            ("npx playwright test", "  12 passed (3.2s)", "  1 failed\n  11 passed (3.2s)"),
+            ("bundle exec rspec", "31 examples, 0 failures", "31 examples, 2 failures"),
+            ("vendor/bin/phpunit", "OK (18 tests, 40 assertions)", "FAILURES!\nTests: 18, Assertions: 40, Failures: 1."),
+            ("./gradlew test", "BUILD SUCCESSFUL in 4s", "BUILD FAILED in 4s"),
+            ("mvn test", "[INFO] BUILD SUCCESS", "[INFO] BUILD FAILURE"),
+            ("dotnet test", "Passed!  - Failed:     0, Passed:    12, Skipped:     0, Total:    12", "Failed!  - Failed:     1, Passed:    11, Skipped:     0, Total:    12"),
+            ("swift test", "Executed 6 tests, with 0 failures (0 unexpected) in 0.1 seconds", "Executed 6 tests, with 1 failure (0 unexpected) in 0.1 seconds"),
+            ("ctest", "100% tests passed, 0 tests failed out of 22", "91% tests passed, 2 tests failed out of 22"),
+            ("mix test", "12 tests, 0 failures", "12 tests, 1 failure"),
+            ("go test ./...", "ok  \tacme/billing\t0.412s", "FAIL\tacme/billing\t0.412s"),
+            ("xcodebuild test -scheme App", "** TEST SUCCEEDED **", "** TEST FAILED **"),
+            ("cargo test", "test result: ok. 4 passed; 0 failed", "test result: FAILED. 3 passed; 1 failed"),
+            ("pytest", "4 passed in 0.12s", "1 failed, 3 passed in 0.12s"),
+        ] {
+            assert_eq!((end(cmd, passed), end(cmd, failed), end(cmd, "compiling ...")), (Some(true), Some(false), None), "{cmd}");
         }
     }
 
     #[test]
-    fn set_e_and_or_lists_decide_whose_exit_it_is() {
-        let reliable = |cmd: &str| classify_checks_in_cmd(cmd).first().map(|h| h.exit_reliable);
-        assert_eq!(reliable("set -euo pipefail\ncargo clippy -- -D warnings && echo clean\ngit status --short"), Some(false));
-        assert_eq!(reliable("set -e\ncd pkg && cargo test --release\ngit status --short"), Some(false));
-        assert_eq!(reliable("set -e\nset +e\npytest -q\necho done"), Some(false));
-        assert_eq!(reliable("pytest -q\nset -e\necho done"), Some(false));
-        assert_eq!(reliable("set -e\npytest -q\ncd docs && make html\necho done"), Some(true));
-        assert_eq!(reliable("test -x target/release/app || cargo build --release"), Some(false));
+    fn a_missing_tool_or_a_stopped_command_is_no_result() {
+        for (exit, out) in [(127, "zsh: command not found: pytest"), (1, "/usr/bin/python3: No module named pytest"), (1, "npm error Missing script: \"test\""), (2, "make: *** No rule to make target `test'.  Stop.")] {
+            assert!(never_started(Some(exit), out), "{out}");
+        }
+        assert!(!never_started(Some(1), "ModuleNotFoundError: No module named 'acme'"));
+        let mut turn = Turn::default();
+        push_checks(&mut turn, 1, "cargo test", Some(143), "Command timed out after 2m 0.0s", "", &OversightConfig::default());
+        assert!(turn.checks.is_empty() && turn.unknown.len() == 1);
     }
 
     #[test]
@@ -3030,7 +3191,7 @@ mod tests {
         let parsed = parse_rows("rollout-hb-poll", &rows);
         assert!(parsed.turns[0].checks.is_empty());
         let checks: Vec<_> = parsed.turns[1].checks.iter().map(|c| (c.runner, c.step, c.failed, c.exit_code)).collect();
-        assert_eq!(checks, vec![("custom", 1, true, Some(2))]);
+        assert_eq!(checks, vec![("target", 1, true, Some(2))]);
     }
 
     #[test]
@@ -3043,7 +3204,7 @@ mod tests {
                 "c1",
                 "Process running with session ID 9\nOutput:\ntest result: FAILED. 3 passed; 1 failed\n     Running tests/integration.rs\n",
             ),
-            codex_call("function_call", "exec_command", "c2", serde_json::json!({"cmd": "make test-all"}).to_string()),
+            codex_call("function_call", "exec_command", "c2", serde_json::json!({"cmd": "sh run_everything.sh"}).to_string()),
             codex_output("function_call_output", "c2", "Process exited with code 2\nOutput:\n1 failed, 30 passed in 4.20s\n"),
         ]);
         let parsed = parse_rows("rollout-hb-summaries", &rows);
@@ -3608,39 +3769,5 @@ mod evidence_tests {
             "test result: FAILED. 3 passed; 1 failed\ntest result: ok. 4 passed; 0 failed",
         );
         assert!(events(&t).iter().filter(|e| e.1 == "check").all(|e| e.3), "{:?}", events(&t));
-    }
-
-    #[test]
-    fn arguments_that_select_part_of_a_suite_are_scoped() {
-        let scoped = |cmd: &str| classify_checks_in_cmd(cmd).first().map(|h| h.scoped);
-        for cmd in [
-            "cargo test --lib",
-            "cargo test --release --doc",
-            "cargo test parser",
-            "cargo test -- --ignored",
-            "cargo test -- --skip slow",
-            "pytest tests/unit",
-            "pytest -m fast",
-            "pytest --lf",
-            "python -m pytest --deselect tests/test_a.py::test_x",
-            "go test ./internal/...",
-            "go test -run TestParse ./...",
-        ] {
-            assert_eq!(scoped(cmd), Some(true), "{cmd}");
-        }
-        for cmd in [
-            "cargo test",
-            "cargo test --release --all-targets",
-            "cargo test -p holdback --features demo",
-            "cargo test -- --nocapture",
-            "cargo test 2>&1 | tail -5",
-            "pytest",
-            "pytest -q tests/",
-            "python3 -m pytest -x --tb short",
-            "go test ./...",
-            "go test -count 1 ./...",
-        ] {
-            assert_eq!(scoped(cmd), Some(false), "{cmd}");
-        }
     }
 }

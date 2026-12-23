@@ -1,5 +1,5 @@
 {
   "name": "holdback",
   "owner": {"name": "holdback"},
-  "plugins": [{"name": "holdback", "source": "./plugins/claude-code", "description": "Local privacy proxy for Claude Code."}]
+  "plugins": [{"name": "holdback", "source": "./plugins/claude-code", "description": "Shows what a Claude Code session left open, and keeps private data on your computer."}]
 }

@@ -7,19 +7,22 @@ rehydra (its tags, restored).
 Answers are kept in bench/results/answers.jsonl with a digest of the prompt they answer, so after a change of
 detector or rules only the prompts that changed are sent again.
 Needs DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, BAILIAN_API_KEY and BAILIAN_BASE_URL.
-Usage: uv run python bench/task_eval.py [--runs 3] [--models deepseek,claude,qwen] [--conds raw,codex,presidio,rehydra,refined]"""
+Usage: uv run python bench/manual/task_eval.py [--runs 3] [--models deepseek,claude,qwen] [--conds raw,codex,presidio,rehydra,refined]"""
 import argparse
 import hashlib
 import json
 import os
 import re
+import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import anthropic
 from openai import OpenAI
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the modules in bench/
 from families import generate
 from spans import COMPARED, RESULTS, merged, spans
 

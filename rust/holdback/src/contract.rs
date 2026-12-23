@@ -49,6 +49,9 @@ fn usage_lists_every_1x_command_and_flag() {
         ("holdback hook", &[]),
         ("holdback --version", &[]),
         // preview commands: the names are kept
+        ("holdback next", &[]),
+        ("holdback board", &[]),
+        ("holdback demo", &[]),
         ("holdback audit", &[]),
         ("holdback watch", &[]),
         ("holdback lock", &[]),
@@ -243,4 +246,42 @@ fn a_failed_save_keeps_the_earlier_file() {
     let (placeholder, _) = saved["values"].as_object().unwrap().iter().next().unwrap();
     assert!(restores(&vault, placeholder, "s1"), "the earlier entry no longer restores");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The program, the Claude Code plugin and the page are released together under one version, the changelog's newest.
+#[test]
+fn one_version_for_everything() {
+    let files = [
+        ("plugin.json", include_str!("../../../plugins/claude-code/.claude-plugin/plugin.json")),
+        ("package.json", include_str!("../../../web/oversight/package.json")),
+    ];
+    for (file, text) in files {
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["version"], crate::setup::VERSION, "{file}");
+    }
+    let newest = include_str!("../../../CHANGELOG.md").lines().find_map(|line| line.strip_prefix("## ")).unwrap();
+    assert!([crate::setup::VERSION, "Unreleased"].contains(&newest), "the changelog starts with {newest}");
+}
+
+/// SECURITY.md says which tests show each guarantee: every row names at least one, and each test and script it names
+/// exists. A name that ends in `*` stands for all tests that start with it.
+#[test]
+fn every_security_guarantee_names_a_test_that_exists() {
+    let listed = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").output().unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let tests: Vec<&str> = listed.lines().filter_map(|line| line.strip_suffix(": test")).collect();
+    let table = include_str!("../../../SECURITY.md").lines().filter(|line| line.starts_with("| "));
+    let rows: Vec<&str> = table.filter(|line| !line.starts_with("| Guarantee |") && !line.starts_with("| --- |")).collect();
+    assert!(!rows.is_empty(), "SECURITY.md has no table of guarantees");
+    for row in rows {
+        let (guarantee, shown_by) = row.trim_matches(['|', ' ']).rsplit_once(" | ").unwrap();
+        let (scripts, named): (Vec<&str>, Vec<&str>) = shown_by.split('`').skip(1).step_by(2).partition(|name| name.starts_with("bench/"));
+        assert!(!named.is_empty(), "no test shows this guarantee: {guarantee}");
+        for name in named {
+            let exists = name.strip_suffix('*').map_or(tests.contains(&name), |start| tests.iter().any(|test| test.starts_with(start)));
+            assert!(exists, "there is no test `{name}`, which shows this guarantee: {guarantee}");
+        }
+        for script in scripts {
+            assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(script).exists(), "there is no {script}, which shows this guarantee: {guarantee}");
+        }
+    }
 }

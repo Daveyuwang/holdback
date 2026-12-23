@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState } from "react";
+import { Icon, Logo } from "./icons";
+import { useSteady } from "./picture";
+import type { List, Listed } from "./types";
+import { L, choose, useChoice, when } from "./words";
+
+/** Those with something open first, then the newest. */
+export const byNeed = (a: Listed, b: Listed) => Number(b.open > 0) - Number(a.open > 0) || b.at - a.at;
+
+/** The same picture, four pixels high. */
+const Mini = ({ s }: { s: Listed }) => (
+  <span className="mini">
+    {s.mini.map(([state, width], i) => (
+      <i key={i} className={state} style={{ flex: width }} />
+    ))}
+  </span>
+);
+
+function Choice({ name, options, value }: { name: "lang" | "theme"; options: [value: string, sign: React.ReactNode, label: string][]; value: string }) {
+  return (
+    <span className="segs" role="group">
+      {options.map(([v, sign, label]) => (
+        <button key={v} aria-pressed={value === v} aria-label={label} data-tip={label} onClick={() => choose(name, v)}>
+          {sign}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+/** What stayed here, the appearance and the language. */
+export function Keys({ guarded, here, openKept }: { guarded: boolean | null; here: boolean; openKept: () => void }) {
+  const { lang, theme } = useChoice();
+  const [menu, setMenu] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const click = (e: Event) => !box.current?.contains(e.target as Node) && setMenu(false);
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMenu(false);
+      box.current?.querySelector("button")?.focus();
+    };
+    document.addEventListener("click", click);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("click", click);
+      document.removeEventListener("keydown", key);
+    };
+  }, [menu]);
+  const kept = L("Kept on this computer", "留在本机");
+  return (
+    <>
+      <button className={`btn icon keys${guarded === false ? " off" : ""}`} aria-label={kept} data-tip={kept} aria-current={here ? "page" : undefined} onClick={openKept}>
+        <Icon name={guarded === false ? "unlock" : "lock"} />
+      </button>
+      <span className="drop" ref={box}>
+        <button className="btn icon" aria-expanded={menu} aria-label={L("Appearance and language", "外观和语言")} data-tip={menu ? undefined : L("Appearance and language", "外观和语言")} onClick={() => setMenu(!menu)}>
+          <Icon name="theme" />
+        </button>
+        {menu && (
+          <span className="menu">
+            <Choice
+              name="theme"
+              value={theme}
+              options={[
+                ["system", <Icon name="screen" />, L("Follow the system", "跟随系统")],
+                ["light", <Icon name="sun" />, L("Light", "浅色")],
+                ["dark", <Icon name="moon" />, L("Dark", "深色")],
+              ]}
+            />
+            <Choice
+              name="lang"
+              value={lang}
+              options={[
+                ["zh", "中", "中文"],
+                ["en", "EN", "English"],
+              ]}
+            />
+          </span>
+        )}
+      </span>
+    </>
+  );
+}
+
+/** The sessions of the repository, those with something open first. They keep their places while you look. */
+export function Rail({ list, current, kept, pick, open, keys, leave }: { list: List; current: string; kept: boolean; pick: (id: string) => void; open: boolean; keys: React.ReactNode; leave: () => void }) {
+  const order = useSteady([...list.sessions].sort(byNeed).map((s) => s.id));
+  return (
+    <aside className={`rail${open ? " open" : ""}`}>
+      <div className="brand">
+        <Logo />
+        holdback
+        {keys}
+      </div>
+      <p className="proj mono" title={list.repo}>
+        {list.name}
+        {list.example && (
+          <button className="chip" aria-label={L("Close the example", "关闭示例")} data-tip={L("Close the example", "关闭示例")} onClick={leave}>
+            {L("Example", "示例")}
+            <Icon name="cross" />
+          </button>
+        )}
+      </p>
+      <nav aria-label={L("Sessions", "会话")}>
+        {order.map((id) => {
+          const s = list.sessions.find((x) => x.id === id)!;
+          return (
+            <button key={id} className="ses" title={s.title} aria-current={id !== current ? undefined : kept ? "true" : "page"} onClick={() => pick(id)}>
+              <b>{s.title}</b>
+              {s.open > 0 && (
+                <i className="n">
+                  {s.open}
+                  <span className="sr">{L(" open", " 件待办")}</span>
+                </i>
+              )}
+              <Mini s={s} />
+              <small>
+                {s.running && <i className="pulse" />}
+                {s.who}&ensp;{when(s.at)}
+              </small>
+            </button>
+          );
+        })}
+      </nav>
+    </aside>
+  );
+}

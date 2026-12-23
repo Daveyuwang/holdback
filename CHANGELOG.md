@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.1.0
+
+holdback now opens with what your coding agent left open and sends it back to the agent. The proxy and its
+placeholders work as before, and the [1.x stability commitments](docs/usage.md#stability-in-1x) still hold. Update
+the Claude Code plugin together with the program. From now on both have the same version number. The install script
+restarts a background proxy. After a Homebrew upgrade, `holdback doctor` tells you whether to restart it yourself.
+
+- **A new workbench.** `holdback` with nothing after it opens the sessions of a repository. The page shows what the
+  agent said above a picture of what it ran and changed. Yellow marks what is still open, such as a failed test that
+  never ran again, code changed after the last test, a changed line that no test reached, or a CI change that the
+  agent did not mention. It has a light and a dark theme, in English and Chinese. `holdback demo` opens a made-up
+  project with an agent that only pretends. [Session review](docs/usage.md#session-review)
+- **Send the rest back.** The page writes a request for everything open, and Enter hands it to the same Claude Code or
+  Codex session. An idle Claude Code agent starts at once. A working one reads it after its current step and can be
+  stopped from the page. Tab adds the next step that the agent suggested. For other sessions the page copies the text.
+  Claude Code needs plugin 1.1.0. [Send the rest back](docs/usage.md#send-the-rest-back)
+- **Boards for long tasks.** A long session opens as a board with a row for each step of the agent's plan, the number
+  of tests over time and a mark where you last looked. `holdback board --track` follows a number that a command
+  prints. [Follow a long task](docs/usage.md#follow-a-long-task)
+- **In the terminal.** `holdback next` prints what is open as a request, and `/holdback:next` hands it to the agent in
+  Claude Code. The plugin says in one line when a turn leaves something open. `holdback audit --fail-on-issues` exits
+  with 1 while something is open. **PR** copies a table for a pull request. `--help` after any command now prints the
+  usage. Until now, `holdback serve --help` started the proxy.
+- **See what stays on your computer.** The page lists the values kept from the model in each session. Press and hold
+  one to look at it, or let it through. Switches turn protection on for each client and decide whether names and
+  contact details stay. The new optional key `keep_kinds` in `lists.json` holds that choice, and 1.0.0 ignores it.
+  `holdback status` and `holdback doctor` name each kind that you let through. The default has not changed.
+- **A password below its key.** 1.0.0 looked only at the rest of the line. After `password: |` in YAML, `password = (` in
+  Python or `TOKEN=\` in a shell it could replace the mark and send the password on the next line. It now replaces the
+  password and leaves the mark.
+- **Fewer wrong replacements.** holdback leaves more of a developer's ordinary text alone: counts in a report such as
+  `held 22`, npm packages with a scope, image digests, CSS colors, run numbers, `token_type: bearer`, Helm and GitHub
+  Actions templates, and code beside a key such as `password = request.form["password"]`. The default setup now makes
+  1 wrong replacement per 100 KB of held-out developer output, down from 3, and still covers all 42 planted values. It
+  misses the same number of values on the five public datasets as before.
+  [Developer output](docs/benchmarks.md#developer-output)
+- **Finding and reading sessions.** holdback finds sessions that began in a subfolder and repositories reached through
+  a link. A passing test counts only for the code it covers. A later session that runs the tests, or a commit, settles
+  what an earlier session left open. The page asks about a command that it does not know.
+- **Removed from the page:** the review notes, the timeline and the lock buttons. `holdback lock` still locks files,
+  and a change to a locked file turns yellow.
+- **Tests.** CI now drives the whole page in Chrome, and the plugin's messages with a pretend client. It sends invented
+  keys and personal details through 33 fields of the three protocols, keeps 435 ordinary texts unchanged, and checks that
+  each guarantee in [SECURITY.md](SECURITY.md) names a test that exists. Scripts that call a real model moved to
+  `bench/manual/`. [What they check](docs/benchmarks.md#session-review)
+
 ## 1.0.0
 
 The [1.x stability commitments](docs/usage.md#stability-in-1x) cover privacy commands, proxy routes,
@@ -29,6 +75,10 @@ failed save. Session review remains a preview.
   now separate full, partial and missed replacements. On the public CredData sample, the default configuration
   fully covered 641 of 998 labeled credentials, partly covered 65 and missed 292. A human usability study is
   still pending.
+
+## Before 1.0.0
+
+These versions were previews. Their tags and downloads were removed when 1.1.0 came out.
 
 ## 0.7.0
 

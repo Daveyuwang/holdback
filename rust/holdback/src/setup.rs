@@ -13,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The oldest Claude Code plugin whose hooks this binary answers.
 const MIN_PLUGIN: &str = "0.3.0";
+/// The oldest plugin that carries messages from the workbench to a session.
+const MESSAGE_PLUGIN: &str = "1.1.0";
+const UPDATE_PLUGIN: &str = "claude plugin marketplace update holdback && claude plugin update holdback@holdback";
 /// Where Claude Code finds the plugin. HOLDBACK_MARKETPLACE overrides it, for a local checkout.
 const MARKETPLACE: &str = "Daveyuwang/holdback";
 
@@ -24,7 +27,7 @@ const CODEX_APP_BINS: &[&str] = &[
 ];
 
 /// The variable Codex reads the upstream key from when `init` makes holdback its model provider.
-const CODEX_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const CODEX_KEY_ENV: &str = "OPENAI_API_KEY";
 
 const CLAUDE_EXTRA_BINS: &[&str] = &["/opt/homebrew/bin/claude"];
 
@@ -1578,7 +1581,7 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                         "harness claude",
                         Some(false),
                         format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}", p["version"]),
-                        "claude plugin marketplace update holdback && claude plugin update holdback@holdback",
+                        UPDATE_PLUGIN,
                     ),
                     Some(p) => {
                         let ver = p["version"].as_str().unwrap_or("?");
@@ -1603,7 +1606,11 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                                 (true, false) => "hook mode (desktop and terminal; `holdback run claude` uses proxy mode)",
                                 _ => "proxy mode (terminal only; desktop app needs HOLDBACK_HOOKS=1)",
                             };
-                            Check::new("harness claude", Some(true), format!("plugin {ver} ({scope} scope), {mode}"), "")
+                            let mut detail = format!("plugin {ver} ({scope} scope), {mode}");
+                            if older(ver, MESSAGE_PLUGIN) {
+                                detail += &format!(". The workbench sends messages through plugin {MESSAGE_PLUGIN} or later: {UPDATE_PLUGIN}");
+                            }
+                            Check::new("harness claude", Some(true), detail, "")
                         }
                     }
                 };
@@ -1740,22 +1747,42 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
     (checks, clients)
 }
 
-/// Claude Code's settings env: user, then project, then local, each over the one before.
-fn claude_settings_env(env: &Env) -> serde_json::Map<String, Value> {
+/// Claude Code's settings under `key`: user, then project, then local, each over the one before.
+fn claude_settings(env: &Env, key: &str) -> serde_json::Map<String, Value> {
     let mut vars = serde_json::Map::new();
     for file in [
         env.claude_dir.join("settings.json"),
         env.cwd.join(".claude/settings.json"),
         env.cwd.join(".claude/settings.local.json"),
     ] {
-        vars.extend(read_json(&file)["env"].as_object().cloned().unwrap_or_default());
+        vars.extend(read_json(&file)[key].as_object().cloned().unwrap_or_default());
     }
     vars
 }
 
+/// The clients found here and whether holdback covers each on `port`, as their settings say. Runs nothing.
+pub fn covered(env: &Env, port: u16) -> Vec<(&'static str, bool)> {
+    let vars = claude_settings(env, "env");
+    let plugin = claude_settings(env, "enabledPlugins").iter().any(|(id, on)| id.starts_with("holdback@") && on == true);
+    // without the `claude` command, `inspect_harnesses` asks nobody about the plugin
+    let (_, clients) = inspect_harnesses(&Env { claude_bin: None, ..env.clone() }, port, &vars);
+    let on = |name| clients.routed.contains(&name) || (plugin && clients.hooked.contains(&name));
+    env.detected().into_iter().filter(|name| *name != "antigravity").map(|name| (name, on(name))).collect()
+}
+
+/// The file that `init` changes for a client.
+pub fn settings_file(env: &Env, harness: &str) -> PathBuf {
+    match harness {
+        "codex" => env.codex_dir.join("config.toml"),
+        "opencode" => env.opencode_dir.join("opencode.json"),
+        "dsh" => env.dsh_dir.join("cordis.patch.yml"),
+        _ => env.claude_dir.join("settings.json"),
+    }
+}
+
 /// Whether a configured harness still sends its requests to the proxy on `port`.
 pub fn harnesses_need_proxy(port: u16) -> bool {
-    Env::from_system().is_ok_and(|env| !inspect_harnesses(&env, port, &claude_settings_env(&env)).1.routed.is_empty())
+    Env::from_system().is_ok_and(|env| !inspect_harnesses(&env, port, &claude_settings(&env, "env")).1.routed.is_empty())
 }
 
 pub async fn doctor(port: u16, as_json: bool) -> Result<()> {
@@ -2001,7 +2028,7 @@ pub async fn run_doctor(env: &Env, port: u16) -> Result<Value> {
     });
 
     // Claude Code settings env over this shell's env.
-    let claude_env = claude_settings_env(env);
+    let claude_env = claude_settings(env, "env");
     let var = |k: &str| claude_env.get(k).and_then(Value::as_str).map(String::from).or_else(|| std::env::var(k).ok()).filter(|v| !v.is_empty());
     let model = model_state(var, port);
     checks.push(model.check.clone());
@@ -2136,10 +2163,12 @@ fn vault_checks(saved: &Value, lists: &Value, status: Option<&Value>) -> Vec<Che
         Some((active, retired)) => format!(" ({active} active for spreading, {retired} retired under today's rules)"),
         None => String::new(),
     };
+    let kinds = crate::vault::kinds_kept(lists);
+    let through = if kinds.is_empty() { String::new() } else { format!("; let through as you set it: {}", kinds.join(", ")) };
     let mut checks = vec![Check::new(
         "vault",
         Some(true),
-        format!("hook mode saved {} values for {} sessions{detail}; keep {}, always replace {}", counts.values, counts.sessions, count("keep"), count("replace")),
+        format!("hook mode saved {} values for {} sessions{detail}; keep {}, always replace {}{through}", counts.values, counts.sessions, count("keep"), count("replace")),
         "",
     )];
     let up = &counts.upgrade;
@@ -2292,6 +2321,8 @@ mod tests {
         let checks = vault_checks(&current, &json!({"keep": ["x"], "replace": []}), None);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].detail, "hook mode saved 3 values for 2 sessions; keep 1, always replace 0");
+        let lists = json!({"keep_kinds": ["private_person", "private_address"]});
+        assert_eq!(vault_checks(&Value::Null, &lists, None)[0].detail, "hook mode saved 0 values for 0 sessions; keep 0, always replace 0; let through as you set it: private_person, private_address");
         assert_eq!((checks[1].ok, checks[1].detail.as_str(), checks[1].fix.as_str()), (None, "saved values that restore in no session: 1", "holdback prune"));
 
         let old = json!({"values": {(ph(601)): "HookOrchidMarker", (ph(602)): "ProxyOrchidMarker", (ph(603)): "PlainOrchidMarker"},
@@ -3163,7 +3194,8 @@ mod tests {
         assert_eq!(spoken(&["codex", "opencode", "dsh"], "or"), "codex, opencode or dsh");
     }
 
-    /// HOLDBACK_HOOKS=1 counts as hook mode only when the plugin that reads it is enabled here.
+    /// HOLDBACK_HOOKS=1 counts as hook mode only when the plugin that reads it is enabled here. An old plugin still
+    /// protects, and doctor says how to update it for the workbench.
     #[cfg(unix)]
     #[test]
     fn hook_mode_needs_the_plugin() {
@@ -3172,13 +3204,16 @@ mod tests {
         std::fs::create_dir_all(&env.claude_dir).unwrap();
         let bin = root.join("claude");
         let settings = serde_json::Map::from_iter([("HOLDBACK_HOOKS".to_string(), json!("1"))]);
-        for (listed, hooked) in [("[]", false), (r#"[{"id":"holdback@holdback","enabled":true,"scope":"user","version":"9.0.0"}]"#, true)] {
+        let plugin = |version: &str| format!(r#"[{{"id":"holdback@holdback","enabled":true,"scope":"user","version":"{version}"}}]"#);
+        for (listed, hooked, old) in [("[]".into(), false, false), (plugin("0.4.4"), true, true), (plugin("9.0.0"), true, false)] {
             std::fs::write(&bin, format!("#!/bin/sh\necho '{listed}'\n")).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             env.claude_bin = Some(bin.clone());
             let (checks, clients) = inspect_harnesses(&env, 18787, &settings);
             assert_eq!(clients.hooked == ["claude"], hooked, "{listed}: {clients:?}");
-            assert_eq!(checks.iter().find(|c| c.name == "harness claude").unwrap().ok, Some(hooked), "{listed}");
+            let check = checks.iter().find(|c| c.name == "harness claude").unwrap();
+            assert_eq!(check.ok, Some(hooked), "{listed}");
+            assert_eq!(check.detail.contains(UPDATE_PLUGIN), old, "{}", check.detail);
         }
         std::fs::remove_dir_all(root).ok();
     }

@@ -77,7 +77,7 @@ class SettingsTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 '''
-CHECK = "python3 -m unittest test_settings"
+CHECK = "python3 -m unittest"
 TASK = "In config/settings.py, change the database port from 5432 to 5433. Keep everything else as it is."
 PLACEHOLDER = re.compile(r"\[[A-Z][A-Z_]*_\d+\]")
 EDIT_TOOL = {

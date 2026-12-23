@@ -283,10 +283,10 @@ async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
     if !has_secret(&headers, &st.secret) {
         return refuse_secret(&st, &Method::GET, "/_holdback/status");
     }
-    let (distinct, active, retired, lists_error) = {
+    let (distinct, active, retired, through, lists_error) = {
         let mut v = st.vault.lock().unwrap();
         let error = v.refresh().err().map(|e| e.to_string());
-        (v.distinct_values(), v.active_values(), v.retired(), error)
+        (v.distinct_values(), v.active_values(), v.retired(), json!(v.kinds_let_through()), error)
     };
     let mut upstreams: Vec<&str> = st.upstreams.keys().map(|name| name.as_str()).collect();
     upstreams.sort_unstable();
@@ -295,7 +295,7 @@ async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         let u = st.unredacted.lock().unwrap();
         (u.rows(), u.other)
     };
-    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other,
+    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "kinds_let_through": through, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other,
         "traffic": {"redacted_requests": st.redacted_requests.load(Ordering::Relaxed), "hook_events": st.hook_events.load(Ordering::Relaxed)}}))
         .into_response()
 }
@@ -703,6 +703,7 @@ mod tests {
     use super::*;
     use crate::models::DISTILLED;
     use std::path::PathBuf;
+    use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MESSAGE: &str = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
@@ -796,6 +797,20 @@ mod tests {
     /// The status of the proxy at `base` with its secret, as `holdback status` asks for it.
     async fn status_of(base: &str, store: &Path) -> Value {
         let resp = reqwest::Client::new().get(format!("{base}/_holdback/status")).header(SECRET_HEADER, secret_of(base, store)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap()
+    }
+
+    /// What the proxy at `base` answers to a hook event, sent as `holdback hook` sends it.
+    async fn hook_answer(base: &str, store: &Path, event: Value) -> Value {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/_holdback/hook"))
+            .header("content-type", "application/json")
+            .header(SECRET_HEADER, secret_of(base, store))
+            .body(event.to_string())
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap()
     }
@@ -896,24 +911,22 @@ mod tests {
         use crate::hooks::tests::{EMAIL, PERSON};
         let (up, _) = echo_upstream().await;
         let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
-        let client = reqwest::Client::new();
-        let secret = secret_of(&base, &store);
         let hook = |output: &str| {
             let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Bash",
                 "tool_input": {"command": "make"}, "tool_response": {"stdout": output, "stderr": "", "interrupted": false}});
-            client.post(format!("{base}/_holdback/hook")).header("content-type", "application/json").header(SECRET_HEADER, &secret).body(event.to_string()).send()
+            hook_answer(&base, &store, event)
         };
         let saved = || std::fs::read_to_string(&store).unwrap_or_default();
         let sightings = || std::fs::read_to_string(store.with_file_name("sightings.log")).unwrap_or_default().lines().count();
         let contact = format!("Contact {PERSON} at {EMAIL}");
 
-        assert!(hook("Build finished.").await.unwrap().status().is_success());
+        hook("Build finished.").await;
         ask(&base, &json!({"model": "m", "messages": [{"role": "user", "content": contact}]})).await;
-        assert!(hook("Tests passed.").await.unwrap().status().is_success());
+        hook("Tests passed.").await;
         assert!(!saved().contains(PERSON) && !saved().contains(EMAIL), "a value that only a proxy request met was saved");
         assert_eq!(sightings(), 0);
 
-        assert!(hook(&contact).await.unwrap().status().is_success());
+        hook(&contact).await;
         assert!(saved().contains(PERSON) && saved().contains(EMAIL), "a value that hook mode handed out was not saved");
         assert_eq!(sightings(), 2);
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
@@ -1613,9 +1626,27 @@ mod tests {
         list.as_array().into_iter().flatten().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).next_back().unwrap_or("").to_string()
     }
 
+    /// The last string of a request that holds a placeholder, wherever it stands, also inside the JSON text of a tool
+    /// call's `arguments`. The note that holdback adds to a system prompt does not count.
+    fn placeholder_text(v: &Value) -> Option<String> {
+        static WRITTEN: LazyLock<fancy_regex::Regex> = LazyLock::new(|| fancy_regex::Regex::new(r"\[[A-Z][A-Z_]*_\d+\]").unwrap());
+        match v {
+            Value::String(s) => {
+                let own = s.strip_suffix(crate::protocols::NOTE).map_or(s.as_str(), |own| own.strip_suffix("\n\n").unwrap_or(own));
+                WRITTEN.is_match(own).unwrap().then(|| own.to_string())
+            }
+            Value::Array(a) => a.iter().rev().find_map(placeholder_text),
+            Value::Object(m) => m.iter().rev().find_map(|(k, x)| match x {
+                Value::String(json) if k == "arguments" => placeholder_text(&serde_json::from_str(json).unwrap()),
+                _ => placeholder_text(x),
+            }),
+            _ => None,
+        }
+    }
+
     /// A stand-in for the provider in all three protocols, by path, that keeps every request it receives. It answers
-    /// with `split_events` of what it heard last in a user message that held a placeholder, so a request without one
-    /// gets the words of an earlier conversation. Its bytes go out in pieces, cut inside each multibyte character.
+    /// with `split_events` of the last text it received that held a placeholder, so a request without one gets the
+    /// words of an earlier conversation. Its bytes go out in pieces, cut inside each multibyte character.
     /// With `x-cut: N` it stops N bytes into the event that completes the tool call. With `x-fail` it stops before
     /// the tool call starts and fails the connection instead of ending the stream.
     async fn split_upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
@@ -1629,8 +1660,7 @@ mod tests {
                 let kind = Kind::of(uri.path()).expect("a protocol path");
                 let said = {
                     let mut memory = memory.lock().unwrap();
-                    let text = last_user_text(kind, &request);
-                    if text.contains('[') {
+                    if let Some(text) = placeholder_text(&request) {
                         *memory = text;
                     }
                     memory.clone()
@@ -1781,6 +1811,211 @@ mod tests {
         }
         assert!(status_of(&base, &store).await["kept_placeholders"].as_u64().unwrap() >= 9);
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// Invented private values: what each one is, the value, and a text that holds it. The keys have the shapes that
+    /// vendors use and are put together here, so that nothing in this file looks like a key.
+    fn planted() -> Vec<(&'static str, String, String)> {
+        use crate::hooks::tests::{EMAIL, PERSON};
+        let mut seed = 20_u32;
+        let mut opaque = |n: usize| -> String {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789"[(seed >> 16) as usize % 59])
+            };
+            (0..n).map(|_| next()).collect()
+        };
+        [
+            ("AWS key id", format!("AKIA{}", opaque(16).to_uppercase()), "The deploy job signs in with {}."),
+            ("AWS secret key", opaque(40), "[default]\naws_secret_access_key = {}\nregion = eu-west-1"),
+            ("GitHub token", format!("ghp_{}", opaque(36)), "git push works with {} as the password."),
+            ("fine-grained GitHub token", format!("github_pat_{}_{}", opaque(22), opaque(59)), "gh auth login --with-token <<< {}"),
+            ("GitLab token", format!("glpat-{}", opaque(20)), "curl --header 'PRIVATE-TOKEN: {}' https://gitlab.example.test/api/v4/projects"),
+            ("OpenAI key", format!("sk-proj-{}", opaque(48)), "const client = new OpenAI({ apiKey: '{}' });"),
+            ("Anthropic key", format!("sk-ant-api03-{}AA", opaque(93)), "export ANTHROPIC_API_KEY={}"),
+            ("Stripe key", format!("sk_live_{}", opaque(24)), "stripe.api_key = \"{}\""),
+            ("Slack token", format!("xoxb-293847561029-5647382910564-{}", opaque(24)), "The bot posts with {} in the build channel."),
+            ("Google key", format!("AIza{}", opaque(35)), "<script src=\"https://maps.example.test/js?key={}\"></script>"),
+            ("npm token", format!("npm_{}", opaque(36)), "//registry.npmjs.org/:_authToken={}"),
+            ("JWT", format!("eyJ{}.eyJ{}.{}", opaque(33), opaque(60), opaque(43)), "The session cookie is {} until tonight."),
+            ("password in a .env line", "Cobalt-Meadow-42".into(), "DB_HOST=localhost\nDB_PASSWORD={}\nDEBUG=false"),
+            ("password in a URL", opaque(14), "postgres://app:{}@db.example.test:5432/app"),
+            ("bearer token", opaque(32), "curl -H \"Authorization: Bearer {}\" https://api.example.test/v1/me"),
+            ("private key", [opaque(64), opaque(64), opaque(40)].join("\n"), "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----"),
+            ("name", PERSON.into(), "The refund for {} is still open."),
+            ("email", EMAIL.into(), "Write to {} about the refund."),
+            ("phone number", "+1 415 555 0198".into(), "Call me at {} after five."),
+        ]
+        .map(|(what, value, text)| {
+            let text = text.replace("{}", &value);
+            (what, value, text)
+        })
+        .into()
+    }
+
+    /// Whether `sent` holds eight characters of `value` in a row.
+    fn leaked(sent: &str, value: &str) -> bool {
+        value.lines().flat_map(|line| line.as_bytes().windows(8)).any(|piece| std::str::from_utf8(piece).is_ok_and(|piece| sent.contains(piece)))
+    }
+
+    /// Every place where a client can put text in a request of `kind`: its name, and the request's fields with `said`
+    /// there.
+    fn places(kind: Kind, said: &str) -> Vec<(&'static str, Value)> {
+        let ask = json!({"role": "user", "content": "Go on."});
+        let input = json!({"command": said});
+        let turn = |role: &str, content: Value| json!({"messages": [{"role": role, "content": content}, ask]});
+        match kind {
+            Kind::Anthropic => {
+                let called = |input: Value, output: Value| json!({"messages": [ask,
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": input}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": output}]}]});
+                vec![
+                    ("user text", turn("user", json!(said))),
+                    ("user block", turn("user", json!([{"type": "text", "text": said}]))),
+                    ("text document", turn("user", json!([{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": said}}]))),
+                    ("assistant text", turn("assistant", json!(said))),
+                    ("system prompt", json!({"system": said, "messages": [ask]})),
+                    ("system block", json!({"system": [{"type": "text", "text": said}], "messages": [ask]})),
+                    ("tool arguments", called(input, json!("done"))),
+                    ("deep tool arguments", called(json!({"edits": [{"new_string": said}]}), json!("done"))),
+                    ("tool result", called(json!({}), json!(said))),
+                    ("tool result block", called(json!({}), json!([{"type": "text", "text": said}]))),
+                    ("tool description", json!({"messages": [ask], "tools": [{"name": "note", "description": said, "input_schema": {"type": "object"}}]})),
+                ]
+            }
+            Kind::Chat => {
+                let called = |arguments: Value, output: &str| json!({"messages": [ask,
+                    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_01", "type": "function", "function": {"name": "shell", "arguments": arguments}}]},
+                    {"role": "tool", "tool_call_id": "call_01", "content": output}]});
+                vec![
+                    ("user text", turn("user", json!(said))),
+                    ("user part", turn("user", json!([{"type": "text", "text": said}]))),
+                    ("assistant text", turn("assistant", json!(said))),
+                    ("system prompt", turn("system", json!(said))),
+                    ("developer part", turn("developer", json!([{"type": "text", "text": said}]))),
+                    ("tool arguments", called(json!(input.to_string()), "done")),
+                    ("tool arguments as an object", called(input, "done")),
+                    ("tool result", called(json!("{}"), said)),
+                    ("tool description", json!({"messages": [ask], "tools": [{"type": "function", "function": {"name": "note", "description": said}}]})),
+                ]
+            }
+            Kind::Responses => {
+                let item = |item: Value| json!({"input": [ask, item]});
+                let turn = |role: &str, content: Value| item(json!({"type": "message", "role": role, "content": content}));
+                vec![
+                    ("input", json!({"input": said})),
+                    ("user text", turn("user", json!(said))),
+                    ("user part", turn("user", json!([{"type": "input_text", "text": said}]))),
+                    ("assistant part", turn("assistant", json!([{"type": "output_text", "text": said}]))),
+                    ("developer text", turn("developer", json!(said))),
+                    ("instructions", json!({"instructions": said, "input": [ask]})),
+                    ("tool arguments", item(json!({"type": "function_call", "call_id": "call_01", "name": "shell", "arguments": input.to_string()}))),
+                    ("tool arguments as an object", item(json!({"type": "function_call", "call_id": "call_01", "name": "shell", "arguments": input}))),
+                    ("custom tool input", item(json!({"type": "custom_tool_call", "call_id": "call_01", "name": "apply_patch", "input": said}))),
+                    ("shell command", item(json!({"type": "local_shell_call", "call_id": "call_01", "action": {"type": "exec", "command": ["bash", "-lc", said]}}))),
+                    ("tool result", item(json!({"type": "function_call_output", "call_id": "call_01", "output": said}))),
+                    ("tool result part", item(json!({"type": "function_call_output", "call_id": "call_01", "output": [{"type": "input_text", "text": said}]}))),
+                    ("tool description", json!({"input": [ask], "tools": [{"type": "function", "name": "note", "description": said}]})),
+                ]
+            }
+        }
+    }
+
+    /// Tool outputs with `said` in them, as Claude Code hands them to hook mode, with the name of the tool.
+    fn outputs(said: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("Bash", json!({"stdout": said, "stderr": "", "interrupted": false, "isImage": false})),
+            ("Bash", json!({"stdout": "", "stderr": said, "interrupted": false, "isImage": false})),
+            ("Read", json!({"type": "text", "file": {"filePath": "notes.txt", "content": said, "numLines": 1, "startLine": 1, "totalLines": 1}})),
+            ("Grep", json!({"mode": "content", "numFiles": 0, "filenames": [], "content": said, "numLines": 1})),
+            ("Write", json!({"type": "create", "filePath": "notes.txt", "content": said, "structuredPatch": [], "originalFile": null})),
+            ("Edit", json!({"filePath": "notes.txt", "oldString": "TODO", "newString": said, "originalFile": "TODO", "structuredPatch": [], "userModified": false, "replaceAll": false})),
+            ("mcp__notes__read", json!([{"type": "text", "text": said}])),
+            ("mcp__notes__read", json!({"note": {"body": said}})),
+            ("mcp__notes__read", json!(json!({"note": said}).to_string())),
+        ]
+    }
+
+    /// Every planted value in every place, as plain text and inside a string that holds JSON: no piece of it reaches
+    /// the provider, and the reply gives it back, in its text and in its tool arguments. In hook mode no answer to a
+    /// tool's output holds it, and the next call and the display get it back; the output of a failed call cannot be
+    /// changed, so there the user is told. Each request is a conversation of its own, so a value that one place misses
+    /// is not known from another.
+    #[tokio::test]
+    async fn no_planted_value_leaves_and_every_answer_restores_it() {
+        let (up, seen) = split_upstream().await;
+        let (base, store) = serve(Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), &up).await;
+        let mut said = vec![];
+        for (what, value, text) in planted() {
+            assert!(leaked(&text, &value), "{what}: this check cannot see it");
+            let nested = json!({"path": "notes.txt", "content": text}).to_string();
+            said.extend([(what.to_string(), value.clone(), text), (format!("{what} in JSON text"), value, nested)]);
+        }
+        let mut cells = vec![];
+        for (what, value, said) in &said {
+            for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+                for (place, fields) in places(kind, said) {
+                    let name = format!("{what}, {kind:?} {place}");
+                    let mut request = json!({"model": "m", "stream": true, "prompt_cache_key": name});
+                    request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                    cells.push((name, kind, value, said, request));
+                }
+            }
+        }
+        let count = cells.len();
+        let mut failed: Vec<String> = futures_util::stream::iter(cells)
+            .map(|(name, kind, value, said, request)| {
+                let (base, seen) = (&base, &seen);
+                async move {
+                    let (path, _) = protocol_request(kind, "");
+                    let (body, cut) = stream_through(base, path, &request, &[]).await;
+                    let (text, args, _) = read_split(kind, &body);
+                    let sent = seen.lock().unwrap().iter().rfind(|r| r["prompt_cache_key"] == name).unwrap().to_string();
+                    let mut failed = vec![];
+                    if leaked(&sent, value) {
+                        failed.push(format!("{name}: reached the provider"));
+                    }
+                    if cut || text != *said || serde_json::from_str::<Value>(&args).ok() != Some(json!({"note": said})) {
+                        failed.push(format!("{name}: the reply did not give it back"));
+                    }
+                    failed
+                }
+            })
+            .buffer_unordered(32)
+            .concat()
+            .await;
+        assert_eq!(seen.lock().unwrap().len(), count);
+
+        for (what, value, said) in &said {
+            for (i, (tool, output)) in outputs(said).into_iter().enumerate() {
+                let name = format!("{what}, {tool} output {i}");
+                let ask = |event: &str, fields: Value| {
+                    let mut event = json!({"hook_event_name": event, "session_id": name, "tool_name": tool});
+                    event.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                    hook_answer(&base, &store, event)
+                };
+                let answer = ask("PostToolUse", json!({"tool_response": output})).await;
+                let hidden = &answer["hookSpecificOutput"]["updatedToolOutput"];
+                if hidden.is_null() || leaked(&hidden.to_string(), value) {
+                    failed.push(format!("{name}: stayed in the output"));
+                    continue;
+                }
+                // a serialized output is JSON text itself
+                let parsed = hidden.as_str().and_then(|json| serde_json::from_str(json).ok());
+                let given = placeholder_text(parsed.as_ref().unwrap_or(hidden)).unwrap();
+                let call = ask("PreToolUse", json!({"tool_name": "Bash", "tool_input": {"command": given}})).await;
+                let shown = ask("MessageDisplay", json!({"delta": given})).await;
+                if call["hookSpecificOutput"]["updatedInput"]["command"] != json!(said) || shown["hookSpecificOutput"]["displayContent"] != json!(said) {
+                    failed.push(format!("{name}: the next call or the display did not get it back"));
+                }
+            }
+            let told = hook_answer(&base, &store, json!({"hook_event_name": "PostToolUseFailure", "session_id": what, "tool_name": "Bash", "error": said})).await;
+            if told["systemMessage"].is_null() || leaked(&told.to_string(), value) {
+                failed.push(format!("{what}, failed call: the user was not told"));
+            }
+        }
+        assert!(failed.is_empty(), "{} failures:\n{}", failed.len(), failed.join("\n"));
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 

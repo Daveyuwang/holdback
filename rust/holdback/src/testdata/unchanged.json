@@ -1,0 +1,587 @@
+{
+  "unchanged": {
+    "rust": [
+      "pub struct Config {\n    pub secret_name: &'static str,\n    pub token_count: usize,\n    pub password: String,\n}",
+      "fn read_token(path: &Path) -> Result<Option<String>> {\n    let raw = std::fs::read_to_string(path)?;\n    Ok(raw.lines().next().map(str::to_string))\n}",
+      "let mut buf: Vec<u8> = Vec::with_capacity(4096);\nreader.read_to_end(&mut buf)?;",
+      "#[derive(Clone, Debug, PartialEq, Eq)]\npub enum Token {\n    Word(String),\n    Number(u64),\n    End,\n}",
+      "impl From<io::Error> for AppError {\n    fn from(e: io::Error) -> Self {\n        AppError::Io(e)\n    }\n}",
+      "static CACHE: LazyLock<Mutex<HashMap<String, Vec<Span>>>> = LazyLock::new(Default::default);",
+      "match key.as_str() {\n    \"token\" | \"secret\" => redact(value),\n    \"hooks\" | \"plugins\" => value.to_string(),\n    _ => return None,\n}",
+      "use std::collections::{BTreeMap, HashMap};\nuse serde::{Deserialize, Serialize};",
+      "let api_key = std::env::var(\"API_KEY\").context(\"API_KEY is not set\")?;",
+      "pub type Handler = Box<dyn Fn(Request) -> BoxFuture<'static, Result<Response>> + Send + Sync>;",
+      "const MAX_TOKENS: usize = 8192;\nconst KEY_LEN: usize = 32;\nconst SALT_LEN: usize = 16;",
+      "    /// The key that the value at byte offset `at` is assigned to.\n    fn key_before(text: &str, at: usize) -> &str {",
+      "assert_eq!(split(\"held 22, kept 14\").len(), 2);"
+    ],
+    "typescript": [
+      "interface ClientOptions {\n  apiKey?: string;\n  baseUrl: string;\n  timeoutMs?: number;\n}",
+      "export type Session = { id: string; accessToken: string | null; expiresAt: Date };",
+      "const apiKey = process.env.API_KEY ?? \"\";\nif (!apiKey) throw new Error(\"API_KEY is missing\");",
+      "const [password, setPassword] = useState<string>(\"\");",
+      "<input type=\"password\" name=\"password\" autoComplete=\"current-password\" />",
+      "describe(\"tokenizer\", () => {\n  it(\"splits 3 words\", () => {\n    expect(tokenize(\"one two three\")).toHaveLength(3);\n  });\n});",
+      "import { useEffect, useRef } from \"react\";\nimport type { Plugin } from \"vite\";",
+      "export default defineConfig({\n  plugins: [react()],\n  server: { port: 5173, strictPort: true },\n});",
+      "const secretName: string | undefined = options.secretName;\ntype Keys = keyof typeof COLORS;",
+      "enum Status { Idle = 0, Running = 1, Done = 2 }",
+      "// eslint-disable-next-line @typescript-eslint/no-explicit-any\nconst hooks: Record<string, any> = {};",
+      "export async function getJson<T>(url: string, init?: RequestInit): Promise<T> {\n  const res = await fetch(url, init);\n  if (!res.ok) throw new Error(`HTTP ${res.status}`);\n  return res.json() as Promise<T>;\n}",
+      "import Banner from './banner';\nimport { Hero, type HeroProps } from '@/components/hero';\n",
+      "const rules = {\n  password: (value) => value.length > 8,\n  token: (req) => req.headers.authorization,\n};\n",
+      "const request = {\n  token: `Bearer ${token}`,\n  apiKey: `sk_${mode}_${suffix}`,\n};\n",
+      "const token = await sign(\n  { sub: user.id },\n  key,\n);\n"
+    ],
+    "python": [
+      "@dataclass\nclass Settings:\n    api_key: str | None = None\n    secret_name: str = \"\"\n    max_tokens: int = 4096",
+      "def load_token(path: Path) -> str:\n    \"\"\"Read the token from a file.\"\"\"\n    return path.read_text().strip()",
+      "token = os.environ.get(\"GITHUB_TOKEN\")\nif token is None:\n    raise SystemExit(\"GITHUB_TOKEN is not set\")",
+      "from collections import Counter, defaultdict\nimport numpy as np",
+      "assert len(rows) == 22, f\"expected 22 rows, got {len(rows)}\"",
+      "class Tokenizer(Protocol):\n    def encode(self, text: str) -> list[int]: ...",
+      "parser.add_argument(\"--seed\", type=int, default=7)\nparser.add_argument(\"--workers\", type=int, default=16)",
+      "@pytest.fixture\ndef client(tmp_path):\n    return TestClient(app, base_url=\"http://testserver\")",
+      "password = getpass.getpass(\"Password: \")",
+      "for i, (name, value) in enumerate(items, start=1):\n    print(f\"{i:>3} {name:<20} {value}\")",
+      "logits = model(input_ids).logits[:, -1, :]  # (batch, vocab)\nprobs = logits.softmax(-1)",
+      "[tool.pytest.ini_options]\naddopts = \"-q --strict-markers\"\ntestpaths = [\"tests\"]",
+      "api_key = os.environ.get(\n    \"OPENAI_API_KEY\",\n)\nclient = OpenAI(api_key=api_key)\n",
+      "password = (\n    os.environ[\"DB_PASSWORD\"]\n)\nsecret = \\\n    load_secret()\n",
+      "token = jwt.encode(\n    payload,\n    key,\n    algorithm=\"HS256\",\n)\npassword = hash_password(\n    form.password.data,\n)\n",
+      "class Settings(BaseSettings):\n    token: str = ...\n    password: SecretStr = Field(...)\n    secret = ...\n"
+    ],
+    "go": [
+      "type Config struct {\n\tAPIKey string `json:\"api_key\"`\n\tPort   int    `json:\"port\"`\n}",
+      "func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(http.StatusNoContent)\n}",
+      "if err != nil {\n\treturn fmt.Errorf(\"read config: %w\", err)\n}",
+      "secretName := os.Getenv(\"SECRET_NAME\")",
+      "func TestParse(t *testing.T) {\n\tgot := len(Parse(\"a=1&b=2\"))\n\tif got != 2 {\n\t\tt.Fatalf(\"got %d, want 2\", got)\n\t}\n}",
+      "var ErrNotFound = errors.New(\"not found\")",
+      "go func() {\n\tdefer wg.Done()\n\tresults <- work(i)\n}()",
+      "tokens := make(map[string][]byte, 16)"
+    ],
+    "java": [
+      "public record Credentials(String username, String password) {}",
+      "private final Map<String, List<Token>> tokens = new HashMap<>();",
+      "@Override\npublic String toString() {\n    return \"Token{count=\" + count + \"}\";\n}",
+      "@Value(\"${app.secret-name}\")\nprivate String secretName;",
+      "try (var in = Files.newInputStream(path)) {\n    return in.readAllBytes();\n}",
+      "List<String> names = rows.stream().map(Row::name).toList();",
+      "<dependency>\n  <groupId>org.junit.jupiter</groupId>\n  <artifactId>junit-jupiter</artifactId>\n  <version>5.11.0</version>\n</dependency>"
+    ],
+    "swift": [
+      "struct LoginView: View {\n    @State private var password: String = \"\"\n    var body: some View {\n        SecureField(\"Password\", text: $password)\n    }\n}",
+      "let token: String? = UserDefaults.standard.string(forKey: \"token\")",
+      "enum KeychainError: Error {\n    case itemNotFound\n    case unexpectedStatus(OSStatus)\n}",
+      "func load(_ url: URL) async throws -> Data {\n    let (data, _) = try await URLSession.shared.data(from: url)\n    return data\n}",
+      "guard let key = Bundle.main.object(forInfoDictionaryKey: \"API_KEY\") as? String else { return nil }",
+      "import SwiftUI\nimport Combine"
+    ],
+    "names": [
+      "token_count: 1841",
+      "secret_name: &str",
+      "password: String",
+      "apiKey?: string",
+      "The hooks folder holds hooks.json and two scripts.",
+      "Look in plugins, .config and .cache for the old settings.",
+      "pytest, ruff and mypy run in CI.",
+      "Claude Code reads CLAUDE.md and Codex reads AGENTS.md.",
+      "keyboard_shortcut, key_press, primary_key, foreign_key, sort_key",
+      "max_tokens, stop_token, token_type, tokenizer, next_token_id",
+      "SecretManager, secretKeyRef, imagePullSecrets, SecretStr, SecretBytes",
+      "passthrough, bypass, compass, passed, password_reset_url",
+      "author, owner, user_id, username, user_agent, display_name",
+      ".gitignore .dockerignore .editorconfig .npmrc .nvmrc .env.example",
+      "src hooks plugins skills agents commands scripts testdata",
+      "Options: String, Option<String>, Vec<u8>, HashMap<String, Value>, Arc<Mutex<State>>",
+      "Cursor, Codex, OpenCode and Claude Code each keep their sessions in a folder of their own.",
+      "class PasswordField, TokenBucket, KeyValueStore, AuthMiddleware, SecretsProvider"
+    ],
+    "shell": [
+      "cargo test --release -- --ignored",
+      "npm ci && npm run build",
+      "uv run pytest -q tests/test_parser.py -k \"not slow\"",
+      "export PATH=\"$HOME/.local/bin:$PATH\"",
+      "curl -fsSL http://localhost:8080/health | jq .status",
+      "docker run --rm -e API_KEY=\"$API_KEY\" -p 8080:80 acme/web:1.4.2",
+      "find . -name '*.rs' -not -path './target/*' | xargs wc -l",
+      "sed -i '' 's/foo/bar/g' src/lib.rs",
+      "kubectl create secret generic app-config --from-file=config.yaml",
+      "gh pr view 128 --json title,state",
+      "tar -xzf release.tar.gz -C /opt/app --strip-components=1",
+      "chmod +x scripts/build.sh && ./scripts/build.sh --target aarch64-apple-darwin",
+      "for f in src/*.ts; do echo \"$f\"; done",
+      "GITHUB_TOKEN=$(gh auth token) ./release.sh",
+      "psql \"$DATABASE_URL\" -c 'select count(*) from orders'",
+      "ssh-keygen -t ed25519 -f ~/.ssh/id_deploy -N \"\"",
+      "ls ~/.config ~/.cache ~/.local/state",
+      "brew install ripgrep fd jq && brew upgrade openssl@3",
+      "git log --oneline -5 && git status --short",
+      "python -m venv .venv && source .venv/bin/activate",
+      "$ env\nSHELL=/bin/bash\nPWD=/home/node/app\nLOGNAME=root\nHOME=/root\nLANG=C.UTF-8\nSSH_AUTH_SOCK=/tmp/ssh-agent.sock\nSHLVL=1\nOLDPWD=/home/node\nPATH=/usr/local/bin:/usr/bin:/bin\n"
+    ],
+    "build and test output": [
+      "   Compiling serde v1.0.219\n   Compiling widget v0.3.1 (/work/widget)\n    Finished `release` profile [optimized] target(s) in 38.73s",
+      "running 3 tests\ntest parse::tests::empty ... ok\ntest parse::tests::nested ... ok\ntest parse::tests::long ... FAILED\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 148 filtered out; finished in 0.04s",
+      "error[E0308]: mismatched types\n  --> src/main.rs:41:17\n   |\n41 |     let n: u32 = \"22\";\n   |            ---   ^^^^ expected `u32`, found `&str`",
+      "warning: unused variable: `token`\n --> src/lib.rs:12:9",
+      "added 212 packages, and audited 213 packages in 4s\n\n38 packages are looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities",
+      "> widget@0.3.1 build\n> tsc && vite build\n\nvite v7.1.2 building for production...\n✓ 1284 modules transformed.\ndist/index.html                  0.46 kB │ gzip:  0.30 kB\ndist/assets/index-BqT3xk1d.js  142.18 kB │ gzip: 45.70 kB\n✓ built in 2.41s",
+      "============================= test session starts ==============================\nplatform linux -- Python 3.12.4, pytest-8.3.2, pluggy-1.5.0\nrootdir: /work/app\nplugins: anyio-4.4.0, cov-5.0.0\ncollected 48 items\n\ntests/test_api.py ......F...                                             [ 20%]",
+      "FAILED tests/test_api.py::test_login - AssertionError: assert 401 == 200\n2 failed, 46 passed, 1 skipped in 3.21s",
+      "--- FAIL: TestParse (0.00s)\n    parse_test.go:31: got 21, want 22\nFAIL\nFAIL\texample.com/widget/parse\t0.412s\nok  \texample.com/widget/store\t1.208s",
+      "Name                 Stmts   Miss  Cover\n----------------------------------------\napp/__init__.py          4      0   100%\napp/store.py           112     18    84%\nTOTAL                  312     41    87%",
+      " Test Files  2 failed | 31 passed (33)\n      Tests  4 failed | 288 passed (292)\n   Start at  14:02:11\n   Duration  6.31s",
+      "make: *** [Makefile:22: build] Error 2",
+      "✖ 3 problems (1 error, 2 warnings)",
+      "PID   COMMAND  %CPU TIME     #TH  MEM\n48213 node     12.4 00:41.22 14   212M\n48377 cargo    98.1 02:10.09 8    1204M",
+      "total 48\n-rw-r--r--  1 root  root   1204 Dec 14 13:32 Cargo.toml\ndrwxr-xr-x  5 root  root    160 Dec 14 13:32 src",
+      "Filesystem  Size  Used Avail Use% Mounted on\n/dev/sda1    97G   42G   55G  44% /",
+      "src/server.rs:412:    let port = listener.local_addr()?.port();\nsrc/server.rs:688:    // the port the listener got",
+      "  1204 src/lib.rs\n   318 src/main.rs\n  1522 total",
+      "[2026-12-14T13:32:08Z INFO  widget::server] listening on 127.0.0.1:8080",
+      "npm warn deprecated glob@7.2.3: Glob versions prior to v9 are no longer supported",
+      "{\n  \"dark/en/last/wide\": {\n    \"low\": [\n      \"kept 14 of 96\"\n    ],\n    \"overflow\": 3,\n    \"small\": [\n      \"swept 22\",\n      \"moved 107\"\n    ]\n  }\n}\n",
+      "| case | result |\n| --- | --- |\n| wide | 14 picked |\n| narrow | stuck 3 |\n",
+      "{\"note\": \"kept (7)\"}",
+      "{\"note\": \"shards 22/1204\"}",
+      "INFO kept 96/4096\nINFO removed 22/512\nINFO pages 41/1204\n"
+    ],
+    "git": [
+      "commit 3f9c2ab71d0e4c58b6a9f7d2e1c03b5a48d6e7f1\nDate:   Tue Dec 22 09:14:03 2026 +0100\n\n    Fix the window edge",
+      "a1b2c3d Add the parser\n9f8e7d6 Rename the crate\n0c4d5e6 First commit",
+      "On branch main\nYour branch is ahead of 'origin/main' by 2 commits.\n  (use \"git push\" to publish your local commits)\n\nChanges not staged for commit:\n\tmodified:   src/lib.rs\n\tmodified:   hooks/hooks.json",
+      "diff --git a/src/lib.rs b/src/lib.rs\nindex 3b18e51..a9c4f20 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -12,7 +12,9 @@ fn parse(text: &str) {",
+      " src/lib.rs   | 22 ++++++++++++++--------\n src/main.rs  |  4 ++--\n 2 files changed, 17 insertions(+), 9 deletions(-)",
+      "origin\tgit@github.com:acme/widget.git (fetch)\norigin\tgit@github.com:acme/widget.git (push)",
+      "To github.com:acme/widget.git\n   3f9c2ab..a1b2c3d  main -> main",
+      "* main\n  feature/token-refresh\n  remotes/origin/main",
+      "git rebase --onto main 3f9c2ab feature/parser",
+      "stash@{0}: WIP on main: 3f9c2ab Fix the window edge",
+      "Merge pull request #128 from acme/feature-parser",
+      "100644 blob 8baef1b4abc478178b004d62031cf7fe6db6f903\tREADME.md",
+      "<<<<<<< HEAD\n    let n = 22;\n=======\n    let n = 24;\n>>>>>>> feature/parser",
+      "?? docs/plan.md\n M src/server.rs\nA  src/testdata/unchanged.json",
+      "HEAD detached at v1.4.2\nnothing to commit, working tree clean"
+    ],
+    "docker and kubernetes": [
+      "CONTAINER ID   IMAGE           COMMAND                  CREATED        STATUS        PORTS                    NAMES\n4f5a1c2e9b7d   postgres:17.2   \"docker-entrypoint.s…\"   22 hours ago   Up 22 hours   0.0.0.0:5432->5432/tcp   app-db-1",
+      "REPOSITORY   TAG       IMAGE ID       CREATED       SIZE\nacme/web     1.4.2     9c7a54a9a43c   3 days ago    187MB\nnode         22-slim   2b8d6f1e0a4c   2 weeks ago   241MB",
+      "FROM node:22-alpine AS build\nWORKDIR /app\nCOPY package.json package-lock.json ./\nRUN npm ci --omit=dev",
+      "#8 [build 4/6] RUN npm ci\n#8 DONE 11.4s\n#9 exporting layers 0.8s done",
+      "NAME                   READY   STATUS             RESTARTS   AGE\nweb-7d4b9c6f58-x2x9k   1/1     Running            0          22m\nweb-7d4b9c6f58-pl4qd   0/1     CrashLoopBackOff   14         3h",
+      "Events:\n  Type     Reason     Age   From               Message\n  Normal   Scheduled  22s   default-scheduler  Successfully assigned default/web-0 to node-3\n  Warning  BackOff    4s    kubelet            Back-off restarting failed container",
+      "env:\n  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef:\n        name: app-db\n        key: password",
+      "kubectl -n staging rollout status deploy/web --timeout=120s",
+      "docker compose up -d db cache && docker compose logs -f --tail=100 web",
+      "ghcr.io/acme/web:1.4.2@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "deployment.apps/web configured\nservice/web unchanged\nsecret/app-db unchanged",
+      "apiVersion: v1\nkind: Secret\ndata:\n  password: {{ .Values.postgres.password | b64enc | quote }}\n  token: {{ randAlphaNum 32 | b64enc | quote }}\n",
+      "{{- $pw := randAlphaNum 24 -}}\npassword: {{ $pw | b64enc | quote }}\n",
+      "env:\n  password: \"{{ .Values.db.password | quote }}\"\n",
+      "tls:\n  - hosts:\n      - app.example.com\n    secretName: my-app-tls\n",
+      "volumes:\n  - name: creds\n    secret:\n      secretName: registry-credentials\n"
+    ],
+    "json": [
+      "{\n  \"small\": [\n    \"held 22\"\n  ],\n  \"unnamed\": 0\n}\n",
+      "{\n  \"light/zh/first/base\": { \"low\": [], \"overflow\": 0, \"small\": [ \"held 22\" ], \"unnamed\": 0 },\n  \"light/zh/first/wide\": { \"low\": [], \"overflow\": 0, \"small\": [ \"held 22\", \"kept 14\" ], \"unnamed\": 0 },\n  \"dark/en/first/base\": { \"low\": [ \"chunk 107\" ], \"overflow\": 0, \"small\": [], \"unnamed\": 0 }\n}\n",
+      "{\n  \"light/zh/first/base\": {\n    \"low\": [],\n    \"overflow\": 0,\n    \"small\": [\n      \"held 22\"\n    ],\n    \"unnamed\": 0\n  },\n  \"dark/zh/later/wide\": {\n    \"low\": [\n      \"shard 3\",\n      \"rank 48\"\n    ],\n    \"overflow\": 2,\n    \"small\": [\n      \"dropped 2048\"\n    ],\n    \"unnamed\": 1\n  }\n}\n",
+      "{\"suite\": \"parser\", \"results\": [\"passed 212\", \"failed 3\", \"skipped 14\"], \"seconds\": 6.31}",
+      "{\"status\": \"ok\", \"note\": \"22 kept, 14 dropped\", \"rows\": 36}",
+      "{\n  \"name\": \"widget\",\n  \"version\": \"0.3.1\",\n  \"scripts\": {\n    \"build\": \"tsc && vite build\",\n    \"test\": \"vitest run\"\n  },\n  \"devDependencies\": {\n    \"typescript\": \"^5.9.2\",\n    \"vite\": \"~7.1.2\"\n  }\n}",
+      "{\n  \"compilerOptions\": {\n    \"target\": \"ES2023\",\n    \"module\": \"NodeNext\",\n    \"strict\": true,\n    \"types\": [\"node\", \"vitest/globals\"]\n  }\n}",
+      "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"./check.sh\"}]}]}}",
+      "{\"permissions\": {\"allow\": [\"Bash(cargo test:*)\", \"Bash(npm run build)\"], \"deny\": [\"Read(./.env)\"]}}",
+      "{\"id\": \"msg_01XFDUDYJgAACzvnptvVoYEL\", \"type\": \"message\", \"usage\": {\"input_tokens\": 2095, \"output_tokens\": 503}}",
+      "{\"level\": \"info\", \"ts\": 1798032728, \"msg\": \"request done\", \"status\": 200, \"ms\": 41}",
+      "{\"required\": [\"query\"], \"properties\": {\"query\": {\"type\": \"string\"}, \"token\": {\"type\": \"string\", \"description\": \"Page token\"}}}",
+      "[{\"path\": \"src/lib.rs\", \"additions\": 22, \"deletions\": 9}, {\"path\": \"src/main.rs\", \"additions\": 2, \"deletions\": 2}]",
+      "{\"p50\": 12.4, \"p95\": 48.2, \"p99\": 107.9, \"count\": 2048, \"errors\": 0}",
+      "{\n  \"summary\": {\n    \"wide\": \"14 of 96\",\n    \"narrow\": \"7 of 96\"\n  },\n  \"pages\": [ \"page 3\", \"page 14\" ]\n}"
+    ],
+    "toml and yaml": [
+      "[package]\nname = \"widget\"\nversion = \"0.3.1\"\nedition = \"2024\"\n\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\ntokio = { version = \"1.54\", features = [\"full\"] }",
+      "[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 1",
+      "server:\n  port: 8080\n  read_timeout: 30s\n  token_header: X-Auth-Token\ncache:\n  size: 2048\n  ttl: 15m",
+      "report:\n  small:\n    - held 22\n    - kept 14\n  overflow: 0",
+      "services:\n  db:\n    image: postgres:17\n    environment:\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}\n    ports:\n      - \"5432:5432\"",
+      "[env]\nAPI_KEY = { value = \"\", force = false }\nRUST_LOG = \"info\"",
+      "repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n    rev: v0.6.9\n    hooks:\n      - id: ruff\n      - id: ruff-format",
+      "[[package]]\nname = \"itoa\"\nversion = \"1.0.15\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c\"",
+      "lint:\n  rules:\n    line-length: 100\n    max-warnings: 0\n  exclude: [target, node_modules, dist]",
+      "private_key: |\n  {{ .Values.tls.key }}\npassword: ~\ntoken: {}\n",
+      "token: |\n  The token that the job uses.\n  Ask the team for it.\n"
+    ],
+    "ci": [
+      "name: ci\non:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v5\n      - run: cargo test --release",
+      "      - uses: actions/setup-node@v4\n        with:\n          node-version: 22\n          cache: npm\n      - run: npm ci && npm test",
+      "        env:\n          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}",
+      "strategy:\n  fail-fast: false\n  matrix:\n    os: [ubuntu-24.04, macos-15, windows-2025]\n    target: [x86_64-unknown-linux-gnu, aarch64-apple-darwin]",
+      "stages: [lint, test, release]\ntest:\n  image: rust:1.91\n  script:\n    - cargo clippy -- -D warnings\n    - cargo test",
+      "✓ build (ubuntu-24.04) in 3m22s\n✓ test (macos-15) in 6m14s\nX lint in 41s",
+      "Run 18243907712 completed with status failure after 4m 12s",
+      "schedule:\n  - cron: '30 5 * * 1-5'",
+      "permissions:\n  contents: read\n  id-token: write",
+      "gh run view 12345678901 --log-failed\ngh run watch 98765432109\n",
+      "      - uses: docker/login-action@v3\n        with:\n          username: ${{ github.actor }}\n          password: \"${{ secrets.GITHUB_TOKEN }}\"\n",
+      "        env:\n          token: '${{ secrets.PYPI_TOKEN }}'\n          api-key: \"${{ inputs.api-key || secrets.API_KEY }}\"\n"
+    ],
+    "hashes and ids": [
+      "Reverted in 3f9c2ab, fixed again in a1b2c3d4e5f60718293a4b5c6d7e8f9012345678.",
+      "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  release.tar.gz",
+      "sha256:9c7a54a9a43cca047013b82af109fe963fde787f63f9e016fdc3384500c2823d",
+      "session 7b4e1c52-3f0a-4d86-9a5e-2c8d1f6b7a90 resumed",
+      "\"integrity\": \"sha512-kN8mZ0u1bXv5fQ2wJd3TqRy7sLhPz9cVgE4aHiKoMnBxUtSrWeYlDfGjCpOqAv6I2X8R0s5T1u3w4y7Z9b2d4g==\"",
+      "request_id: 01994c7e-5d2b-7a31-b0f4-6e8a9c1d2f35",
+      "trace 4bf92f3577b34da6a3ce929d0e0e4736 span 00f067aa0ba902b7",
+      "etag: W/\"5e1c-18f2a9b7c40\"",
+      "build 20261214-133208-a1b2 finished",
+      "toolu_01A09q90qw90lq917835lq9 returned 2 blocks"
+    ],
+    "versions and packages": [
+      "\"react\": \">=18.2.0 <20\", \"zod\": \"^3.23.8 || ^4.0.0\"",
+      "@types/node@22.7.4 @tanstack/react-query@5.59.0 @acme/ui@0.3.1",
+      "rustc 1.91.0 (f8297e351 2025-10-28)",
+      "python:3.12-slim-bookworm, node:22.11.0-alpine3.20, redis:7.4",
+      "numpy>=1.26,<3\npydantic==2.9.2\nhttpx[http2]~=0.27",
+      "upgraded esbuild 0.23.1 -> 0.24.0 and vite 5.4.8 -> 6.0.1",
+      "go 1.23.2\nrequire golang.org/x/sync v0.8.0",
+      "widget 1.0.0-rc.2+build.14 is not 1.0.0",
+      "openssl@3 3.4.0, icu4c@76, python@3.13",
+      "min SDK 26, target SDK 35, Kotlin 2.0.21, AGP 8.7.2",
+      "cargo tree -i syn@1.0.109",
+      "Homebrew 4.4.5, Xcode 16.1 (16B40), macOS 15.1",
+      "\"@koa/router@^12.0.1\":\n  version \"12.0.1\"\n  dependencies:\n    \"@hono/node-server\" \"^1.13.7\"\n",
+      "importers:\n  .:\n    dependencies:\n      '@koa/router':\n        specifier: ^12.0.1\n        version: 12.0.1\n",
+      "npm install @prisma/client@^6.0.0",
+      "\"@prisma/client@^6.0.0\":\n  version \"6.0.1\"\n"
+    ],
+    "network": [
+      "http://localhost:3000/api/health?verbose=1",
+      "The dev server listens on http://127.0.0.1:5173/ and proxies /api to port 8080.",
+      "ws://localhost:9229/devtools",
+      "DATABASE_URL=postgres://localhost:5432/app_test",
+      "redis://127.0.0.1:6379/0",
+      "tcp  0  0 0.0.0.0:8080  0.0.0.0:*  LISTEN",
+      "Allow 10.0.0.0/8 and 192.168.0.0/16, deny the rest.",
+      "GET /v1/items?page=3&limit=50 HTTP/1.1\nHost: api.example.com\nAccept: application/json",
+      "HTTP/1.1 429 Too Many Requests\nRetry-After: 30\nX-RateLimit-Remaining: 0",
+      "HOST=0.0.0.0\nPORT=8080\nLOG_LEVEL=debug",
+      "curl: (7) Failed to connect to localhost port 8787 after 0 ms: Couldn't connect to server"
+    ],
+    "dates and times": [
+      "2026-12-14T13:32:08.412Z",
+      "Released on 2026-12-14, last changed 2026-12-20 09:41.",
+      "Mon Dec 14 13:32:08 UTC 2026",
+      "started 13:32:08, finished 13:35:41, took 3m33s",
+      "[12:04:07.318] frame 22 drawn in 4.1 ms",
+      "cron: every day at 02:30, retention 14 days",
+      "## 1.0.0 (2026-12-14)\n\n- Add the report\n- Fix 22 broken links",
+      "于 2026年12月14日 13:32 发布，下次检查在 14 天后。",
+      "14/Dec/2026:13:32:08 +0000",
+      "elapsed 00:12:44, eta 00:03:10, step 1200/1500"
+    ],
+    "paths": [
+      "The build ran under `/Users/runner` and wrote its log there.",
+      "Mount `/home/ubuntu` as `/data`, not `/home/ubuntu/app`.",
+      "The cache is at \"/home/runner/.cache/pip\" (see /home/runner).",
+      "Paths: [/Users/runner], (/home/ubuntu), </home/runner>, **/Users/Shared**.",
+      "docker run -v /home/ubuntu:/data -v /home/runner/work:/work acme/web",
+      "On Windows the profile is `C:\\Users\\runner`, and `C:\\Users\\Public` is shared.",
+      "It is in /Users/runner.",
+      "/home/runner/work/widget/widget/src/lib.rs:41:17",
+      "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+      "~/.config/widget/config.toml and ~/.cache/widget",
+      "./node_modules/.bin/tsc -p tsconfig.build.json",
+      "/var/log/nginx/access.log /etc/nginx/nginx.conf /tmp/build-22",
+      "C:\\Program Files\\Git\\bin\\bash.exe",
+      "plugins/claude-code/hooks/hooks.json",
+      "`/home/$USER/bin`, `/home/<user>/bin` and `/Users/{name}/bin` are templates.",
+      "日志在 /home/runner，配置在 `/home/ubuntu`。",
+      "Work happens in `/home/vscode`, (/home/jenkins/agent) and **/home/vagrant**; the image has \"/home/node\".",
+      "HOME=/home/circleci\nPWD=/home/gitpod/app\ncd /home/ec2-user, then start it\n"
+    ],
+    "markdown": [
+      "| Case | Rows | Result |\n| --- | ---: | --- |\n| base | 22 | held 22 |\n| wide | 48213 | 14 dropped |",
+      "| Variable | Default | Meaning |\n| --- | --- | --- |\n| `API_KEY` | none | Key of the upstream |\n| `PORT` | 8080 | Port of the server |",
+      "## Install\n\n```bash\nnpm install -g @acme/widget\nwidget --version\n```",
+      "- [x] Parse the header\n- [ ] Handle 3 edge cases\n- [ ] Update the docs",
+      "See [the guide](docs/usage.md#limits) and [issue 128](https://github.com/acme/widget/issues/128).",
+      "> **Note:** the token count is an estimate.",
+      "1. Run `cargo build --release`.\n2. Copy `target/release/widget` to `/usr/local/bin`.\n3. Run `widget doctor`.",
+      "![Build](https://github.com/acme/widget/actions/workflows/ci.yml/badge.svg)",
+      "### Step 3: check the 14 failing cases"
+    ],
+    "stack traces": [
+      "Traceback (most recent call last):\n  File \"/work/app/store.py\", line 88, in load\n    return json.loads(raw)\njson.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+      "TypeError: Cannot read properties of undefined (reading 'token')\n    at parse (/work/app/src/parse.ts:41:17)\n    at Object.<anonymous> (/work/app/test/parse.test.ts:12:5)\n    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)",
+      "thread 'main' panicked at src/main.rs:41:17:\ncalled `Option::unwrap()` on a `None` value\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+      "panic: runtime error: index out of range [22] with length 14\n\ngoroutine 1 [running]:\nmain.main()\n\t/work/app/main.go:31 +0x1d",
+      "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \"String.length()\" because \"token\" is null\n\tat com.example.app.Parser.parse(Parser.java:41)\n\tat com.example.app.Main.main(Main.java:12)",
+      "Fatal error: Unexpectedly found nil while unwrapping an Optional value: file App/Store.swift, line 88",
+      "E       assert 21 == 22\nE        +  where 21 = len([1, 2, 3])\n\ntests/test_store.py:88: AssertionError",
+      "   0: std::panicking::begin_panic_handler\n   1: core::panicking::panic_fmt\n   2: widget::parse\n             at ./src/parse.rs:41:9"
+    ],
+    "english prose": [
+      "The parser keeps 22 rows and drops the rest.",
+      "Rename the field to token_count, because it holds a number and no token.",
+      "The hook runs before each tool call and its output is passed to the model.",
+      "I moved the plugins folder, updated the hooks and ran pytest twice.",
+      "Only 3 of 48 tests fail now, all in the date parser.",
+      "Set the password field to type String and leave the default empty.",
+      "The secret is mounted as a file, so the container never sees it in its environment.",
+      "Use a HashMap here: the keys are short and the order does not matter.",
+      "This function returns an Option<String>, so the caller handles the missing case.",
+      "Page 14 of the report shows the same 107 rows as chunk 3.",
+      "The key idea is to hash each block once and to compare the hashes later.",
+      "Add a retry with backoff: 3 attempts, 200 ms apart.",
+      "The Codex session and the Claude Code session write to different folders.",
+      "It took 41 seconds on 8 cores, down from 212."
+    ],
+    "chinese prose": [
+      "把 token_count 改成 usize，它只是一个计数。",
+      "钩子在每次调用工具之前运行，输出会传给模型。",
+      "我移动了 plugins 文件夹，更新了 hooks，然后跑了两遍 pytest。",
+      "现在 48 个测试里只有 3 个失败，都在日期解析里。",
+      "密码字段的类型是 String，默认值为空。",
+      "第 14 页和第 3 块显示的是同样的 107 行。",
+      "缓存目录在 ~/.cache，配置在 ~/.config，删掉以后会重新生成。",
+      "请先运行 cargo test，再提交代码。",
+      "返回值是 Option<String>，调用方要处理为空的情况。",
+      "服务监听 8080 端口，健康检查地址是 http://localhost:8080/health。",
+      "共 22 条记录，其中 14 条被跳过，耗时 3.2 秒。",
+      "这个版本修复了 3 个问题，升级到 1.4.2 即可。",
+      "Claude Code 会读取 CLAUDE.md，Codex 会读取 AGENTS.md。"
+    ],
+    "html and css": [
+      "<a href=\"#top\" class=\"btn btn-primary\" aria-label=\"Back to top\">Top</a>",
+      ":root {\n  --accent: #4f46e5;\n  --muted: #94a3b8;\n  --radius: 12px;\n}",
+      ".card { padding: 16px 24px; border: 1px solid #e5e7eb; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); }",
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+      "@media (max-width: 768px) { .sidebar { display: none; } }",
+      "<label for=\"email\">Email</label>\n<input id=\"email\" name=\"email\" type=\"email\" required>",
+      "color: #fff; background: #1f2937; font: 500 14px/20px Inter, system-ui, sans-serif;",
+      "<div class=\"grid grid-cols-3 gap-4 text-sm text-slate-500 dark:text-slate-400\">",
+      "<path d=\"M12 2L2 7l10 5 10-5-10-5z\" stroke=\"#0ea5e9\" stroke-width=\"1.5\"/>",
+      "<h2 id=\"step-3\">Step 3</h2>"
+    ],
+    "sql": [
+      "SELECT id, email, created_at FROM users WHERE deleted_at IS NULL ORDER BY id LIMIT 50;",
+      "CREATE TABLE sessions (\n  id uuid PRIMARY KEY,\n  user_id bigint NOT NULL REFERENCES users (id),\n  token_hash bytea NOT NULL,\n  expires_at timestamptz NOT NULL\n);",
+      "ALTER TABLE users ADD COLUMN password_hash text;",
+      "CREATE UNIQUE INDEX users_email_key ON users (lower(email));",
+      "UPDATE orders SET status = 'shipped' WHERE id = 48213;",
+      "INSERT INTO counts (kind, n) VALUES ('held', 22), ('kept', 14);",
+      " kind | n\n------+----\n held | 22\n kept | 14\n(2 rows)",
+      "SELECT date_trunc('day', created_at) AS day, count(*) FROM events GROUP BY 1;",
+      "EXPLAIN: Seq Scan on orders  (cost=0.00..458.00 rows=10000 width=244)"
+    ],
+    "regexes": [
+      "^\\d{4}-\\d{2}-\\d{2}$",
+      "/^[a-z0-9]+(?:-[a-z0-9]+)*$/",
+      "(?i)\\b(?:token|secret|password)\\b\\s*[:=]",
+      "sk-[A-Za-z0-9]{20,} matches the shape of a key",
+      "\\b[0-9a-f]{7,40}\\b",
+      "re.compile(r\"(?m)^\\s*#\\s*(\\w+)\")",
+      "s/\\s+$//g; s/^\\t/    /",
+      "^(feat|fix|docs|chore)(\\([a-z-]+\\))?: .{1,72}$",
+      "[A-Z][a-z]+(?: [A-Z][a-z]+)+"
+    ],
+    "more languages": [
+      "def authenticate(user, password)\n  return false if password.blank?\n  BCrypt::Password.new(user.password_digest) == password\nend",
+      "class Token < ApplicationRecord\n  belongs_to :user\n  validates :digest, presence: true, uniqueness: true\nend",
+      "<?php\n$token = $request->bearerToken();\n$password = $_POST['password'] ?? '';",
+      "#include <stdint.h>\ntypedef struct {\n    uint8_t key[32];\n    size_t key_len;\n} cipher_ctx;",
+      "std::unordered_map<std::string, std::vector<int>> tokens;\ntokens.reserve(1024);",
+      "data class Session(val id: String, val token: String?, val expiresAt: Instant)",
+      "val password = findViewById<EditText>(R.id.password).text.toString()",
+      "public class ApiKeyOptions\n{\n    public string ApiKey { get; set; } = string.Empty;\n    public int MaxTokens { get; set; } = 4096;\n}",
+      "defmodule Widget.Token do\n  use Ecto.Schema\n  schema \"tokens\" do\n    field :value, :string, redact: true\n  end\nend",
+      "local token = os.getenv(\"API_TOKEN\")\nif token == nil then error(\"API_TOKEN is not set\") end"
+    ],
+    "values that are no secret": [
+      "password = request.form[\"password\"]\nuser = authenticate(username, password)\n",
+      "    self.token = token\n    self.password = password\n    self.api_key = api_key\n",
+      "const body = {\n  password: req.body.password,\n  token: await getToken(user),\n  apiKey: getKey(),\n};\n",
+      "token = f\"{prefix}-{suffix}\"\ntoken = f\"Bearer {token}\"\n",
+      "password = args[1]\ntoken = sys.argv[1]\n",
+      "this.accessToken = accessToken;\nthis.refreshToken = refreshToken;\n",
+      "SECRET_KEY = get_random_secret_key()\nJWT_SECRET = config(\"JWT_SECRET\")\n",
+      "token = jwt.encode(payload, key, algorithm=\"HS256\")\n",
+      "password=getpass(\"Password: \"),\n",
+      "client = Client(\n    api_key=settings.api_key,\n    token=session.token,\n)\n",
+      "resource \"aws_db_instance\" \"main\" {\n  username = var.db_username\n  password = random_password.db.result\n}\n",
+      "api_key: str = Field(default=\"\", repr=False)\n",
+      "password: Annotated[str, Form()]\n",
+      "\"auth\": \"none\",\n\"token\": \"required\",\n\"password\": \"optional\"\n",
+      "oauth:\n  token_url: https://auth.example.com/oauth/token\n  auth_url: http://localhost:8080/login\n",
+      "SSH_KEY_PATH=~/.ssh/id_ed25519\nPRIVATE_KEY_FILE=./certs/server.key\n",
+      "OPENAI_API_KEY=<your key>\nANTHROPIC_API_KEY=your-api-key-here\n",
+      "export GITHUB_TOKEN=\"$(gh auth token)\"\nexport NPM_TOKEN=$(cat ~/.npm-token)\n",
+      "token_budget = 20000\naccess_token_ttl: 3600\npassword_min_length: 12\n",
+      "routing_key: orders.created\npartition_key = \"tenant_id\"\nprompt_cache_key: \"key history\"\n",
+      "spec:\n  tls:\n    - secretName: app-tls-cert\n",
+      "secret_name = \"app-db-credentials\"\n",
+      "password: {{ .Values.db.password | quote }}\ntoken: \"{{ .Values.api.token }}\"\n",
+      "token: ${{ steps.app-token.outputs.token }}\nDB_PASSWORD: ${{ secrets.DB_PASSWORD }}\n",
+      "API_KEY=$(cat /run/secrets/api_key)\n",
+      "-H \"Authorization: Bearer $TOKEN\"\n-H \"Authorization: Bearer ${API_TOKEN}\"\n",
+      "headers: { Authorization: `Bearer ${token}` }\n",
+      "headers = {\"Authorization\": f\"Bearer {token}\"}\n",
+      "key: item.id\nauth: required\ntoken: optional\nauth_type: basic\n",
+      "token_type: bearer\ntoken_endpoint: /oauth/token\nauth_provider: github\n",
+      "variable \"db_password\" {\n  type      = string\n  sensitive = true\n}\n",
+      "password = data.vault_generic_secret.db.data[\"password\"]\ntoken = data.aws_eks_cluster_auth.main.token\n",
+      "token = response.json()[\"access_token\"]\nauth = HTTPBasicAuth(user, password)\n",
+      "password: Joi.string().min(8).required(),\npassword: z.string().min(8),\n",
+      "client_secret=client_secret,\nclient_id=client_id,\n",
+      "sort_key: createdAt\nAUTH_HEADER=X-Api-Key\nSECRET_KEY_BASE=${SECRET_KEY_BASE:?missing}\n",
+      "cache-key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}\n",
+      "tokens: 2095 in, 503 out\n15,234 tokens used, 4,766 left\n# token budget: 20000 per turn\n",
+      "passwordField: \"user_password\"",
+      "apiKeyHeader: \"X-Api-Key\"",
+      "secretEnv: \"DB_PASSWORD\"",
+      "passwordFile: \"/run/secrets/db\"",
+      "secretRoute: \"/admin\"",
+      "secretKeyPath: \"keys/app\""
+    ],
+    "pages and folders called home": [
+      "modified:   src/pages/home/index.tsx\nmodified:   src/components/home/Hero.tsx\n",
+      "GET /home/feed 200 in 12ms\nPOST /home/settings 302 in 41ms\n",
+      "Open http://localhost:3000/home/dashboard and http://127.0.0.1:8000/home/settings.",
+      "templates/home/base.html\nstatic/home/logo.svg\napp/views/home/index.html.erb\n",
+      "src/Users/List.tsx\nsrc/app/Http/Controllers/Users/index.php\n",
+      "<Link to=\"/home/pricing\">Pricing</Link>\n<a href=\"/home/about\">About</a>\n",
+      "app.get('/home/settings', settings);\nrouter.push('/home/feed');\n",
+      "navigate('/home/settings')",
+      "return redirect(\"/home/orders\")",
+      "<form action=\"/home/search\" method=\"get\">"
+    ],
+    "servers and systems": [
+      "server {\n    listen 443 ssl;\n    server_name app.example.com;\n    location /api/ {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    }\n}",
+      "[Unit]\nDescription=Widget server\nAfter=network.target\n\n[Service]\nExecStart=/usr/local/bin/widget serve --port 8080\nRestart=on-failure\nUser=www-data",
+      "CC := clang\nCFLAGS := -O2 -Wall\n\nbuild: main.o\n\t$(CC) $(CFLAGS) -o app main.o",
+      "COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\nnode      48213 root   23u  IPv4 0x1a2b      0t0  TCP *:3000 (LISTEN)",
+      "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\nroot           1  0.0  0.1 168120 11384 ?        Ss   09:12   0:03 /sbin/init\nwww-data     812  0.2  1.4 412880 57012 ?        S    09:13   0:21 nginx: worker process",
+      "Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State\ntcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN",
+      "               total        used        free      shared  buff/cache   available\nMem:            31Gi        12Gi       4.1Gi       312Mi        15Gi        18Gi\nSwap:          2.0Gi          0B       2.0Gi",
+      "Dec 14 13:32:08 web-1 systemd[1]: Started widget.service - Widget server.",
+      "0 3 * * * /usr/local/bin/backup --keep 14 >> /var/log/backup.log 2>&1",
+      "load average: 2.14, 1.98, 1.77\nTasks: 312 total, 2 running, 310 sleeping"
+    ],
+    "cloud tools": [
+      "Terraform will perform the following actions:\n\n  # aws_s3_bucket.logs will be created\n  + resource \"aws_s3_bucket\" \"logs\" {\n      + bucket        = \"acme-logs\"\n      + force_destroy = false\n    }\n\nPlan: 1 to add, 0 to change, 0 to destroy.",
+      "NAME            NAMESPACE  REVISION  STATUS    CHART          APP VERSION\napp             staging    14        deployed  web-1.4.2      1.4.2",
+      "{\"FunctionName\": \"resize\", \"Runtime\": \"nodejs22.x\", \"MemorySize\": 512, \"Timeout\": 30, \"State\": \"Active\"}",
+      "aws s3 cp dist/ s3://acme-assets/web/ --recursive --cache-control max-age=31536000",
+      "gcloud run deploy web --region europe-west1 --memory 512Mi --max-instances 4",
+      "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-db\n  namespace: staging\ntype: Opaque",
+      "replicas: 3\nresources:\n  requests: { cpu: 250m, memory: 256Mi }\n  limits: { cpu: \"1\", memory: 1Gi }"
+    ],
+    "schemas and queries": [
+      "message TokenRequest {\n  string grant_type = 1;\n  string refresh_token = 2;\n  int64 expires_in = 3;\n}",
+      "query Viewer {\n  viewer { login repositories(first: 14) { totalCount nodes { name stargazerCount } } }\n}",
+      "paths:\n  /tokens/{id}:\n    delete:\n      security: [{ bearerAuth: [] }]\n      responses:\n        \"204\": { description: Token revoked }",
+      "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\", \"type\": \"object\", \"properties\": {\"apiKey\": {\"type\": \"string\", \"minLength\": 20}}}",
+      "{\"type\": \"tool_use\", \"id\": \"toolu_01A09q90qw90lq917835lq9\", \"name\": \"Grep\", \"input\": {\"pattern\": \"token_count\", \"path\": \"src\"}}",
+      "{\"tools\": [\"Read\", \"Write\", \"Edit\", \"Bash\", \"Glob\", \"Grep\", \"WebFetch\", \"AskUserQuestion\"]}"
+    ],
+    "measurements": [
+      "parse/short             time:   [1.2041 us 1.2090 us 1.2147 us]\n                        change: [-3.1% -2.4% -1.8%] (p = 0.00 < 0.05)",
+      "epoch 14/50 | loss 0.4127 | acc 91.3 | lr 3.0e-4 | 212 it/s",
+      "| Model | Params | F1 |\n| --- | ---: | ---: |\n| base | 110M | 91.2 |\n| large | 340M | 93.4 |",
+      "p50 12 ms, p95 48 ms, p99 107 ms over 2048 requests",
+      "GPU 0: 62C, 38%, 18432MiB / 24576MiB",
+      "train 7980 rows, dev 1024 rows, test 2048 rows"
+    ],
+    "editors and settings": [
+      "{\"editor.tabSize\": 2, \"editor.rulers\": [100], \"files.exclude\": {\"**/target\": true}}",
+      "* text=auto eol=lf\n*.png binary",
+      "[*.{js,ts}]\nindent_style = space\nindent_size = 2",
+      "set -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ntrap 'rm -rf \"$tmp\"' EXIT",
+      "alias gs=\"git status\"\nbindkey -e\nsetopt share_history",
+      "{\"mcpServers\": {\"docs\": {\"command\": \"npx\", \"args\": [\"-y\", \"@acme/docs-mcp@0.3.1\"], \"env\": {\"API_KEY\": \"${API_KEY}\"}}}}"
+    ]
+  },
+  "known": [
+    {
+      "text": "| /home/ubuntu | 755 |\n| /Users/Shared | 777 |",
+      "replaced": [
+        "755"
+      ],
+      "why": "a file mode in a cell of its own looks like a house number"
+    },
+    {
+      "text": "The page is at https://example.com/home/pricing.",
+      "replaced": [
+        "pricing"
+      ],
+      "why": "a public server may show home folders under /home/, so only pages of localhost are kept"
+    },
+    {
+      "text": "import Banner from '../home/banner';",
+      "replaced": [
+        "ner"
+      ],
+      "why": "the detector reads the end of a word as a name, as it must in a login of an initial and a surname"
+    },
+    {
+      "text": "seed 7: 88.4, seed 11: 87.9, mean 88.15 (std 0.35)",
+      "replaced": [
+        "8.4",
+        "87.9"
+      ],
+      "why": "the detector takes short decimals for house numbers, and the public sets label such house numbers"
+    },
+    {
+      "text": "password: \"{{ lookup('env', 'DB_PASSWORD') }}\"",
+      "replaced": [
+        "{{ lookup('env', 'DB_PASSWORD') }}"
+      ],
+      "why": "a quoted string in a template may be the password itself, as in default('...')"
+    },
+    {
+      "text": "export VAULT_TOKEN=`cat ~/.vault-token`",
+      "replaced": [
+        "`cat"
+      ],
+      "why": "an unquoted value may start with a backtick, so only $(...) is read as a command"
+    },
+    {
+      "text": "signing_key_id: 3f9c2ab71d0e",
+      "replaced": [
+        "3f9c2ab71d0e"
+      ],
+      "why": "hex after a name with key in it may be the key"
+    },
+    {
+      "text": "GPG key ID: 0A1B2C3D4E5F6071",
+      "replaced": [
+        "0A1B2C3D4E5F6071"
+      ],
+      "why": "a key id is written like an account number"
+    },
+    {
+      "text": "{\"type\": \"tool_use\", \"name\": \"ping\", \"input\": {}}",
+      "replaced": [
+        "ping"
+      ],
+      "why": "a lowercase word under name may be a person or a login"
+    },
+    {
+      "text": "imagePullSecrets:\n  - name: regcred\n",
+      "replaced": [
+        "reg"
+      ],
+      "why": "the detector reads the start of a word as a name"
+    },
+    {
+      "text": "secret: \"{{ client_secret | default(omit) }}\"",
+      "replaced": [
+        "{{ client_secret | default(omit) }}"
+      ],
+      "why": "a default in a template may be the password itself"
+    }
+  ]
+}

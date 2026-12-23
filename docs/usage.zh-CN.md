@@ -105,7 +105,7 @@ holdback run claude
 { "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787/anthropic" } }
 ```
 
-再装上插件。会话开始时插件会自动拉起代理，会话没走代理时会提醒你，另外提供 `/holdback:status` 命令：
+再装上插件。会话开始时插件会自动拉起代理，会话没走代理时会提醒你。它还把会话接到[工作台](#把剩下的送回去)，并提供 `/holdback:status`、`/holdback:next` 和 `/holdback:board` 命令：
 
 ```text
 /plugin marketplace add Daveyuwang/holdback
@@ -145,7 +145,7 @@ Claude 桌面应用把请求发到它自己的 API 地址，会话没法走代�
 - 缺少可执行文件、钩子与服务版本不兼容、认证失败或检测器尚未启动完成时，钩子会拒绝工具调用。调用前最多等待 100 秒，等待结果最多 270 秒。无法检查的结果按工具自身格式扣留。`holdback doctor` 会检查 `PATH`、插件和服务使用的版本，以及连接服务所用的密钥。即使配了 HTTP 或系统代理，CLI 和钩子也会直连本地服务。
 - 升级时，如果正在运行的后台服务使用了被替换的可执行文件，`install.sh` 会重启该服务。通过 Homebrew 升级后，如果 `holdback doctor` 显示服务仍在运行旧版本，请重启服务。
 
-`bench/check_hooks.py` 在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，其中 Sonnet 还测了桌面入口。
+`bench/manual/check_hooks.py` 在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，其中 Sonnet 还测了桌面入口。
 本地文件写入了还原值，恢复会话的请求中没有预埋值，`Agent` 调用在写文件前被拒绝。桌面检查还记录到一条后台请求，在钩子拦截主提示词前就发出了输入的密钥。
 
 ## Codex
@@ -221,47 +221,111 @@ holdback 对[代理路由](#代理路由)里的三种协议脱敏，拒绝其他
 
 ## 会话审查
 
-工作台在 1.x 中属于预览功能。命令名保持稳定，参数、JSON 输出和锁文件格式可能随次版本变化。
+holdback 读取 Claude Code、Codex 和 OpenCode 存在本机的会话，和 Git 仓库对照；有覆盖率报告时也一起对照。它不需要代理，也不需要钩子模式。
 
-在有 Claude Code、Codex 或 OpenCode 本地记录的 Git 仓库里运行：
+| 命令 | 作用 |
+| --- | --- |
+| `holdback` | 打开工作台，列出这个仓库的会话。地址是 `127.0.0.1:8788`，端口被占用时用下一个空闲端口 |
+| `holdback demo` | 在临时目录里打开一个虚构项目，里面的 agent 只是演示 |
+| `holdback next` | 打印最近一次会话还没做完的事，写成给 agent 的要求。`--json` 逐项列出 |
+| `holdback board` | 把最近一次会话打开成[看板](#盯住长任务) |
+| `holdback audit` | 打印最近一次会话的改动、检查和说法。加上 `--fail-on-issues`，还有待办时退出码为 1 |
+| `holdback watch` | 和直接运行 `holdback` 一样，另有 `--repo`、`--port`、`--coverage`、`--no-open` 等参数 |
+
+`--session` 指定另一个会话。请通过打印出来的链接打开页面，链接里的密钥只对这次启动有效。
+
+工作台在 1.x 中属于预览功能。命令名保持不变，参数、JSON 输出和锁文件格式可能随次版本变化。
+
+### 黄色代表什么
+
+黄色就是还没做完的事，把鼠标停在上面可以看到原因。红色和绿色只表示测试结果和代码增删，黑色表示留在本机的隐私数据。
+
+| 页面上写着 | holdback 发现了什么 |
+| --- | --- |
+| 重跑、全部跑一遍 | 检查失败后没有再跑，或最后一次运行之后又改过代码，或 agent 只跑了一部分测试就说全部通过 |
+| 修好它、问原因 | 现在的代码没有通过检查。连续失败三次后，改为请 agent 说明原因 |
+| 跑一遍 | 改了代码，没有跑过测试 |
+| 是测试？ | holdback 不认识这条命令。你的回答会写进 `.holdback.toml` |
+| 验证 | agent 把计划里的一步标成完成，之后没有测试通过 |
+| 第 10 行没测到 | 覆盖率报告显示，没有测试执行到这行改动 |
+| 少了 3 个测试、测试变松、吞掉错误 | 测试消失或检查变少，或出错时不再报告，而且没有人提过 |
+| 没提到 | agent 改了 CI 配置、依赖文件、钩子或安装脚本，却没有告诉你 |
+| 已锁定 | 你锁定的文件被改动了 |
+
+如果本来就没问题，点黄色块旁边的对勾就能忽略它。同样的事再次发生时，它会重新出现。agent 还在干活时，页面只判断计划里已完成的步骤，以及这一轮开始前就留下的事。读不出来的步骤显示为空档，空档之前的测试结果不再算数。
+
+**PR** 会复制一张给 pull request 用的表，列出通过的测试和仍未完成的事。
+
+### 把剩下的送回去
+
+页面底部的输入框里是对所有黄色待办的要求，用会话本来的语言写成。点黄色块上的箭头，只要求做那一件。灰色文字是 agent 建议的下一步，只有按 Tab 才会加进去。按回车，框里的文字就送出去。
+
+| 会话 | 你的话会怎样 |
+| --- | --- |
+| 装了插件的 Claude Code，正在等你 | agent 立刻开始做 |
+| 装了插件的 Claude Code，正在干活 | agent 做完当前这一步就会读到。停下按钮让它在这一步之后结束本轮，之后仍可以给它发话 |
+| Codex，且版本支持 `codex queue` | 进入会话的队列 |
+| OpenCode、已关闭的会话，或没装插件的会话 | 按钮会把文字复制下来 |
+
+`holdback init --harness claude` 安装插件并打开钩子模式。只装插件，用 [Claude Code](#claude-code) 一节里的两条 `/plugin` 命令。1.1.0 之前的插件不能传话，用 `claude plugin marketplace update holdback && claude plugin update holdback@holdback` 更新。之前已经打开的会话需要重启。
+
+- **按了才送。** holdback 不会自己发话，不会替你接受建议、批准权限或回答 agent 的提问。
+- **看到什么就送什么。** 在你的话前面，Claude 还会读到一行英文，说明这条消息是用户从 holdback 工作台发来的，并附上一个代码。插件在会话开始时已经把这个代码告诉了它，所以它能分清哪些话是你说的。
+- **只在本仓库。** 页面只能把话送到这个仓库的会话。文字里有密钥或密码时，holdback 拒绝送出。
+- **没送到会告诉你。** 页面会说明没有送到，把文字复制下来，并留在输入框里。
+
+`claude -p` 运行时，干活期间可以收到消息。它做完就退出，之后没有人等你的话。
+
+在 Claude Code 里，`/holdback:next` 把没做完的事交给 agent。一轮结束后如果还有待办，插件会用一行字提示；内容没变时不会重复提示。
+
+### 盯住长任务
+
+提交超过三次或工作超过两小时的会话会以看板打开。agent 计划里的每一步占一行，每个方块是到一次提交为止的工作。绿色方块有通过的测试作证，黄色空心方块还没有。下面是失败或等待重跑的测试，以及测试总数的变化。眼睛图标标出你上次看到哪里，长时间的停顿只占很小的宽度。
+
+看板还可以盯住某条命令打印的数字：
 
 ```bash
-holdback audit
-holdback watch
+holdback board --track throughput --command "npm run test:load" --pattern "([\d.,]+) jobs/s" --goal 1000
 ```
 
-`audit` 在终端列出文件改动、运行过的检查，以及与执行记录不符的会话总结。`watch` 在浏览器中打开本地工作台（默认端口 8788），并打印它的链接。链接里带着只有这次启动的 `watch` 才认的密钥，所以要通过这个链接打开页面。两者都可以用 `--repo DIR` 指定仓库，或用 `--session PATH` 指定会话。审查已有会话无需配置隐私代理。
+凡是会话里包含 `--command` 这段文字的命令，包括之前跑过的，holdback 都会从输出里取出 `--pattern` 第一个括号匹配到的数字。`--list` 列出正在盯的数字，`--untrack throughput` 取消其中一个。也可以让 agent 替你运行这些命令。在 Claude Code 里，`/holdback:board` 打开当前会话的看板。
 
-在仓库根目录的 `.holdback.toml` 中可以指定测试脚本、静态检查和覆盖率文件：
+### 查看留在本机的数据
+
+点锁形图标，可以看到这次会话里没有发给模型的值，每个值旁边是它的占位符，以及它来自哪个文件或命令。按住一个值可以看到原文。旁边的开关可以让 agent 从现在起看到它，效果和 `holdback keep` 一样。
+
+下面的开关按客户端打开或关闭保护，从它的下一个会话起生效。另外两个开关决定留下哪些种类：一个管邮箱和电话，一个管姓名、地址、私人链接和日期，默认都打开。密码、密钥和账号始终留在本机。`holdback status` 和 `holdback doctor` 会写出你放行了哪些种类。
+
+### 配置项目
+
+holdback 认识常见的测试、静态检查、类型检查和构建命令。其他命令和覆盖率文件的位置，写在仓库根目录的 `.holdback.toml` 里：
 
 ```toml
 [oversight]
 test_runners = ["scripts/verify_all.sh", "make check"]
 lint_runners = ["make lint"]
+not_checks = ["scripts/seed_db.sh"]
 coverage_paths = ["coverage/lcov.info"]
 ```
 
-工作台会自动查找 LCOV、coverage.py JSON、LLVM JSON 和 Go coverprofile 格式的覆盖率文件，并跳过比源码改动更早的自动发现结果。也可以用 `holdback audit --coverage coverage/lcov.info` 读取已有的覆盖率文件。工作台会标出报告中未被测试执行的变更行。示例仓库中，审查者可以锁定已经核对过的测试文件，并导出给下一轮会话的指令：
+它能读 LCOV、coverage.py JSON、LLVM JSON 和 Go coverprofile 格式。没有写 `coverage_paths` 时，它会在常见位置查找。比代码更旧的报告不会使用。`holdback watch` 和 `holdback audit` 也可以用 `--coverage` 指定文件。
+
+Claude Code 的子 agent 有自己单独的记录，holdback 目前还不读，所以它们的改动和测试不计入。
+
+审过的文件可以锁定。之后如果 agent 改了它，它会变成黄色。锁定不会阻止改动。
 
 ```bash
 holdback lock tests/billing_test.rs
-holdback steer --reject "Re-run unit tests after editing discount.rs"
 ```
 
-在 **Review** 中，点击左右箭头或按 `J`、`K` 切换问题。点击问题序号可查看完整列表。在 **Evidence** 下点击检查结果，会跳到 **Timeline** 中对应的步骤。点击编辑记录会展开相关代码改动。只有当某行内容在录制的新增行和当前文件中都仅出现一次时，工作台才会高亮标出该行未被测试覆盖。返回问题时，工作台会恢复上次的阅读位置和折叠状态。按 `?` 查看快捷键。
+`holdback lock --list` 列出所有锁，`--unlock ID` 解开一个。`holdback steer --reject "Keep the old rounding"` 把锁定的文件和这条要求打印成给 agent 的文字。
 
-如果 agent 说明测试失败或未运行，且会话记录完整、与说明一致，工作台会在待处理的检查旁显示这条说明。只有证据支持通过，检查才算完成。`holdback audit --json` 中每轮的 `check_disclosure` 取值为 `failed`、`not_run` 或 `null`。
-
-点击代码改动上方的文件名，或在 **Files** 中搜索文件，可以查看修改过该文件的各轮记录。点击代码改动旁的锁形图标，工作台会为组内每个文件记录哈希值，方便后续审查发现改动。锁定不会阻止编辑。
-
-点击代码改动旁的评论图标，可以针对该文件提出修改要求。按 `N` 可查看备注或添加针对整个会话的要求。切换会话时，工作台会保留各自的备注草稿。重新加载页面后，草稿会清空。
-
-**Copy fix request** 会复制当前问题的修改要求、相关备注和所有锁定限制。要包含全部问题和备注，点击眼睛图标，选择 **Entire session**，再点击 **Copy all instructions**。复制的内容与预览一致，由你决定粘贴给哪个 agent。工作台不会自动发送。[工作台设计与评估](report-oversight.md)
+在 `holdback audit --json` 里，如果 agent 自己说明测试失败或没有运行，`check_disclosure` 为 `failed` 或 `not_run`，否则为 `null`。[工作台怎样判断会话，又是怎样测试的](report-oversight.md)
 
 ## 处理规则
 
 - **替换**：人名、邮箱、电话、地址、账号和卡号、出生日期、密码、API 密钥和令牌，以及文件路径和 `ls -l` 列表里的用户名。URL 和连接串里只替换密码、令牌或密钥那一段。
-- **默认保留。** 为方便 agent 操作，主机、端口、路径、日期、版本号、UUID、提交哈希、内网 IP、云服务区域、工单号、订单号、计数和进程号通常会保留。
+- **默认保留。** 为方便 agent 操作，主机、端口、路径、日期、版本号、软件包名、UUID、提交哈希、内网 IP、云服务区域、工单号、订单号、计数和进程号通常会保留。
 - **凭据。** 在配置文本和工具参数中，`password`、`api_key` 等字段里的短字符串或 UUID 也可能被替换。`os.getenv("DB_PASSWORD")` 这样的读取表达式可以保留，其中写死的备用值则会被遮住。对 `curl --user`，holdback 会处理第一个冒号后的密码。
 - **重复出现的值。** 同一会话里再次出现已知密钥时，即使检测器只识别出片段，holdback 也能复用完整密钥的占位符。因此，与密码拼写完全相同的普通词也可能被遮住，例如目录名。可运行 `holdback review --masked` 在本机核对替换记录。
 - **提示缓存。** 同一会话向同一上游重发历史轮次、系统提示词和工具说明时，会复用先前发出的字节。第一次漏检的值即使后来被识别，也可能仍在缓存文本中。换上游后会为该目的地重新脱敏。修改保留或替换列表会清空这些缓存。代理运行期间，同一个值保留同一个占位符。
@@ -279,7 +343,7 @@ Unicode 数字变为 `9`，非 ASCII 字母变为 `文`，其他非 ASCII 符号
 旧行保留写入时的掩码，分享前请先检查。
 
 用 `holdback keep VALUE` 或 `holdback replace VALUE` 纠正整个值，下一个请求就生效。默认文件是 `~/.config/holdback/lists.json`。
-文件不存在时使用空列表。已有文件无法读取或解析时，启动、请求转发和工具调用都会被拒绝，纠正命令会保留原文件。修复内容或权限后重试即可，已运行的服务会在下一个请求恢复。日志和 `holdback status` 会指出策略文件有误。
+文件不存在时使用空列表。同一文件里的 `keep_kinds` 写明你[放行](#查看留在本机的数据)的种类，例如 `["private_email", "private_phone"]`。已有文件无法读取或解析时，启动、请求转发和工具调用都会被拒绝，纠正命令会保留原文件。修复内容或权限后重试即可，已运行的服务会在下一个请求恢复。日志和 `holdback status` 会指出策略文件有误。
 每个 `HOLDBACK_STATE_DIR` 只允许一个服务使用。并行运行实例时，各自指定端口和状态目录。
 清理映射表用 `holdback prune [--retired] [--older-than DAYS] [--dry-run]` 或 `holdback reset --force`。
 
@@ -324,7 +388,7 @@ Unicode 数字变为 `9`，非 ASCII 字母变为 `文`，其他非 ASCII 符号
 | OpenCode | 支持 | 不支持 | 2.4.5（2026-12-07） |
 | DeepSeek Harness（`dsh`） | 用 API 密钥，DeepSeek 账号登录不行 | 不支持 | 0.2.2-rc.5（2026-12-07） |
 
-在 Linux x86-64 上，构建 `cca7c19` 使用表中 12 月 7 日实测的四个客户端版本，通过了九种本地回环代理配置。四个客户端还分别通过真实服务商生成了欢迎文件，并修正了数据库端口。Claude Code 使用 Anthropic，Codex 使用百炼的 Qwen，OpenCode 和 dsh 使用 DeepSeek。完整发布验收包括 `bench/check_harnesses.py`、连接真实服务商的 `bench/check_agents.py` 和钩子模式的 `bench/check_hooks.py`。全客户端的真实服务商检查仍待完成。`holdback init` 会把 Antigravity 标为不支持。
+在 Linux x86-64 上，构建 `cca7c19` 使用表中 12 月 7 日实测的四个客户端版本，通过了九种本地回环代理配置。四个客户端还分别通过真实服务商生成了欢迎文件，并修正了数据库端口。Claude Code 使用 Anthropic，Codex 使用百炼的 Qwen，OpenCode 和 dsh 使用 DeepSeek。完整发布验收包括 `bench/check_harnesses.py`、连接真实服务商的 `bench/manual/check_agents.py` 和钩子模式的 `bench/manual/check_hooks.py`。全客户端的真实服务商检查仍待完成。`holdback init` 会把 Antigravity 标为不支持。
 表外的客户端只要使用下面某种协议，就能通过接口地址走代理模式，见[其他客户端](#其他客户端)。
 
 holdback 对三种 HTTP 协议做脱敏，普通 JSON 回复和流式回复都包括在内：Anthropic Messages、OpenAI Chat
@@ -341,7 +405,7 @@ Completions 和 OpenAI Responses。
 | --- | --- |
 | `serve`、`run`、`init` 和 `init --undo`、`setup`、`service`、`doctor`、`status`、`review`、`keep`、`replace`、`prune`、`reset`、`--version` | 保留，`holdback --help` 列出的参数也都保留。`--json` 输出保留已有字段；其他输出供人阅读，可以改变。 |
 | `hook` | 作为 Claude Code 插件的入口保留。它的回答遵循 Claude Code 的钩子格式。 |
-| `audit`、`watch`、`lock`、`steer` | 保留命令名。它们属于预览：参数、`.holdback.toml`、`audit --json` 的输出和锁定文件（仓库 Git 目录里的 `holdback-locks.json`）都可以在次版本中改变。 |
+| 单独的 `holdback`、`next`、`board`、`demo`、`audit`、`watch`、`lock`、`steer` | 保留命令名。它们属于预览：参数、`.holdback.toml`、`audit --json` 的输出和锁定文件（仓库 Git 目录里的 `holdback-locks.json`）都可以在次版本中改变。 |
 | `spans` | 内部命令，供 holdback 的基准脚本使用，可能改变或移除。 |
 
 ### 环境变量
@@ -374,10 +438,12 @@ Completions 和 OpenAI Responses。
 | 文件 | 内容 | 在 1.x 中 |
 | --- | --- | --- |
 | `HOLDBACK_STATE_DIR` 里的 `values.json` | 钩子模式保存的映射表：每个占位符和它的值、holdback 最早发现这个值的会话、能还原它的会话，以及创建时间和最近使用时间 | 保留 |
-| `HOLDBACK_CONFIG_DIR` 里的 `lists.json` | 保留列表和替换列表，`{"keep": [...], "replace": [...]}`，也可以手动编辑 | 保留 |
+| `HOLDBACK_CONFIG_DIR` 里的 `lists.json` | 保留列表和替换列表，`{"keep": [...], "replace": [...]}`，可以另加 `"keep_kinds": [...]`，也可以手动编辑 | 保留 |
 | `values.json` 旁边的 `sightings.log` | 值和上下文的掩码，每行一个 JSON 对象。升级会保留旧行 | 行的内容可能改变 |
 | `HOLDBACK_STATE_DIR` 里的 `secret-<port>` | 该端口上 `holdback serve` 的密钥，每次启动都换新，`holdback` 命令和钩子模式发请求时都要带上 | 可能改变 |
 | `HOLDBACK_STATE_DIR` 里的 `watch-<port>.html` | 打开该端口上 `holdback watch` 链接的页面 | 可能改变 |
+| `HOLDBACK_STATE_DIR` 里的 `workbench.json` | 你在页面上忽略了什么、上次查看各会话的时间，以及正在盯的数字 | 可能改变 |
+| `HOLDBACK_STATE_DIR` 里的 `next/` | 工作台发给各会话的消息，只有你能读 | 可能改变 |
 
 每个 1.x 版本都能读取 0.6.1 及之后任何版本写下的 `values.json` 和 `lists.json`，并保留其中的条目；例外是 0.7.0
 之前的版本从代理请求里保存的值，0.7.0 或更新的版本第一次启动时会删除它们。改变这两个文件格式的版本会在更新日志

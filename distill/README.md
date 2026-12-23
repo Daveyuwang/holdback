@@ -64,7 +64,7 @@ teams. A name it does not recognize, such as a lone first name or a handle witho
 
 Training reads no row of holdback's public benchmark: Nemotron-PII's test split, PrivacyBench and ai4privacy are not
 training sources, and `data.py` skips the three pages of 100 PII Bench ZH rows that lie in the slice taken here. The
-developer text leaves out the crates that `bench/dev_eval.py` and `bench/real_eval.py` read, but not their
+developer text leaves out the crates that `bench/dev_eval.py` and `bench/manual/real_eval.py` read, but not their
 maintainers' other crates.
 
 The datasets and repositories are pinned in `data.py`, the crates by `rust/holdback/Cargo.lock`, the Python packages

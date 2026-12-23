@@ -113,6 +113,109 @@ impl RepoContext {
         Some(rel)
     }
 
+    /// `dir` relative to the repository, empty for its root and for a folder that cannot be resolved. None when it
+    /// lies outside, where nothing that runs says anything about this code.
+    pub fn dir_of(&self, dir: &str) -> Option<String> {
+        if dir.is_empty() || dir.contains('$') || dir.starts_with('~') {
+            return Some(String::new());
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for part in dir.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        let clean = parts.join("/");
+        if !dir.starts_with('/') {
+            return Some(clean);
+        }
+        let clean = format!("/{clean}");
+        let inside = |dir: &str| {
+            [Some(&self.root), self.canon_root.as_ref()].into_iter().flatten().find_map(|root| {
+                let root = root.to_string_lossy();
+                let rest = dir.strip_prefix(root.trim_end_matches('/'))?;
+                (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/').to_string())
+            })
+        };
+        // The same folder may have another name, such as /var for /private/var or a linked home.
+        inside(&clean).or_else(|| inside(&Path::new(&clean).canonicalize().ok()?.to_string_lossy()))
+    }
+
+    /// Which of `files` git ignores. They never reach a commit.
+    pub fn ignored<'a>(&self, files: impl Iterator<Item = &'a String>) -> HashSet<String> {
+        use std::io::Write;
+        let list: Vec<&str> = files.map(String::as_str).filter(|f| !self.tracked_files.contains(*f)).collect();
+        if list.is_empty() || self.git_dir.is_none() {
+            return HashSet::new();
+        }
+        let child = Command::new("git").args(["check-ignore", "--stdin"]).current_dir(&self.root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
+        let Ok(mut child) = child else { return HashSet::new() };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(list.join("\n").as_bytes());
+        }
+        child.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// Whether the repository has tests in `lang`, so that a missing run means something.
+    pub fn has_tests(&self, lang: &str) -> bool {
+        if self.tracked_files.is_empty() {
+            return true;
+        }
+        if self.tracked_files.iter().chain(&self.dirty_files).any(|f| crate::oversight::open::tested_language(f) == Some(lang)) {
+            return true;
+        }
+        lang == "rust" && git_out(&self.root, &["grep", "--untracked", "-lE", r"#\[(tokio::|async_std::)?test\b", "--", "*.rs"]).is_some_and(|s| !s.is_empty())
+    }
+
+    /// The commit that is checked out.
+    pub fn head(&self) -> Option<String> {
+        self.git_dir.as_ref()?;
+        git_out(&self.root, &["rev-parse", "HEAD"])
+    }
+
+    /// The commit that was current when a session began, or the empty tree when there was none yet.
+    pub fn commit_before(&self, at: u64) -> Option<String> {
+        self.git_dir.as_ref()?;
+        let before = format!("--before={at}");
+        let found = git_out(&self.root, &["rev-list", "-1", &before, "HEAD"]).filter(|s| !s.is_empty());
+        Some(found.unwrap_or_else(|| EMPTY_TREE.to_string()))
+    }
+
+    /// How `files` differ now from `base`, with two lines around each change. A file without an entry is the same.
+    pub fn changes_since(&self, base: &str, files: &[String]) -> Option<BTreeMap<String, Vec<Row>>> {
+        if files.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        let mut args = vec!["-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U2", base, "--"];
+        args.extend(files.iter().map(String::as_str));
+        let mut out = parse_diff_rows(&git_out(&self.root, &args)?);
+        // A new file that nobody added yet is not in the diff.
+        for f in files.iter().filter(|f| !self.tracked_files.contains(*f)) {
+            if !out.contains_key(f) && let Ok(content) = std::fs::read_to_string(self.root.join(f)) {
+                let rows = content.lines().take(MOST_ROWS).enumerate().map(|(i, l)| Row { kind: 'a', n: i + 1, text: l.to_string() }).collect();
+                out.insert(f.clone(), rows);
+            }
+        }
+        Some(out)
+    }
+
+    /// Commits since `at`, newest first: when, and which files.
+    pub fn commits_since(&self, at: u64) -> Vec<Commit> {
+        let since = format!("--since={at}");
+        let Some(raw) = git_out(&self.root, &["-c", "core.quotepath=off", "log", "-n", "400", &since, "--name-only", "--format=%x01%ct"]) else { return Vec::new() };
+        raw.split('\u{1}')
+            .filter_map(|block| {
+                let mut lines = block.lines();
+                let at = lines.next()?.parse().ok()?;
+                Some(Commit { at, files: lines.filter(|l| !l.is_empty()).map(str::to_string).collect() })
+            })
+            .collect()
+    }
+
     pub fn file_sha256(&self, rel: &str) -> Option<String> {
         let data = std::fs::read(self.root.join(rel)).ok()?;
         Some(sha256_hex(&data))
@@ -143,6 +246,73 @@ impl RepoContext {
         }
         map
     }
+}
+
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// The most lines of one file that a review keeps.
+pub const MOST_ROWS: usize = 2000;
+
+/// A line of a change: ` ` unchanged, `a` added, `d` deleted, with its number in the file it is in, or `…` where
+/// lines are left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub kind: char,
+    pub n: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Commit {
+    pub at: u64,
+    pub files: Vec<String>,
+}
+
+pub fn parse_diff_rows(diff: &str) -> BTreeMap<String, Vec<Row>> {
+    let mut map: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    let (mut file, mut old_name) = (String::new(), String::new());
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            file.clear();
+        } else if !in_hunk && let Some(f) = line.strip_prefix("--- ") {
+            old_name = f.trim_start_matches("a/").trim_end().to_string();
+        } else if !in_hunk && let Some(f) = line.strip_prefix("+++ ") {
+            // A deleted file keeps its old name.
+            file = if f.starts_with("/dev/null") { old_name.clone() } else { f.trim_start_matches("b/").trim_end().to_string() };
+            map.entry(file.clone()).or_default();
+        } else if let Some(rest) = line.strip_prefix("@@ ") {
+            let start = |sign: char| rest.split_whitespace().find_map(|t| t.strip_prefix(sign)).and_then(|t| t.split(',').next()).and_then(|t| t.parse::<usize>().ok()).unwrap_or(0);
+            (old, new) = (start('-'), start('+'));
+            in_hunk = true;
+            if let Some(rows) = map.get_mut(&file).filter(|r| !r.is_empty()) {
+                rows.push(Row { kind: '…', n: 0, text: String::new() });
+            }
+        } else if in_hunk && !file.is_empty() {
+            let (kind, n) = match line.as_bytes().first() {
+                Some(b'+') => {
+                    new += 1;
+                    ('a', new - 1)
+                }
+                Some(b'-') => {
+                    old += 1;
+                    ('d', old - 1)
+                }
+                Some(b' ') | None => {
+                    old += 1;
+                    new += 1;
+                    (' ', new - 1)
+                }
+                _ => continue,
+            };
+            let rows = map.get_mut(&file).expect("the file has an entry");
+            if rows.len() < MOST_ROWS {
+                rows.push(Row { kind, n, text: line.get(1..).unwrap_or("").to_string() });
+            }
+        }
+    }
+    map
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -193,10 +363,11 @@ pub fn is_code_rel(rel: &str) -> bool {
     }
     matches!(
         ext.as_str(),
-        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
-            | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp"
-            | "rb" | "sh" | "bash" | "zsh" | "sql" | "toml" | "yaml" | "yml"
-            | "json" | "css" | "html" | "swift"
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" | "astro"
+            | "go" | "java" | "kt" | "kts" | "scala" | "groovy" | "gradle" | "c" | "cc" | "cpp" | "h" | "hpp"
+            | "cs" | "fs" | "vb" | "rb" | "php" | "ex" | "exs" | "erl" | "dart" | "zig" | "lua" | "hs" | "ml" | "clj"
+            | "sh" | "bash" | "zsh" | "sql" | "toml" | "yaml" | "yml" | "proto" | "graphql" | "tf"
+            | "json" | "css" | "scss" | "less" | "html" | "swift" | "m" | "mm"
     ) || matches!(p.file_name().and_then(|n| n.to_str()), Some("Makefile" | "Dockerfile"))
 }
 
@@ -205,7 +376,7 @@ pub fn is_logic_rel(rel: &str) -> bool {
         return false;
     }
     let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    !matches!(ext.as_str(), "css" | "html")
+    !matches!(ext.as_str(), "css" | "scss" | "less" | "html")
 }
 
 pub fn boundary_kind(rel: &str) -> Option<&'static str> {
@@ -480,6 +651,10 @@ mod tests {
         {
             let logical = link_repo.join("src/app.py");
             assert_eq!(repo.repo_relative(&logical.to_string_lossy()).as_deref(), Some("src/app.py"));
+            // A command that ran in the linked folder ran here, and one beside it did not.
+            assert_eq!(repo.dir_of(&link_repo.to_string_lossy()).as_deref(), Some(""));
+            assert_eq!(repo.dir_of(&link_repo.join("src").to_string_lossy()).as_deref(), Some("src"));
+            assert_eq!(repo.dir_of(&base.to_string_lossy()), None);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

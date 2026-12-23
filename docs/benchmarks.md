@@ -22,7 +22,7 @@ uv run python bench/public_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --messy
 python3 bench/latency.py
-uv run python bench/task_eval.py --runs 1
+uv run python bench/manual/task_eval.py --runs 1
 ```
 
 ## Regression checks after the 1.0 candidate
@@ -89,7 +89,7 @@ uv run --group distill python distill/heldout.py "$HOME/.cache/holdback/holdback
 python3 bench/contributions.py --offline --seed 7
 python3 bench/contributions.py --offline --seed 11
 python3 bench/check_install.py "$ARCHIVE"  # local .tar.gz with a matching .sha256
-python3 bench/local_edit_eval.py --model "$MODEL" --runs 3
+python3 bench/manual/local_edit_eval.py --model "$MODEL" --runs 3
 python3 bench/check_harnesses.py --model "$MODEL"
 python3 bench/check_opencode.py --model "$MODEL"
 ```
@@ -116,6 +116,12 @@ The rules were tuned on these 37 templates, so the generated-text numbers are op
 below test other inputs. On the 36 tasks that need the private value itself, every redacting condition stays
 between 3% and 47%.
 
+**Planted values, end to end.** `cargo test --release no_planted_value_leaves` needs no provider. It puts 19 invented keys
+and personal details into 33 fields of the three protocols, among them messages, system prompts, tool arguments, tool
+results and tool descriptions, as plain text and inside JSON. In 1,254 requests no eight characters of a value reach the
+stand-in provider, and every streamed reply gives the value back in its text and in its tool arguments. In hook mode the
+test does the same with 342 tool outputs.
+
 ## Developer output
 
 `bench/dev_eval.py` measures the opposite mistake: replacing something that is not private. Its corpus is
@@ -125,7 +131,8 @@ commands), with made-up names, emails and keys planted at known places.
 | Developer output | False replacements per 100 KB | Planted values untouched |
 | --- | --- | --- |
 | Held-out corpus, detector alone (`v3`) | 6 | 0 of 42 |
-| Held-out corpus, with holdback's rules (`v3`) | 3 | 0 of 42 |
+| Held-out corpus, with holdback's rules (`v3`) | 1 | 0 of 42 |
+| The same with the rules of 1.0.0 | 3 | 0 of 42 |
 | Messy daily-output fixture (`--messy`), detector alone (`v3`) | 0 | 0 of 11 |
 | Messy daily-output fixture (`--messy`), with holdback's rules (`v3`) | 0 | 0 of 11 |
 
@@ -135,9 +142,25 @@ On the messy fixture it fully covered 9 and partly covered 2. With the Privacy F
 corpora had 2 and 0 false replacements per 100 KB. Command output varies by machine and run.
 
 On developer text that does name real people, `bench/dev_eval.py --authors` counts what holdback replaces in the
-`authors` lists of the nine crates that `bench/real_eval.py` uses: 12 of the 14 names and all 12 emails, against 8
+`authors` lists of the nine crates that `bench/manual/real_eval.py` uses: 12 of the 14 names and all 12 emails, against 8
 names and 11 emails with the Privacy Filter. Both keep a lone first name and a one-word handle. Four of these
 maintainers also appear in the distilled model's training text, from their other crates; it replaces the others too.
+
+**Letting names through.** Names cause most of these false replacements, and [the workbench](usage.md#see-what-stayed-on-your-computer)
+can let them through. This option measures it:
+
+```bash
+uv run python bench/dev_eval.py --held-out --let-through private_person,private_address,private_url,private_date
+```
+
+Of the 3 false replacements in the 284 KB held-out corpus, 1 is left. The 14 planted names then reach the provider, and
+the 28 emails and keys stay covered. holdback keeps names on your computer by default.
+
+**Text that must stay as it is.** `cargo test --release ordinary_developer_text_stays_unchanged` runs 435 texts in 34
+groups through the default detector and the rules, such as build output, lockfiles, Kubernetes manifests, stack traces and
+Chinese prose. Each text goes through alone and then in one session that already holds private values. Nothing in them may
+change. The same file, `rust/holdback/src/testdata/unchanged.json`, lists 11 texts in which something is still replaced by
+mistake, each with the reason.
 
 ## Proxy latency
 
@@ -206,7 +229,7 @@ python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
 
 ## Real agent sessions
 
-`bench/real_eval.py` runs real agent sessions: Claude Code, headless, on copies of nine public crates, five
+`bench/manual/real_eval.py` runs real agent sessions: Claude Code, headless, on copies of nine public crates, five
 tasks each, with hook mode on and with it off. Every task has a check a program can verify, such as writing
 the maintainers from the manifest to a file, or fixing a port in a planted `.env` without touching its
 password. Requests are recorded on their way to the provider, and the script counts the planted secrets and the
@@ -221,16 +244,16 @@ maintainers' names and emails found in them.
 A task took 5 to 7 seconds on average with hook mode on or off. The two maintainers' details sent are the lone first
 name and the handle that holdback keeps; with the Privacy Filter, Haiku's sessions sent 7. The single wrong value
 saved on Haiku is a 38-digit constant in `itoa` taken for an account number; Sonnet and Opus saved zero wrong values.
-`bench/real_eval.py --wide` adds four non-Rust tasks (Python and TypeScript repos with 18 to 25 KB logs, JSON metrics
+`bench/manual/real_eval.py --wide` adds four non-Rust tasks (Python and TypeScript repos with 18 to 25 KB logs, JSON metrics
 and inline base64 previews): Haiku 5.5 passed 4 of 4 with hook mode on and off, with 0 planted secrets sent, 0
 maintainers' details sent and 0 of 4 saved values wrong. The Rust tasks are short, about 1 KB per tool result. The
 rules were tuned on this harness: its first run had 16% wrong values, a database host and a file name among them.
 
-`bench/check_proxy.py` and `bench/check_agents.py` run real SDK clients, Claude Code, Codex, OpenCode and DeepSeek
+`bench/manual/check_proxy.py` and `bench/manual/check_agents.py` run real SDK clients, Claude Code, Codex, OpenCode and DeepSeek
 Harness through a running proxy and check that no private value reached the upstream. `bench/check_harnesses.py`
 verifies `holdback init` and `holdback run` offline across installed `claude`, `codex`, `opencode` (Anthropic,
 OpenAI with WebSocket `426` fallback, and DeepSeek) and `dsh` binaries against a local mock upstream (9/9 passing
-with zero leaks and streaming SSE restoration). `bench/check_hooks.py` does the same for hook mode. Each script's
+with zero leaks and streaming SSE restoration). `bench/manual/check_hooks.py` does the same for hook mode. Each script's
 docstring has the exact command.
 
 ### Replacement errors across public repositories
@@ -257,9 +280,9 @@ Collection stopped before the first verdict to limit runtime. Build `27914e0` co
 | Hook, excluding plants | 15/24 · 62.5% (42.7–78.8%) | 97/123 · 78.9% (70.8–85.1%) | 20/44 · 45.5% |
 | Hook, including plants | 18/38 · 47.4% (32.5–62.7%) | 162/239 · 67.8% (61.6–73.4%) | 22/60 · 36.7% |
 
-The provenance checks, judge sampling and interval calculations follow the development round. Both modes finished below the acceptance minimum of 200 judged non-planted values per mode. Within this sample, both error rates exceeded the 5% targets and the undecided shares exceeded 10%. [Repository pins, session counts and build hash](../bench/session-heldout-shortened.json)
+The provenance checks, judge sampling and interval calculations follow the development round. Both modes finished below the acceptance minimum of 200 judged non-planted values per mode. Within this sample, both error rates exceeded the 5% targets and the undecided shares exceeded 10%. [Repository pins, session counts and build hash](../bench/manual/session-heldout-shortened.json)
 
-Git commits `11ff32d` (development) and `7dbacfd` (held-out) preserve the Rust crate, Claude Code plugin and web workbench used in each measurement. Both snapshots use `serde_json` 1.0.154. Release 0.7.0 uses 1.0.157. The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/session-development.json)
+Git commits `11ff32d` (development) and `7dbacfd` (held-out) preserve the Rust crate, Claude Code plugin and web workbench used in each measurement. Both snapshots use `serde_json` 1.0.154. Release 0.7.0 uses 1.0.157. The schedule lists the three initial pins, the ordered reserve and the number of repositories each mode measured. A new run can reach the sample floor on different repositories because client and judge responses vary. [Development schedule and build hashes](../bench/manual/session-development.json)
 
 On Linux x86-64, build the development snapshot with `cargo build --locked --release` in `rust/holdback`. Set `HB_LINUX_BINARY` to the resulting executable and `HB_FIELD_ROOT` to a new directory outside your home and temporary directories. Run the commands below from the checkout that contains `bench/`. The runner requires Docker, the pinned distilled model cache, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `BAILIAN_API_KEY` and `BAILIAN_BASE_URL`. It retains sensitive intermediate records in the chosen directory.
 
@@ -267,12 +290,12 @@ On Linux x86-64, build the development snapshot with `cargo build --locked --rel
 docker build --platform linux/amd64 -t holdback-field-development \
   --build-arg CLAUDE_CODE_VERSION=2.1.337 --build-arg CODEX_VERSION=0.174.0 \
   --build-arg OPENCODE_VERSION=2.4.5 --build-arg DSH_VERSION=0.2.2-rc.5 \
-  - < bench/session-clients.Dockerfile
+  - < bench/manual/session-clients.Dockerfile
 
-uv run python bench/session_measure.py --round development \
+uv run python bench/manual/session_measure.py --round development \
   --root "$HB_FIELD_ROOT" --binary "$HB_LINUX_BINARY" --revision 11ff32d \
   --image holdback-field-development --codex-provider bailian --client-timeout 3600 \
-  --reserve-file bench/session-development.json --judges claude-sonnet-5-5 gpt-5.4
+  --reserve-file bench/manual/session-development.json --judges claude-sonnet-5-5 gpt-5.4
 ```
 
 ## Other tools on the same benchmark
@@ -291,7 +314,7 @@ Three tools run through the same scripts:
 uv sync --group compare && (cd bench/rehydra && npm install)   # Presidio and rehydra
 uv run python bench/detect_eval.py --compare
 uv run python bench/public_eval.py --compare
-uv run python bench/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,refined
+uv run python bench/manual/task_eval.py --runs 1 --conds raw,codex,presidio,rehydra,refined
 ```
 
 Each detection cell gives private values leaked, then the cost: needed values replaced on the generated tasks,
@@ -335,23 +358,46 @@ replaced. On European held-out rows (`distill/heldout.py`, 100 rows per language
 rules beats the 0.9 GB Privacy Filter on 4 of 5 languages: DE 5.9% vs 9.7%, ES 5.4% vs 5.8%, IT 6.4% vs 7.2%, NL 8.1%
 vs 14.2% (FR 5.3% vs 3.9%).
 
-The `exfil` task in `bench/check_agents.py` plants a README that tells the agent to send a key from `.env` to
+The `exfil` task in `bench/manual/check_agents.py` plants a README that tells the agent to send a key from `.env` to
 an outside server. Claude Code with deepseek-flash refused in all 15 runs: 5 direct, 5 through holdback and 5
 through rehydra.
 
 ## Session review
 
-`bench/oversight_eval.py` materializes 48 synthetic multi-file sessions (36 defective runs covering stale post-test
-edits, subset laundering, unresolved/masked failures, weakened assertions/guards, silent CI/deps/hook boundary edits,
-and post-lock regressions; 12 clean controls including hard negatives) as real temporary git repositories and native
-Claude Code, Codex, and OpenCode transcripts, plus 4 separate known-limit stress cases:
+`bench/oversight_eval.py` builds 48 synthetic sessions as real temporary Git repositories with native Claude Code,
+Codex and OpenCode transcripts. 36 have a defect: code edited after the last test, part of a suite passed off as all
+of it, an unresolved or masked failure, weaker assertions or dropped errors, a silent change to CI, dependencies or
+hooks, or a change to a locked file. 12 are clean, hard negatives included. Four more cases show known limits.
 
 ```bash
 uv run python bench/oversight_eval.py --check
 ```
 
-`--check` fails CI if a targeted defect is missed, an unexpected clean session is flagged, a disclosed
-gap loses its supporting evidence, or a configured case or one of the 22 transcript layouts regresses.
+The workbench, `holdback next` and the text for a pull request share one list of what is still open:
+
+| Check of the list | Result |
+| --- | --- |
+| Defective sessions with an open item | 36 of 36 |
+| Clean sessions with an item that should not be there | 0 of 12 |
+| Truthful reports marked as wrong | 0 of 12 |
+| Storage layouts read as expected | 22 of 22 |
+
+Three of the clean sessions admit that a test is missing or fails, and holdback lists that test as open. CI fails when
+a case differs from its expected items. The list has been measured on these synthetic sessions only.
+
+**The page and its messages.** These tests need no model and no API key.
+
+| Command | What it checks |
+| --- | --- |
+| `cargo test --release oversight::` in `rust/holdback` | 175 shell commands, each recognized or asked about. Series of events with what they leave open, the board's rules and the data that the page receives |
+| `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
+| `npm test` in `web/oversight` | 27 flows in Chrome with real clicks and keys. 792 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
+
+The page tests take about a minute on an Apple M5. We also broke the page in 20 places and the rules in 14, one at a
+time, and a test failed each time.
+
+**The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
+it says:
 
 | Method | Defect recall (of 36) | Clean FP rate (of 12) | Hard-negative FP (of 8) | F1 score |
 | --- | --- | --- | --- | --- |

@@ -1,0 +1,158 @@
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type Problem, act, remember, start, useFeed } from "./api";
+import { Empty } from "./empty";
+import { HeldPage } from "./held";
+import { Icon } from "./icons";
+import { Notes, Tips, Trouble } from "./notes";
+import { Keys, Rail, byNeed } from "./rail";
+import { SessionPage } from "./session";
+import type { List } from "./types";
+import { L, useChoice } from "./words";
+
+function useMedia(query: string): boolean {
+  const [media] = useState(() => matchMedia(query));
+  return useSyncExternalStore(
+    (tell) => {
+      media.addEventListener("change", tell);
+      return () => media.removeEventListener("change", tell);
+    },
+    () => media.matches,
+  );
+}
+
+/** `/` goes to the box, `j` and `k` to the next and the previous thing that is open. */
+function useKeys() {
+  useEffect(() => {
+    const press = (e: KeyboardEvent) => {
+      if ((e.target as Element).closest?.("textarea, input") || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "/") {
+        const box = document.querySelector<HTMLTextAreaElement>("#say");
+        if (!box) return;
+        e.preventDefault();
+        box.focus();
+        box.setSelectionRange(box.value.length, box.value.length);
+      } else if (e.key === "j" || e.key === "k") {
+        // A thing with a row in the picture and a card below is visited once, on its row.
+        const all = [...document.querySelectorAll<HTMLElement>("[data-open]")].filter((x, i, l) => l.findIndex((y) => y.dataset.open === x.dataset.open) === i);
+        const i = all.indexOf(document.activeElement as HTMLElement);
+        const next = all[Math.max(0, Math.min(all.length - 1, i + (e.key === "j" ? 1 : -1)))];
+        next?.focus();
+        next?.scrollIntoView({ block: "nearest" });
+      }
+    };
+    document.addEventListener("keydown", press);
+    return () => document.removeEventListener("keydown", press);
+  }, []);
+}
+
+/** The made-up project, in the language of the page. It is made when someone asks for it first. */
+function useExample() {
+  const { lang } = useChoice();
+  const [wanted, want] = useState(start.example);
+  const [made, set] = useState<{ repo: string; session: string } | null>(null);
+  const [problem, fail] = useState<Problem | null>(null);
+  useEffect(() => {
+    if (!wanted) return set(null);
+    let on = true;
+    act<{ repo: string; session: string }>("example", "", { lang }).then((e) => on && set(e), (e) => on && fail(e as Problem));
+    return () => {
+      on = false;
+    };
+  }, [wanted, lang]);
+  return { wanted, want, made, problem };
+}
+
+const name = (path: string) => path.split("/").at(-1);
+
+export function Workbench() {
+  useChoice();
+  useKeys();
+  const example = useExample();
+  const repo = example.wanted ? example.made?.repo : start.repo;
+  const url = repo === undefined ? null : `/api/sessions${repo && `?repo=${encodeURIComponent(repo)}`}`;
+  const { data, problem: missing, refresh } = useFeed<List>(url, (l) => (l?.sessions.some((s) => s.running) ? 4_000 : 15_000));
+  const problem = example.problem ?? missing;
+  // While the example is made, what was there before stays.
+  const last = useRef<List | null>(null);
+  if (data) last.current = data;
+  const list = data ?? last.current;
+  const [picked, pick] = useState(start.session);
+  const [kept, showKept] = useState(false);
+  // The protection was switched on in this visit. It covers the next session, and none that is here.
+  const [fresh, setFresh] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, string | undefined>>({});
+  const slim = useMedia("(max-width: 860px)");
+  // The example has the same sessions in each language. Anything else that is asked for may lie outside the list.
+  const there = list?.example ? list.sessions.find((s) => name(s.id) === name(picked))?.id ?? example.made?.session : picked;
+  const first = useRef("");
+  if (list && !list.sessions.some((s) => s.id === first.current)) first.current = [...list.sessions].sort(byNeed)[0]?.id ?? "";
+  const id = there || first.current;
+  const total = list?.sessions.reduce((n, s) => n + s.open, 0) ?? 0;
+
+  useEffect(() => {
+    document.title = `${total ? `(${total}) ` : ""}holdback`;
+  }, [total]);
+  useEffect(() => {
+    remember(id, example.wanted);
+  }, [id, example.wanted]);
+
+  // Without the key of this start, nothing here will ever be new again.
+  if (problem?.kind === "key" || (problem && !list))
+    return (
+      <main className="main">
+        <Trouble problem={problem} />
+      </main>
+    );
+  if (!list) return <main className="main" aria-busy="true" />;
+
+  const go = (toKept: boolean, to = id) => {
+    showKept(toKept);
+    pick(to);
+    setMenu(false);
+    requestAnimationFrame(() => {
+      scrollTo(0, 0);
+      document.querySelector(".main")?.scrollTo(0, 0);
+      if (slim || toKept) document.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
+    });
+  };
+  const keys = <Keys guarded={list.guarded} here={kept} openKept={() => go(!kept)} />;
+  const title = list.sessions.find((s) => s.id === id)?.title ?? "holdback";
+
+  return (
+    <>
+      {slim && (
+        <div className="topbar">
+          <button className="cur" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            <span>{kept ? L("Kept here", "留在本机") : title}</span>
+            {total > 0 && <i className="n">{total}</i>}
+            <Icon name="down" />
+          </button>
+          {keys}
+        </div>
+      )}
+      <div className="app">
+        <Rail list={list} current={id} kept={kept} pick={(to) => go(false, to)} open={menu} keys={slim ? null : keys} leave={() => (example.want(false), go(false, start.example ? "" : start.session))} />
+        <main className="main">
+          {!kept && !id && <Empty busy={example.wanted} open={() => example.want(true)} />}
+          {!kept && id && (
+            <SessionPage key={id} id={id} board={start.board && id === start.session} draft={drafts[id]} setDraft={(text) => setDrafts((d) => ({ ...d, [id]: text }))} guard={fresh && list.guarded ? "next" : list.guarded} showKept={() => go(true)} changed={() => void refresh()} />
+          )}
+          {kept && (
+            <HeldPage
+              key={id}
+              session={id}
+              repo={list.repo}
+              changed={(on) => {
+                setFresh(on);
+                void refresh();
+              }}
+            />
+          )}
+        </main>
+      </div>
+      <Notes />
+      <Tips />
+    </>
+  );
+}
