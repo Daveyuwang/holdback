@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { type Problem, act, get, useFeed } from "./api";
 import { Icon } from "./icons";
-import { Trouble, tell } from "./notes";
+import { Trouble, land, tell } from "./notes";
 import type { Guard, Held } from "./types";
 import { L } from "./words";
 
@@ -103,7 +103,7 @@ function Wall({ session, values, through }: { session: string; values: Held[]; t
 /** What stayed on this computer in a session, and the switches of the protection. */
 export function HeldPage({ session, repo, changed }: { session: string; repo: string; changed: (on: boolean) => void }) {
   const url = `/api/kept?repo=${encodeURIComponent(repo)}${session && `&session=${encodeURIComponent(session)}`}`;
-  const { data, problem, refresh } = useFeed<Guard>(url, () => 60_000);
+  const { data, problem, refresh } = useFeed<Guard>(url, 60_000);
   const last = useRef<Guard | null>(null);
   if (data) last.current = data;
   const [busy, setBusy] = useState("");
@@ -126,7 +126,7 @@ export function HeldPage({ session, repo, changed }: { session: string; repo: st
 
   return (
     <div className="page">
-      <h1 className="plain" tabIndex={-1}>
+      <h1 className="plain" tabIndex={-1} ref={land}>
         {L("Kept on this computer", "留在本机")}
       </h1>
       {session && g.values && g.values.length > 0 && <Wall session={session} values={g.values} through={through} />}

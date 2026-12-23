@@ -265,7 +265,7 @@ fn resolve_cov_path(raw_path: &str, repo: &RepoContext) -> Option<String> {
     let norm = trimmed.replace('\\', "/");
     let mut slice = norm.as_str();
     while let Some((_, rest)) = slice.split_once('/') {
-        if repo.tracked_files.contains(rest) || repo.dirty_files.contains(rest) || repo.root.join(rest).exists() {
+        if repo.has(rest) {
             return Some(rest.to_string());
         }
         slice = rest;
@@ -380,16 +380,9 @@ fn parse_json_coverage(raw: &str, repo: &RepoContext, map: &mut BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn fake_repo(root: &Path, files: &[&str]) -> RepoContext {
-        RepoContext {
-            root: root.to_path_buf(),
-            canon_root: root.canonicalize().ok(),
-            git_dir: None,
-            tracked_files: files.iter().map(|s| s.to_string()).collect(),
-            dirty_files: HashSet::new(),
-        }
+        RepoContext::made_up(root, None, files)
     }
 
     #[test]

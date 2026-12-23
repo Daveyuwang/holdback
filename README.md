@@ -1,4 +1,9 @@
-# holdback: know what your coding agent missed
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+  <img alt="holdback" src="docs/logo.svg" height="52">
+</picture>
+
+# Know what your coding agent missed
 
 [![Latest release](https://img.shields.io/github/v/release/Daveyuwang/holdback?label=release)](https://github.com/Daveyuwang/holdback/releases/latest)
 [![Linux CI](https://github.com/Daveyuwang/holdback/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Daveyuwang/holdback/actions/workflows/ci.yml)

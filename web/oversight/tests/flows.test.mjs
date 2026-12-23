@@ -117,7 +117,7 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     await p.focus();
     await p.press("Enter");
     await p.toast("已送出");
-    deepEqual(await bench.heard("discount"), [mine]);
+    deepEqual(await bench.heard("discount", 1), [mine]);
   });
 
   flow("a yellow block sends only itself", async (p, bench) => {
@@ -133,32 +133,42 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
 
   flow("a run that fails keeps it open and asks for the repair", async (p, bench) => {
     await bench.ran("discount", "cd web && npm test", 1, "      Tests  1 failed | 3 passed (4)", "One test still fails.");
-    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
     await p.until("document.querySelector('.hole')?.innerText.includes('修好它')", "the failure");
     match(await p.box(), /^修好 npm test/);
     await p.until("document.querySelector('.ses[aria-current] .mini').lastElementChild.className === 'fail'", "the list to end in red");
     await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
-    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
     await p.until("!document.querySelector('.hole')", "the pass");
     equal(await p.has("h1 .mark"), false);
   });
 
-  flow("what could not be delivered is kept, copied, and never shown as sent", async (p, bench) => {
+  flow(
+    "what could not be delivered is kept, copied, and never shown as sent",
+    async (p) => {
+      await p.focus();
+      await p.press("Enter");
+      await p.toast("没送到，已复制");
+      deepEqual([await p.box(), await p.copied()], [ALL, ALL]);
+      deepEqual([await p.count(".spin"), await p.count(".turn.mine")], [0, 0]);
+    },
+    { before: `const real = fetch; window.fetch = async (url, how) => { if (/"do":"send"/.test(how?.body ?? "")) throw new TypeError("lost"); return real(url, how); };` },
+  );
+
+  flow("a lost connection shows at once, and the text can still be taken along", async (p, bench) => {
     const gone = new Promise((done) => bench.child.once("exit", done));
     bench.child.kill("SIGINT");
     await gone;
     deepEqual(readdirSync(join(bench.home, "state/example")), [], "Ctrl-C takes the example along");
+    await p.until("document.querySelector('.who .off')", "the lost connection", 2_000);
+    equal(await p.js("document.querySelector('.send').getAttribute('aria-label')"), "复制");
     await p.focus();
     await p.press("Enter");
-    await p.toast("没送到，已复制");
+    await p.toast("已复制");
     deepEqual([await p.box(), await p.copied()], [ALL, ALL]);
-    deepEqual([await p.count(".spin"), await p.count(".turn.mine")], [0, 0]);
     // and when copying fails as well, the text is there to take
     await p.js("navigator.clipboard.writeText = async () => { throw 1; }; document.execCommand = () => false; 0");
     await p.click(".send");
     await p.toast("请从这里复制");
     equal(await p.js("document.querySelector('.sheet textarea').value"), ALL);
-    await p.until("document.querySelector('.who .off')", "the lost connection");
   });
 
   flow(
@@ -184,18 +194,81 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     },
   );
 
+  /** Notes what the page asks for. `HIDE` puts it behind another tab. */
+  const noted = `const real = fetch; window.ASKED = []; window.HIDE = false; Object.defineProperty(document, "hidden", { get: () => window.HIDE });
+    window.fetch = (url, how) => (ASKED.push(url.split("?")[0]), real(url, how));`;
+
+  flow(
+    "a page shows what happens when it happens, and asks for nothing in between",
+    async (p, bench) => {
+      const asked = () => p.js("window.ASKED.length");
+      const turn = (away) => p.js(`(window.HIDE = ${away}, document.dispatchEvent(new Event("visibilitychange")), 0)`);
+      await sleep(700);
+      let was = await asked();
+      await sleep(2500);
+      equal(await asked(), was, "nothing happened");
+      await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
+      await p.until("!document.querySelector('.hole')", "the pass", 2_000);
+      await p.until("document.querySelector('.ses[aria-current] .n').textContent.startsWith('2')", "the list as well", 2_000);
+      await turn(true);
+      await sleep(100);
+      was = await asked();
+      await bench.ran("discount", "cd web && npm test", 1, "      Tests  1 failed | 3 passed (4)", "One test fails again.");
+      await sleep(2500);
+      equal(await asked(), was, "nobody is looking");
+      equal(await p.has(".hole"), false);
+      await turn(false);
+      await p.until("document.querySelector('.hole')", "what happened meanwhile", 2_000);
+    },
+    { before: noted },
+  );
+
   flow(
     "a session that takes long to read is asked for less often",
-    async (p) => {
-      await p.until("window.PAUSES.length >= 2", "both answers");
-      ok((await p.js("Math.min(...window.PAUSES)")) >= 16_000, `pauses of ${await p.js("window.PAUSES.join()")} ms`);
+    async (p, bench) => {
+      // The agent writes four times a second, and each answer takes 0.4 s.
+      let on = true;
+      const writes = (async () => {
+        while (on) await Promise.all([bench.spoil("discount", 1), sleep(250)]);
+      })();
+      await sleep(6_000);
+      on = false;
+      await writes;
+      const times = await p.js("window.TIMES");
+      const pauses = times.slice(2).map((t, i) => t - times[i + 1]);
+      ok(times.length >= 3 && Math.min(...pauses) >= 1_900, `it asked again after ${pauses.map(Math.round)} ms`);
     },
     {
-      // Every answer takes 1.6 s, and the pauses after it are kept.
-      before: `const real = fetch, later = setTimeout; window.PAUSES = [];
-        window.fetch = async (...ask) => { await new Promise((done) => later(done, 1600)); return real(...ask); };
-        window.setTimeout = (run, ms, ...more) => { if (ms >= 4000) PAUSES.push(ms); return later(run, ms, ...more); };`,
+      before: `const real = fetch; window.TIMES = [];
+        window.fetch = async (url, how) => { if (/api.session[?]/.test(url)) { TIMES.push(performance.now()); await new Promise((done) => setTimeout(done, 400)); } return real(url, how); };`,
     },
+  );
+
+  flow("the name shows whether anything is open", async (p, bench) => {
+    const shown = () => p.js("[!!document.querySelector('.logo .door'), document.querySelector('link[rel=icon]').href, document.title]");
+    const [door, some, title] = await shown();
+    equal(door, true);
+    match(some, /^data:image\/svg/);
+    match(title, /^\(\d+\) /);
+    for (const name of ["discount", "split", "refund", "queue"]) for (const { id } of (await bench.see(name)).open) await bench.do(name, "accept", { item: id });
+    await p.until("!document.querySelector('.ses .n')", "nothing open");
+    await p.until("!document.querySelector('.logo .door')", "the door to be empty");
+    const [, none, plain] = await shown();
+    ok(none !== some, "the icon of the tab says so too");
+    equal(plain, "holdback");
+  });
+  flow(
+    "words typed while a message is on its way stay in the box",
+    async (p, bench) => {
+      await p.focus();
+      await p.press("Enter");
+      await p.replace("再看看 README");
+      await p.toast("已送出");
+      await p.until("document.querySelector('.who .pulse')", "the agent to take the first");
+      equal(await p.box(), "再看看 README");
+      deepEqual(await bench.heard("discount", 1), [ALL]);
+    },
+    { bench: { pace: 500 }, before: `const real = fetch; window.fetch = async (url, how) => { if (/"do":"send"/.test(how?.body ?? "")) await new Promise((done) => setTimeout(done, 500)); return real(url, how); };` },
   );
 
   flow("a session that cannot be reached gets a copy button", async (p, bench) => {
@@ -360,7 +433,6 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
 
   flow("steps that nobody can read are drawn as missing", async (p, bench) => {
     await bench.spoil("discount", 6);
-    await p.js("document.dispatchEvent(new Event('visibilitychange'))");
     await p.until("document.querySelector('.gap')", "the gap");
     equal(await p.text(".gap"), "6 步读不出");
     ok(await p.has("h1 .mark.dash"), "the claim is unconfirmed, not wrong");
@@ -370,6 +442,7 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     const real = () => p.js("/acme-local-only|demo-token|Mina Okafor|northwind/.test(document.documentElement.outerHTML)");
     await p.click(".keys");
     await p.until("document.querySelectorAll('.wall .held').length === 4", "the wall");
+    equal(await p.js("document.activeElement.tagName"), "H1", "the keyboard goes on here");
     equal(await real(), false, "no value is in the page");
 
     const [x, y] = await p.js("(() => { const r = document.querySelector('.held').getBoundingClientRect(); return [r.left + 20, r.top + 10]; })()");

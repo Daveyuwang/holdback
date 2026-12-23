@@ -32,10 +32,3 @@ export const Icon = ({ name }: { name: Name }) => (
     {PATHS[name]}
   </svg>
 );
-
-export const Logo = () => (
-  <svg className="logo" viewBox="0 0 20 17" aria-hidden="true">
-    <rect width="20" height="7.5" rx="2" fill="var(--pen)" />
-    <rect y="9.5" width="13" height="7.5" rx="2" fill="var(--bar)" />
-  </svg>
-);

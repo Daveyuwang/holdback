@@ -2,18 +2,92 @@
 use aws_lc_rs::digest;
 use fancy_regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-#[derive(Debug, Clone)]
+/// A repository. Starting git costs more than anything else that the workbench does, so what git said is kept for as
+/// long as it holds.
+#[derive(Debug, Default)]
 pub struct RepoContext {
     pub root: PathBuf,
     pub canon_root: Option<PathBuf>,
     pub git_dir: Option<PathBuf>,
-    pub tracked_files: HashSet<String>,
-    pub dirty_files: HashSet<String>,
+    said: Mutex<Said>,
+    line: Mutex<Line>,
+}
+
+/// The newest commits of the branch at a commit, newest first: when, and which.
+type Line = (Option<String>, Arc<Vec<(u64, String)>>);
+/// This many of them are asked for at once.
+const LINE: usize = 2000;
+
+/// What git said, each with what it rests on.
+#[derive(Debug, Default)]
+struct Said {
+    /// The files in the index, by the index.
+    tracked: Option<(Stamp, Arc<HashSet<String>>)>,
+    /// What `git status` lists. It rests on every file there is, so it only holds for a moment.
+    dirty: Option<(Instant, Arc<HashSet<String>>)>,
+    /// Anything else, by a hash of the question and of all it rests on.
+    rest: HashMap<u64, Answer>,
+}
+
+#[derive(Debug, Clone)]
+enum Answer {
+    Commits(Arc<Vec<Commit>>),
+    Commit(String),
+    Changes(Arc<BTreeMap<String, Vec<Row>>>),
+    Names(Arc<HashSet<String>>),
+    Yes(bool),
+}
+
+/// How long the answer of `git status` holds.
+const DIRTY: Duration = Duration::from_secs(2);
+/// More answers than this are of the past.
+const ANSWERS: usize = 400;
+
+/// A file as it was when it was read: its size and the time of its last change.
+pub type Stamp = (u64, u128);
+
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let m = path.metadata().ok()?;
+    Some((m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())))
+}
+
+pub fn hash(of: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
+
+/// The repositories that were asked about, by folder, each with the `.git` that it was found by.
+#[derive(Default)]
+pub struct Repos(Mutex<HashMap<PathBuf, Found>>);
+type Found = (Option<PathBuf>, Arc<RepoContext>);
+
+impl Repos {
+    /// The repository that `dir` belongs to.
+    pub fn at(&self, dir: &Path) -> Arc<RepoContext> {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // It is the same as before while the nearest `.git` above the folder is.
+        let mark = dir.ancestors().map(|d| d.join(".git")).find(|g| g.exists());
+        let mut known = self.0.lock().expect("lock");
+        if let Some((m, repo)) = known.get(&dir)
+            && *m == mark
+        {
+            return repo.clone();
+        }
+        let found = RepoContext::discover(&dir);
+        let same = known.values().map(|(_, r)| r).find(|r| r.root == found.root && r.git_dir == found.git_dir).cloned();
+        let repo = same.unwrap_or_else(|| Arc::new(found));
+        known.insert(dir, (mark, repo.clone()));
+        repo
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -31,29 +105,68 @@ pub struct SemanticUnit {
 
 impl RepoContext {
     pub fn discover(dir: &Path) -> Self {
-        let root = git_out(dir, &["rev-parse", "--show-toplevel"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dir.to_path_buf());
-        let git_dir = git_out(&root, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from);
-        let tracked_files: HashSet<String> = git_out(&root, &["ls-files"])
-            .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
-            .unwrap_or_default();
-        let dirty_files: HashSet<String> = git_out(&root, &["status", "--porcelain"])
-            .map(|s| {
-                s.lines()
-                    .filter_map(|l| l.get(3..))
-                    .map(|p| p.split(" -> ").last().unwrap_or(p).trim().trim_matches('"').to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let canon_root = root.canonicalize().ok();
-        Self {
-            root,
-            canon_root,
-            git_dir,
-            tracked_files,
-            dirty_files,
+        let said = git_out(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+        let (root, git_dir) = match said.as_deref().and_then(|s| s.split_once('\n')) {
+            Some((root, git_dir)) => (PathBuf::from(root), Some(PathBuf::from(git_dir))),
+            None => (dir.to_path_buf(), None),
+        };
+        Self { canon_root: root.canonicalize().ok(), root, git_dir, said: Mutex::default(), line: Mutex::default() }
+    }
+
+    /// One that holds `tracked`, for tests of what does not ask git.
+    #[cfg(test)]
+    pub fn made_up(root: &Path, git_dir: Option<PathBuf>, tracked: &[&str]) -> Self {
+        let tracked = Some(((0, 0), Arc::new(tracked.iter().map(|s| s.to_string()).collect())));
+        let said = Said { tracked, dirty: Some((Instant::now() + Duration::from_secs(3600), Arc::default())), ..Said::default() };
+        Self { root: root.to_path_buf(), canon_root: root.canonicalize().ok(), git_dir, said: Mutex::new(said), line: Mutex::default() }
+    }
+
+    /// The files in the index.
+    pub fn tracked(&self) -> Arc<HashSet<String>> {
+        let now = self.git_dir.as_ref().and_then(|d| stamp(&d.join("index"))).unwrap_or_default();
+        let mut said = self.said.lock().expect("lock");
+        if let Some((_, files)) = said.tracked.as_ref().filter(|(then, _)| *then == now) {
+            return files.clone();
         }
+        let list = git_out(&self.root, &["ls-files"]).map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect());
+        let files: Arc<HashSet<String>> = Arc::new(list.unwrap_or_default());
+        said.tracked = Some((now, files.clone()));
+        files
+    }
+
+    /// The files that differ from the last commit, and those that git does not know.
+    pub fn dirty(&self) -> Arc<HashSet<String>> {
+        let mut said = self.said.lock().expect("lock");
+        if let Some((_, files)) = said.dirty.as_ref().filter(|(at, _)| at.elapsed() < DIRTY) {
+            return files.clone();
+        }
+        let list = git_out(&self.root, &["status", "--porcelain"]).map(|s| {
+            let names = s.lines().filter_map(|l| l.get(3..));
+            names.map(|p| p.split(" -> ").last().unwrap_or(p).trim().trim_matches('"').to_string()).collect()
+        });
+        let files: Arc<HashSet<String>> = Arc::new(list.unwrap_or_default());
+        said.dirty = Some((Instant::now(), files.clone()));
+        files
+    }
+
+    /// Whether `rel` is a file of this repository, now or in the index.
+    pub fn has(&self, rel: &str) -> bool {
+        self.tracked().contains(rel) || self.root.join(rel).exists() || self.dirty().contains(rel)
+    }
+
+    /// The answer to a question that was asked before, or a new one. `rests` is the question and all it rests on.
+    fn once(&self, rests: impl Hash, ask: impl FnOnce() -> Option<Answer>) -> Option<Answer> {
+        let key = hash(rests);
+        if let Some(a) = self.said.lock().expect("lock").rest.get(&key) {
+            return Some(a.clone());
+        }
+        let answer = ask()?;
+        let mut said = self.said.lock().expect("lock");
+        if said.rest.len() >= ANSWERS {
+            said.rest.clear();
+        }
+        said.rest.insert(key, answer.clone());
+        Some(answer)
     }
 
     /// Normalize an absolute or relative path into a repo-relative path if it belongs to this repo.
@@ -98,19 +211,10 @@ impl RepoContext {
         }
         // If we have git tracked files, require the path to be tracked, dirty, or exist in the repo
         // (eliminates temp Playwright/verification scripts like final-run.cjs or verify.cjs written outside repo)
-        if !self.tracked_files.is_empty() {
-            if self.tracked_files.contains(&rel) || self.dirty_files.contains(&rel) || self.root.join(&rel).exists() {
-                return Some(rel);
-            }
-            // Allow newly edited files inside known repo subdirectories even if later deleted/renamed on another branch
-            if rel.contains('/') && self.tracked_files.iter().any(|t| {
-                t.split('/').next() == rel.split('/').next()
-            }) {
-                return Some(rel);
-            }
-            return None;
-        }
-        Some(rel)
+        let tracked = self.tracked();
+        // Files in folders of the repository count even if they were later deleted or renamed on another branch.
+        let beside = || rel.contains('/') && tracked.iter().any(|t| t.split('/').next() == rel.split('/').next());
+        (tracked.is_empty() || tracked.contains(&rel) || self.root.join(&rel).exists() || beside() || self.dirty().contains(&rel)).then_some(rel)
     }
 
     /// `dir` relative to the repository, empty for its root and for a folder that cannot be resolved. None when it
@@ -146,12 +250,19 @@ impl RepoContext {
     }
 
     /// Which of `files` git ignores. They never reach a commit.
-    pub fn ignored<'a>(&self, files: impl Iterator<Item = &'a String>) -> HashSet<String> {
-        use std::io::Write;
-        let list: Vec<&str> = files.map(String::as_str).filter(|f| !self.tracked_files.contains(*f)).collect();
-        if list.is_empty() || self.git_dir.is_none() {
-            return HashSet::new();
+    pub fn ignored<'a>(&self, files: impl Iterator<Item = &'a String>) -> Arc<HashSet<String>> {
+        let tracked = self.tracked();
+        let list: Vec<&str> = files.map(String::as_str).filter(|f| !tracked.contains(*f)).collect();
+        let Some(git_dir) = self.git_dir.as_ref().filter(|_| !list.is_empty()) else { return Arc::default() };
+        let rules = (stamp(&self.root.join(".gitignore")), stamp(&git_dir.join("info/exclude")));
+        match self.once(("ignored", &list, rules), || Some(Answer::Names(Arc::new(self.ask_ignored(&list))))) {
+            Some(Answer::Names(names)) => names,
+            _ => Arc::default(),
         }
+    }
+
+    fn ask_ignored(&self, list: &[&str]) -> HashSet<String> {
+        use std::io::Write;
         let child = Command::new("git").args(["check-ignore", "--stdin"]).current_dir(&self.root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
         let Ok(mut child) = child else { return HashSet::new() };
         if let Some(mut stdin) = child.stdin.take() {
@@ -162,31 +273,71 @@ impl RepoContext {
 
     /// Whether the repository has tests in `lang`, so that a missing run means something.
     pub fn has_tests(&self, lang: &str) -> bool {
-        if self.tracked_files.is_empty() {
+        let (tracked, dirty) = (self.tracked(), self.dirty());
+        if tracked.is_empty() || tracked.iter().chain(dirty.iter()).any(|f| crate::oversight::open::tested_language(f) == Some(lang)) {
             return true;
         }
-        if self.tracked_files.iter().chain(&self.dirty_files).any(|f| crate::oversight::open::tested_language(f) == Some(lang)) {
-            return true;
-        }
-        lang == "rust" && git_out(&self.root, &["grep", "--untracked", "-lE", r"#\[(tokio::|async_std::)?test\b", "--", "*.rs"]).is_some_and(|s| !s.is_empty())
+        let sources: Vec<_> = tracked.iter().chain(dirty.iter()).filter(|f| lang == "rust" && f.ends_with(".rs")).collect::<BTreeSet<_>>().into_iter().map(|f| (f, stamp(&self.root.join(f)))).collect();
+        let found = self.once(("tests", &sources), || {
+            let said = git_out(&self.root, &["grep", "--untracked", "-lE", r"#\[(tokio::|async_std::)?test\b", "--", "*.rs"]);
+            Some(Answer::Yes(said.is_some_and(|s| !s.is_empty())))
+        });
+        !sources.is_empty() && matches!(found, Some(Answer::Yes(true)))
     }
 
-    /// The commit that is checked out.
+    /// The commit that is checked out. It is asked for all the time, so it comes from the files that git keeps.
     pub fn head(&self) -> Option<String> {
-        self.git_dir.as_ref()?;
-        git_out(&self.root, &["rev-parse", "HEAD"])
+        let dir = self.git_dir.as_ref()?;
+        let read = |p: PathBuf| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+        let commit = |s: &String| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let said = read(dir.join("HEAD"))?;
+        let Some(name) = said.strip_prefix("ref: ") else { return Some(said).filter(commit) };
+        // A worktree has its branches where the repository has them that it came from.
+        let shared = read(dir.join("commondir")).map_or_else(|| dir.clone(), |c| dir.join(c));
+        if shared.join("reftable").exists() {
+            return git_out(&self.root, &["rev-parse", "HEAD"]);
+        }
+        let packed = || read(shared.join("packed-refs"))?.lines().find_map(|l| l.split_once(' ').filter(|(_, n)| *n == name).map(|(c, _)| c.to_string()));
+        read(shared.join(name)).or_else(packed).filter(commit)
     }
 
     /// The commit that was current when a session began, or the empty tree when there was none yet.
     pub fn commit_before(&self, at: u64) -> Option<String> {
         self.git_dir.as_ref()?;
-        let before = format!("--before={at}");
-        let found = git_out(&self.root, &["rev-list", "-1", &before, "HEAD"]).filter(|s| !s.is_empty());
-        Some(found.unwrap_or_else(|| EMPTY_TREE.to_string()))
+        let line = self.line();
+        if let Some((_, commit)) = line.iter().find(|(then, _)| *then <= at) {
+            return Some(commit.clone());
+        }
+        let answer = self.once(("before", self.head(), at), || {
+            let before = format!("--before={at}");
+            let found = (line.len() == LINE).then(|| git_out(&self.root, &["rev-list", "-1", &before, "HEAD"])).flatten().filter(|s| !s.is_empty());
+            Some(Answer::Commit(found.unwrap_or_else(|| EMPTY_TREE.to_string())))
+        });
+        if let Some(Answer::Commit(c)) = answer { Some(c) } else { None }
+    }
+
+    /// All sessions ask about the same commits, so git is asked once and the others wait for that.
+    fn line(&self) -> Arc<Vec<(u64, String)>> {
+        let head = self.head();
+        let mut line = self.line.lock().expect("lock");
+        if line.0 != head {
+            let said = git_out(&self.root, &["rev-list", "--timestamp", "-n", &LINE.to_string(), "HEAD"]).unwrap_or_default();
+            let commits = said.lines().filter_map(|l| l.split_once(' ').and_then(|(at, c)| Some((at.parse().ok()?, c.to_string())))).collect();
+            *line = (head, Arc::new(commits));
+        }
+        line.1.clone()
     }
 
     /// How `files` differ now from `base`, with two lines around each change. A file without an entry is the same.
-    pub fn changes_since(&self, base: &str, files: &[String]) -> Option<BTreeMap<String, Vec<Row>>> {
+    pub fn changes_since(&self, base: &str, files: &[String]) -> Option<Arc<BTreeMap<String, Vec<Row>>>> {
+        let now: Vec<_> = files.iter().map(|f| (f, stamp(&self.root.join(f)))).collect();
+        match self.once(("changes", base, now), || self.ask_changes(base, files).map(|c| Answer::Changes(Arc::new(c))))? {
+            Answer::Changes(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn ask_changes(&self, base: &str, files: &[String]) -> Option<BTreeMap<String, Vec<Row>>> {
         if files.is_empty() {
             return Some(BTreeMap::new());
         }
@@ -194,7 +345,8 @@ impl RepoContext {
         args.extend(files.iter().map(String::as_str));
         let mut out = parse_diff_rows(&git_out(&self.root, &args)?);
         // A new file that nobody added yet is not in the diff.
-        for f in files.iter().filter(|f| !self.tracked_files.contains(*f)) {
+        let tracked = self.tracked();
+        for f in files.iter().filter(|f| !tracked.contains(*f)) {
             if !out.contains_key(f) && let Ok(content) = std::fs::read_to_string(self.root.join(f)) {
                 let rows = content.lines().take(MOST_ROWS).enumerate().map(|(i, l)| Row { kind: 'a', n: i + 1, text: l.to_string() }).collect();
                 out.insert(f.clone(), rows);
@@ -204,7 +356,14 @@ impl RepoContext {
     }
 
     /// Commits since `at`, newest first: when, and which files.
-    pub fn commits_since(&self, at: u64) -> Vec<Commit> {
+    pub fn commits_since(&self, at: u64) -> Arc<Vec<Commit>> {
+        match self.once(("since", self.head(), at), || Some(Answer::Commits(Arc::new(self.ask_commits(at))))) {
+            Some(Answer::Commits(c)) => c,
+            _ => Arc::default(),
+        }
+    }
+
+    fn ask_commits(&self, at: u64) -> Vec<Commit> {
         let since = format!("--since={at}");
         let Some(raw) = git_out(&self.root, &["-c", "core.quotepath=off", "log", "-n", "400", &since, "--name-only", "--format=%x01%ct"]) else { return Vec::new() };
         raw.split('\u{1}')
@@ -606,15 +765,116 @@ impl SemanticUnit {
 mod tests {
     use super::*;
 
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let who = ["-c", "user.name=A", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=false"];
+        let o = Command::new("git").args(who).args(args).current_dir(dir).output().unwrap();
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    /// `head` reads the files that git keeps. In whatever way it keeps them, the answer must be git's own.
+    #[test]
+    fn the_commit_is_the_one_that_git_names() {
+        let dir = crate::oversight::open::tests::folder("head");
+        let same = |at: &Path, what: &str| {
+            let said = git(at, &["rev-parse", "--verify", "-q", "HEAD"]);
+            assert_eq!(RepoContext::discover(at).head(), said, "{what}");
+            said
+        };
+        for kind in ["files", "reftable"] {
+            let (repo, beside) = (dir.join(kind), dir.join(format!("{kind}-beside")));
+            std::fs::create_dir_all(&repo).unwrap();
+            let name = format!("--ref-format={kind}");
+            if git(&repo, &["init", "-q", "-b", "main", &name]).is_none() {
+                // This git knows one way only.
+                if kind == "reftable" { continue }
+                git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+            }
+            assert_eq!(same(&repo, "no commit yet"), None);
+            let commit = |at: &Path, name: &str| git(at, &["commit", "-q", "--allow-empty", "-m", name]).unwrap();
+            commit(&repo, "one");
+            assert!(same(&repo, "on a branch").is_some());
+            git(&repo, &["pack-refs", "--all"]).unwrap();
+            same(&repo, "packed");
+            commit(&repo, "two");
+            same(&repo, "packed and moved on");
+            git(&repo, &["checkout", "-q", "-b", "fix/deep/name"]).unwrap();
+            commit(&repo, "three");
+            same(&repo, "on a branch in folders");
+            git(&repo, &["worktree", "add", "-q", "-b", "side", &beside.to_string_lossy(), "HEAD~1"]).unwrap();
+            commit(&beside, "four");
+            assert_ne!(same(&beside, "in a worktree"), same(&repo, "beside a worktree"));
+            git(&repo, &["pack-refs", "--all"]).unwrap();
+            same(&beside, "in a worktree, packed");
+            git(&repo, &["checkout", "-q", "--detach", "HEAD~1"]).unwrap();
+            same(&repo, "on no branch");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Which commit was there at a time, for all sessions with one question.
+    #[test]
+    fn the_commit_at_a_time_is_the_one_that_git_finds() {
+        const DAY: u64 = 1_700_000_000;
+        let dir = crate::oversight::open::tests::folder("before");
+        let at = |time: u64, args: &[&str]| {
+            let who = ["-c", "user.name=A", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=false"];
+            let date = format!("{} +0000", DAY + time);
+            assert!(Command::new("git").args(who).args(args).current_dir(&dir).env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date).output().unwrap().status.success());
+        };
+        at(0, &["init", "-q", "-b", "main"]);
+        assert_eq!(RepoContext::discover(&dir).commit_before(DAY).as_deref(), Some(EMPTY_TREE), "nothing was there yet");
+        for (time, branch) in [(1000, "main"), (2000, "main"), (2500, "side"), (3000, "main"), (2700, "side"), (900, "main"), (4000, "main")] {
+            // The first commit makes `main`, and `side` starts where `main` is then.
+            if time > 1000 && git(&dir, &["checkout", "-q", branch]).is_none() {
+                at(time, &["checkout", "-q", "-b", branch]);
+            }
+            at(time, &["commit", "-q", "--allow-empty", "-m", &time.to_string()]);
+        }
+        at(4500, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let repo = RepoContext::discover(&dir);
+        for time in (DAY + 800..DAY + 5000).step_by(50) {
+            let said = git(&dir, &["rev-list", "-1", &format!("--before={time}"), "HEAD"]).filter(|s| !s.is_empty());
+            assert_eq!(repo.commit_before(time), Some(said.unwrap_or_else(|| EMPTY_TREE.to_string())), "at {time}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers are kept while they hold, and no longer.
+    #[test]
+    fn what_git_said_is_asked_for_again_once_it_no_longer_holds() {
+        let dir = crate::oversight::open::tests::folder("said");
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let commit = || { git(&dir, &["add", "-A"]).unwrap(); git(&dir, &["commit", "-q", "-m", "x"]).unwrap(); };
+        put("a.rs", "one\n");
+        commit();
+        let repos = Repos::default();
+        let repo = repos.at(&dir);
+        let (first, files) = (repo.head().unwrap(), ["a.rs".to_string()]);
+        let rows = || repo.changes_since(&first, &files).map_or(0, |c| c.values().map(Vec::len).sum::<usize>());
+        assert!(repo.tracked().contains("a.rs") && !repo.tracked().contains("b.rs"));
+        assert_eq!((rows(), repo.commits_since(0).len()), (0, 1));
+        assert!(Arc::ptr_eq(&repo.tracked(), &repo.tracked()) && Arc::ptr_eq(&repo.commits_since(0), &repo.commits_since(0)), "asked once");
+        put("a.rs", "one\ntwo\n");
+        assert!(rows() > 0, "a file changed");
+        put("b.rs", "b\n");
+        commit();
+        assert!(repo.tracked().contains("b.rs"), "the index changed");
+        assert_eq!(repo.commits_since(0).len(), 2, "a commit was made");
+        put(".gitignore", "out.txt\n");
+        let ignored = |name: &str| repo.ignored([name.to_string()].iter()).contains(name);
+        assert!(ignored("out.txt") && !ignored("new.txt"));
+        put(".gitignore", "out.txt\nnew.txt\n");
+        assert!(ignored("new.txt"), "the rules changed");
+        assert!(Arc::ptr_eq(&repo, &repos.at(&dir)), "it is still the same repository");
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        assert!(repos.at(&dir).head().is_none(), "it is no repository any more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn clusters_by_risk_and_links_related_tests() {
-        let repo = RepoContext {
-            root: PathBuf::from("/tmp/nonexistent-hb-test"),
-            canon_root: None,
-            git_dir: None,
-            tracked_files: HashSet::new(),
-            dirty_files: HashSet::new(),
-        };
+        let repo = RepoContext::made_up(Path::new("/tmp/nonexistent-hb-test"), None, &[]);
         let mut edits = BTreeMap::new();
         edits.insert("src/vault.rs".into(), 4);
         edits.insert("tests/test_vault.py".into(), 1);
@@ -640,13 +900,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
 
-        let repo = RepoContext {
-            root: real_repo.canonicalize().unwrap(),
-            canon_root: real_repo.canonicalize().ok(),
-            git_dir: None,
-            tracked_files: HashSet::from(["src/app.py".to_string()]),
-            dirty_files: HashSet::new(),
-        };
+        let repo = RepoContext::made_up(&real_repo.canonicalize().unwrap(), None, &["src/app.py"]);
         #[cfg(unix)]
         {
             let logical = link_repo.join("src/app.py");

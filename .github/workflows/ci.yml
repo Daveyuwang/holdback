@@ -3,6 +3,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 jobs:
   linux:
@@ -44,6 +45,9 @@ jobs:
       - name: Use the workbench as a user does, and look at every state of it
         working-directory: web/oversight
         run: npm test
+      - name: Time the workbench on a made-up project with long sessions
+        working-directory: .
+        run: node bench/speed.mjs --check
       - name: Check setup and undo in a clean home
         working-directory: .
         run: |

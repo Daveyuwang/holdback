@@ -1,19 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { type Problem, act, get, useFeed } from "./api";
 import { Board } from "./board";
-import { Dock, named } from "./dock";
+import { Dock, going, named } from "./dock";
 import { Files } from "./files";
 import { Icon } from "./icons";
 import type { Deeds } from "./items";
-import { Trouble, copy, tell } from "./notes";
+import { Trouble, copy, land, tell } from "./notes";
 import { Kept, Tape } from "./picture";
 import type { Item, Lines, Session } from "./types";
 import { L, say, span, when } from "./words";
 
 /** An idle agent takes a message at once. One that is still there after this long will not. */
 const TAKES = 5_000;
-/** For this long after an action the page looks every second. */
-const SOON = 30_000;
 
 type Sent = { id?: string; unsent?: "secret" | "away" | "empty" };
 
@@ -28,7 +26,7 @@ function flash(e: Element | null | undefined) {
 
 /** What the agent said, with the words marked that the record does not bear out. */
 function Told({ s, item }: { s: Session; item?: Item }) {
-  if (!s.said.length) return <h1 tabIndex={-1}>{s.title}</h1>;
+  if (!s.said.length) return <h1 tabIndex={-1} ref={land}>{s.title}</h1>;
   const find = () => {
     const e = document.querySelector<HTMLElement>(`[data-open="${CSS.escape(item!.key)}"]`);
     e?.scrollIntoView({ block: "nearest" });
@@ -36,7 +34,7 @@ function Told({ s, item }: { s: Session; item?: Item }) {
     e?.focus();
   };
   return (
-    <h1 tabIndex={-1}>
+    <h1 tabIndex={-1} ref={land}>
       {s.said.map(([text, marked], i) =>
         marked && item ? (
           <button key={i} className={`mark${s.partial ? " dash" : ""}`} data-tip={say(item.why)} onClick={find}>
@@ -52,9 +50,8 @@ function Told({ s, item }: { s: Session; item?: Item }) {
 
 export function SessionPage({ id, board, draft, setDraft, guard, showKept, changed }: { id: string; board: boolean; draft: string | undefined; setDraft: (text: string | undefined) => void; guard: boolean | "next" | null; showKept: () => void; changed: () => void }) {
   const [view, setView] = useState<"" | "board" | "steps">(board ? "board" : "");
-  const soon = useRef(0);
   const url = `/api/session?session=${encodeURIComponent(id)}${view && `&view=${view}`}`;
-  const { data, problem, refresh } = useFeed<Session>(url, (d) => (Date.now() < soon.current ? 1_000 : d?.running ? 4_000 : 15_000));
+  const { data, problem, refresh } = useFeed<Session>(url, "one");
   // Changing the view asks anew. Until the answer is here, the old picture stays.
   const last = useRef<Session | null>(null);
   if (data) last.current = data;
@@ -64,6 +61,9 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   const [opened, setOpened] = useState<Record<string, boolean>>({});
   const [sheet, setSheet] = useState<string | null>(null);
   const waiting = useRef<{ id: string; text: string; at: number } | null>(null);
+  // What stands in the box by the time an answer comes.
+  const box = useRef(draft);
+  box.current = draft;
   const lost = useRef<string | null>(null);
 
   // Where the user last looked: noted when they leave, shown as it was when they came.
@@ -90,7 +90,6 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   }, [id]);
 
   const hurry = async () => {
-    soon.current = Date.now() + SOON;
     await refresh();
     changed();
   };
@@ -101,7 +100,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
     tell(done ? note : L("Copy it from here", "请从这里复制"), { bad: bad || !done });
   };
   const missed = (text: string) => {
-    setDraft(text);
+    if (!box.current) setDraft(text);
     void hand(text, L("Not delivered. Copied instead", "没送到，已复制"), true);
   };
 
@@ -135,7 +134,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
       if (r.id) {
         waiting.current = { id: r.id, text, at: Date.now() };
         setTimeout(() => void refresh().then(check), TAKES + 100);
-        if (whole) setDraft(undefined);
+        if (whole && box.current === draft) setDraft(undefined);
         tell(L("Sent", "已送出"));
       } else if (r.unsent === "secret") tell(L("Not sent. There is a key or password in it", "没有送出，里面有密钥或密码"), { bad: true });
       else if (r.unsent === "away") missed(text);
@@ -202,7 +201,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
             <Icon name={s.far ? "near" : "far"} />
           </button>
         )}
-        {s.files.length > 0 && !s.running && (
+        {s.files.length > 0 && !going(s) && (
           <button className="btn" onClick={() => void hand(say(s.pr), L("Copied", "已复制"))}>
             <Icon name="copy" />
             PR
