@@ -26,8 +26,10 @@ pub struct CheckHit {
     /// Whether the command's exit status is the runner's own. It is not when the runner's output is piped on,
     /// it runs in the background, or a later `;`, newline or `||` can replace its status.
     pub exit_reliable: bool,
-    /// The index of its simple command among the command's segments, as `split_shell` cuts them.
+    /// The index of its simple command among the command's segments, as `split_shell` cuts them, and its place in that
+    /// command's pipeline.
     pub seg: usize,
+    pub stage: usize,
 }
 
 /// A command that sounds like a check that holdback does not know.
@@ -36,6 +38,8 @@ pub struct MaybeCheck {
     pub label: String,
     pub dir: String,
     pub exit_reliable: bool,
+    /// Its name sounds like a check. Without that, it is one only when its output shows tests.
+    pub named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -373,6 +377,87 @@ pub(super) fn split_shell(cmd: &str) -> Vec<ShellSegment> {
     segs
 }
 
+/// Commands that a pair of brackets, a loop or an `if` holds together.
+#[derive(Debug, Clone)]
+pub(super) struct Group {
+    /// The first and the last simple command in it.
+    pub from: usize,
+    pub to: usize,
+    /// Where it ends in the text of the last one. A pipe or a redirection from there on goes for all of its commands.
+    pub end: usize,
+}
+
+impl Group {
+    pub fn piped(&self, segs: &[ShellSegment]) -> bool {
+        segs[self.to].pipes.iter().any(|&p| p >= self.end)
+    }
+}
+
+/// The groups in a command, the inner ones before those around them.
+pub(super) fn groups(segs: &[ShellSegment]) -> Vec<Group> {
+    // What was opened: `$` stands for `$(`, whose output nobody sees.
+    let mut open: Vec<(char, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let mut close = |open: &mut Vec<(char, usize)>, kinds: &[char], to: usize, end: usize| {
+        if let Some(n) = open.iter().rposition(|(k, _)| kinds.contains(k)) {
+            let (kind, from) = open[n];
+            open.truncate(n);
+            if kind != '$' {
+                out.push(Group { from, to, end });
+            }
+        }
+    };
+    for (i, seg) in segs.iter().enumerate() {
+        let m = seg.masked.as_bytes();
+        // A command can start here, so a keyword is one.
+        let mut first = true;
+        let mut at = 0;
+        while at < m.len() {
+            match m[at] {
+                b'(' => {
+                    open.push((if first && !(at > 0 && matches!(m[at - 1], b'$' | b'<' | b'>')) { '(' } else { '$' }, i));
+                    first = true;
+                }
+                b')' => {
+                    close(&mut open, &['(', '$'], i, at + 1);
+                    first = false;
+                }
+                b'|' => first = true,
+                c if c.is_ascii_whitespace() => {}
+                _ => {
+                    let end = m[at..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'|')).map_or(m.len(), |n| at + n);
+                    if first {
+                        first = false;
+                        match &seg.masked[at..end] {
+                            "{" => {
+                                open.push(('{', i));
+                                first = true;
+                            }
+                            "if" => {
+                                open.push(('i', i));
+                                first = true;
+                            }
+                            word @ ("for" | "while" | "until") => {
+                                open.push(('d', i));
+                                first = word != "for";
+                            }
+                            "then" | "else" | "elif" | "do" | "!" | "time" => first = true,
+                            "}" => close(&mut open, &['{'], i, end),
+                            "fi" => close(&mut open, &['i'], i, end),
+                            "done" => close(&mut open, &['d'], i, end),
+                            _ => {}
+                        }
+                    }
+                    at = end;
+                    continue;
+                }
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
 /// The separator that joins two commands across an empty one: `||` over `;` over `&&`.
 fn weakest_link(a: Option<Sep>, b: Option<Sep>) -> Option<Sep> {
     let rank = |s: Option<Sep>| match s {
@@ -540,6 +625,13 @@ fn unwrap<'a, 'b>(mut w: &'b [Word<'a>], place: &mut Place) -> &'b [Word<'a>] {
         };
     }
     w
+}
+
+/// What a stage of a pipeline starts: its wrappers, such as `timeout` or `uv run`, and the program itself.
+pub fn started<'a>(text: &'a str, masked: &'a str) -> Vec<&'a str> {
+    let all = words(text, masked);
+    let program = unwrap(&all, &mut Place::default()).len();
+    all.iter().take(all.len() + 1 - program).map(Word::unquoted).collect()
 }
 
 /// What a program and its arguments are.
@@ -803,6 +895,29 @@ fn targets(w: &[Word], place: &mut Place) -> Option<Found> {
 }
 
 /// What a command is once its wrappers are off.
+/// The file that a command runs: the program itself, or the script behind an interpreter. None for code that stands in
+/// the command or comes from the input.
+fn script<'a, 'b>(w: &'b [Word<'a>]) -> Option<&'b Word<'a>> {
+    let first = w.first()?;
+    let name = first.name();
+    if !matches!(name, "sh" | "bash" | "zsh" | "node" | "ruby" | "perl" | "tsx" | "ts-node") && !name.starts_with("python") {
+        return Some(first);
+    }
+    w[1..].iter().find(|a| !a.masked.starts_with('-') || matches!(a.masked, "-c" | "-e" | "-lc" | "-n" | "-m")).filter(|a| !a.masked.starts_with('-'))
+}
+
+/// What only shows, moves or waits for something, or asks another agent or computer. Test results in its output are of
+/// another run.
+const LOOKS: &str = "cat tail head less more bat grep egrep rg ag sed awk gawk git gh glab ls find fd tree stat file wc sort uniq cut tr diff cmp comm jq yq echo printf cd pushd popd \
+    true false test [ [[ export set unset source . eval exit return local read wait sleep kill pkill pgrep ps lsof which type printenv date basename dirname realpath pwd mkdir rm rmdir cp \
+    mv ln touch chmod tee xargs curl wget open pbcopy pbpaste strings nl column paste history journalctl ssh scp rsync claude codex opencode tmux screen sqlite3 psql for case function";
+
+/// Whether a command that nobody knows may have run tests: it starts a program of the project or of some tool.
+fn may_run_tests(w: &[Word]) -> bool {
+    let w = unwrap(w, &mut Place::default());
+    script(w).is_some_and(|s| !LOOKS.split_whitespace().any(|l| l == s.name())) && !w.iter().any(|a| matches!(a.masked, "logs" | "log" | "--version" | "--help"))
+}
+
 fn program(w: &[Word], place: &mut Place) -> Option<Found> {
     let w = unwrap(w, place);
     let first = w.first()?;
@@ -900,16 +1015,7 @@ fn program(w: &[Word], place: &mut Place) -> Option<Found> {
         }
         return Some(Found::Check { kind: t.kind, runner: t.runner, scoped, label, suite: suite.join(" ") });
     }
-    // A script of the project's own: `./scripts/verify.sh`, `bash scripts/ci.sh`, `python tools/run_tests.py`.
-    let interpreter = matches!(name, "sh" | "bash" | "zsh" | "node" | "ruby" | "perl" | "tsx" | "ts-node") || name.starts_with("python");
-    let script = if interpreter {
-        w[1..].iter().find(|a| !a.masked.starts_with('-') || matches!(a.masked, "-c" | "-e" | "-lc" | "-n" | "-m"))?
-    } else {
-        first
-    };
-    if script.masked.starts_with('-') {
-        return None;
-    }
+    let script = script(w)?;
     if name.starts_with("python") {
         static BENCH: OnceLock<Regex> = OnceLock::new();
         if re_cached(&BENCH, r"(?:^|/)bench/(?:check_|test_|detect_eval|public_eval|dev_eval|real_eval|oversight_eval)").is_match(script.masked).unwrap_or(false) {
@@ -919,7 +1025,7 @@ fn program(w: &[Word], place: &mut Place) -> Option<Found> {
     }
     let file = script.name();
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-    let is_script = interpreter || script.masked.contains('/') && (file.contains('.') || script.masked.starts_with("./") || script.masked.contains("scripts/") || script.masked.contains("bin/"));
+    let is_script = !std::ptr::eq(script, first) || script.masked.contains('/') && (file.contains('.') || script.masked.starts_with("./") || script.masked.contains("scripts/") || script.masked.contains("bin/"));
     (is_script && sounds_like_a_check(stem)).then(|| Found::Maybe(truncate_chars(script.unquoted().trim_start_matches("./"), 80)))
 }
 
@@ -933,6 +1039,7 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
     let cleaned = strip_heredocs(cmd);
     let pipefail = cleaned.contains("pipefail");
     let segs = split_shell(&cleaned);
+    let groups = groups(&segs);
     // Whether `set -e` is in force when each segment runs.
     let mut errexit_at = Vec::with_capacity(segs.len());
     let mut errexit = false;
@@ -970,7 +1077,7 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
         }
         // Whether the shell command's exit status is that of a program that ends at `end`.
         let reliable = |end: usize, conditional: bool| {
-            let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + end);
+            let piped = !pipefail && (seg.pipes.iter().any(|&p| p >= start + end) || groups.iter().any(|g| g.from <= idx && idx < g.to && g.piped(&segs)));
             // After `||` the runner may not have run at all.
             let mut reliable = !seg.background && !piped && !conditional && !matches!(link_before, Some(Sep::Or));
             // Each later command must run only if this one succeeded, so the final status is still its own.
@@ -983,6 +1090,11 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
                 }
                 if later.text.trim().is_empty() {
                     link = weakest_link(link, later.sep_after);
+                    continue;
+                }
+                if later.text.trim_start().starts_with('}') && !later.background {
+                    // `{ a; }` ends as its last command does.
+                    link = later.sep_after;
                     continue;
                 }
                 match link {
@@ -1003,7 +1115,7 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
         let cuts: Vec<usize> = seg.pipes.iter().filter(|&&p| p >= start).map(|p| p - start).chain([text.len()]).collect();
         let mut from = 0;
         let mut settled = false;
-        for &to in &cuts {
+        for (stage_no, &to) in cuts.iter().enumerate() {
             let (a, b) = (from.min(text.len()), to.min(text.len()));
             from = (to + 1).min(text.len());
             let stage = words(&text[a..b], &masked[a..b]);
@@ -1016,11 +1128,15 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
             let mut place = here.clone();
             match program(&stage, &mut place) {
                 Some(Found::Check { kind, runner, scoped, label, suite }) => {
-                    found.push(CheckHit { kind, runner, scoped, cmd: truncate_chars(text, 180), label, suite, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional), seg: idx });
+                    found.push(CheckHit { kind, runner, scoped, cmd: truncate_chars(text, 180), label, suite, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional), seg: idx, stage: stage_no });
                     settled = true;
                 }
                 Some(Found::Maybe(label)) if !custom.iter().any(|c| find_custom_pattern(masked, &c.pattern).is_some()) => {
-                    maybe.push(MaybeCheck { label, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional) });
+                    maybe.push(MaybeCheck { label, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional), named: true });
+                }
+                None if may_run_tests(&stage) => {
+                    let label = truncate_chars(text[a..b].trim().trim_start_matches("./"), 80);
+                    maybe.push(MaybeCheck { label, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional), named: false });
                 }
                 _ => {}
             }
@@ -1039,6 +1155,7 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
                 dir: here.dir.clone(),
                 exit_reliable: reliable(end, false),
                 seg: idx,
+                stage: cuts.iter().filter(|&&p| p < end).count(),
             });
         }
     }
@@ -1289,7 +1406,7 @@ mod tests {
 
     fn verdict(cmd: &str) -> &'static str {
         let (hits, maybe) = read_command(cmd, &[]);
-        match (hits.first(), maybe.first()) {
+        match (hits.first(), maybe.iter().find(|m| m.named)) {
             (Some(h), _) if h.scoped => "part",
             (Some(h), _) => h.kind,
             (None, Some(_)) => "?",

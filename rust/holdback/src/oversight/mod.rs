@@ -11,6 +11,7 @@ pub mod guard;
 pub mod ledger;
 pub mod mail;
 pub mod open;
+pub mod outcome;
 pub mod picture;
 pub mod scribe;
 pub mod steer;

@@ -1,8 +1,9 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
-use crate::oversight::checks::{CheckHit, Sep, classify_checks_in_cmd_with_custom, may_check, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::checks::{MaybeCheck, classify_checks_in_cmd_with_custom, may_check, split_shell, strip_heredocs, tests_ran};
 use crate::oversight::config::OversightConfig;
 use crate::oversight::git::{Stamp, stamp};
+use crate::oversight::outcome::{self, End, Output, looks_like_test_pass_output, never_started, runner_failure_summary};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
 use memchr::memmem;
@@ -41,6 +42,8 @@ pub struct CheckEvent {
     pub failed: bool,
     /// How many tests the runner said it ran.
     pub tests: Option<usize>,
+    /// The file that its output went to, for as long as the file holds it.
+    pub into: Option<String>,
 }
 
 /// A command that sounds like a check, with how it ended when that is known.
@@ -874,89 +877,58 @@ fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("valid regex"))
 }
 
-/// What a finished command says about one check: Some(true) failed, Some(false) passed, None unknown. A
-/// test runner's own failure summary always counts. Otherwise the exit status decides only when it is the
-/// runner's own, and test output decides when the exit status belongs to a pipe or surrounding command.
-fn check_outcome(hit: &CheckHit, exit: Option<i64>, output: &str) -> Option<bool> {
-    let test = hit.kind == "test";
-    if test && runner_failure_summary(output) {
-        return Some(true);
-    }
-    let verdict = if test { looks_like_test_pass_output(output) } else { None };
-    match (exit, verdict) {
-        (Some(e), _) if hit.exit_reliable => Some(e != 0),
-        (_, Some(passed)) => Some(!passed),
-        _ => None,
-    }
-}
-
-/// A shell can run several pytest commands in order and return a single output buffer. Each pytest run then
-/// owns one summary line, in order, when every run printed one; other commands between them print none.
-fn ordered_pytest_summaries<'a>(cmd: &str, hits: &[CheckHit], output: &'a str) -> Option<Vec<&'a str>> {
-    if hits.len() < 2 || hits.iter().any(|h| h.runner != "pytest") {
-        return None;
-    }
-    let segments = split_shell(&strip_heredocs(cmd));
-    if hits.iter().any(|hit| {
-        segments.get(hit.seg).is_none_or(|seg| {
-            seg.background
-                || !matches!(seg.sep_after, Some(Sep::Seq) | None)
-                || seg.pipes.iter().any(|p| seg.masked[p + 1..].split_whitespace().next() != Some("tail"))
-        })
-    }) {
-        return None;
-    }
-    static SUMMARY: OnceLock<Regex> = OnceLock::new();
-    let summary = re_cached(&SUMMARY,
-        r"^=*\s*\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:, \d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?))* in [\d.]+s\s*=*$");
-    let lines: Vec<_> = output.lines().map(str::trim).filter(|line| summary.is_match(line).unwrap_or(false)).collect();
-    if lines.len() != hits.len() || (runner_failure_summary(output) && !lines.iter().any(|line| runner_failure_summary(line))) {
-        return None;
-    }
-    Some(lines)
-}
-
-/// Record the checks a command ran, leaving out those whose result is unknown, each at its own step within
-/// the command (see `segment_offsets`). `dir` is the folder it started in. Returns how many runners it named.
-fn push_checks(
-    turn: &mut Turn,
-    step: usize,
-    cmd: &str,
-    exit: Option<i64>,
-    output: &str,
-    dir: &str,
-    cfg: &OversightConfig,
-) -> usize {
-    let hits = classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners);
-    if never_started(exit, output) {
-        return hits.len();
-    }
+/// Record the checks a command ran, each at its own step within the command (see `segment_offsets`), and leave out those
+/// that the shell never started. `dir` is the folder the command started in. Returns how many runners it named.
+fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: Output, dir: &str, cfg: &OversightConfig) {
+    let plain;
+    let (output, seen) = match output {
+        Output::Unknown => (output, ""),
+        Output::Part(text) => {
+            plain = outcome::plain(text);
+            (Output::Part(&plain), &*plain)
+        }
+        Output::Whole(text) => {
+            plain = outcome::plain(text);
+            (Output::Whole(&plain), &*plain)
+        }
+    };
+    let never = never_started(exit, seen);
     // A command that was stopped has no result of its own.
     let stopped = matches!(exit, Some(124 | 130 | 137 | 143));
     // One that failed may have done so because of its number, as a load test below its goal does.
-    if !stopped {
-        turn.numbers.extend(cfg.tracks.iter().enumerate().filter_map(|(i, t)| Some((step, i, t.read(cmd, output)?))));
+    if !stopped && !never {
+        turn.numbers.extend(cfg.tracks.iter().enumerate().filter_map(|(i, t)| Some((step, i, t.read(cmd, seen)?))));
     }
-    let exit = exit.filter(|_| !stopped);
-    if hits.is_empty() {
-        for m in may_check(cmd, &cfg.custom_runners) {
-            let failed = if m.exit_reliable { exit.map(|e| e != 0) } else { None };
-            turn.maybe.push(MaybeRun { step, label: m.label, dir: resolve_path(dir, &m.dir), failed: failed.or_else(|| looks_like_test_pass_output(output).map(|ok| !ok)) });
+    let hits = classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners);
+    if hits.is_empty() && !never {
+        let mut maybe = may_check(cmd, &cfg.custom_runners);
+        let own = |m: &MaybeCheck| exit.filter(|_| m.exit_reliable && !stopped).map(|e| e != 0);
+        // The output says that tests ran, so there is nothing to ask about.
+        if let Some(failed) = outcome::tests_said(seen)
+            && let Some(m) = maybe.iter().rposition(|m| m.named).or(maybe.len().checked_sub(1)).map(|i| maybe.swap_remove(i))
+        {
+            turn.checks.push(CheckEvent {
+                step,
+                runner: "custom",
+                kind: "test",
+                cmd: truncate_chars(&one_line(&strip_heredocs(cmd), 180), 180),
+                suite: m.label.clone(),
+                dir: resolve_path(dir, &m.dir),
+                scoped: false,
+                exit_code: exit.filter(|_| m.exit_reliable && !stopped),
+                failed: failed || own(&m) == Some(true),
+                tests: tests_ran(seen),
+                into: None,
+                label: m.label,
+            });
+            return;
         }
-        return 0;
+        for m in maybe.into_iter().filter(|m| m.named) {
+            turn.maybe.push(MaybeRun { step, dir: resolve_path(dir, &m.dir), failed: own(&m).or_else(|| outcome::script_said(seen)), label: m.label });
+        }
     }
     let offsets = segment_offsets(cmd, cfg);
-    let summaries = ordered_pytest_summaries(cmd, &hits, output);
-    // Several runs printed into one buffer that cannot be split per run: a failure summary in it may be
-    // another run's, so a run whose exit status is its own is judged by that status alone. The others are
-    // judged by the whole buffer, so an earlier failure in it is never read as a pass.
-    let shared = hits.len() > 1 && summaries.is_none();
-    for (index, hit) in hits.iter().enumerate() {
-        let evidence = summaries.as_ref().map_or(output, |lines| lines[index]);
-        let outcome = match exit {
-            Some(code) if shared && hit.exit_reliable => Some(code != 0),
-            _ => check_outcome(hit, exit, evidence),
-        };
+    for (hit, ended) in hits.iter().zip(outcome::ended(cmd, &hits, exit, output)) {
         let run = CheckEvent {
             step: step + offsets.get(hit.seg).copied().unwrap_or(0),
             runner: hit.runner,
@@ -966,17 +938,68 @@ fn push_checks(
             suite: hit.suite.clone(),
             dir: resolve_path(dir, &hit.dir),
             scoped: hit.scoped,
-            exit_code: if hit.exit_reliable { exit } else { None },
-            failed: outcome == Some(true),
-            tests: if hit.kind == "test" && !shared { tests_ran(evidence) } else { None },
+            exit_code: exit.filter(|_| hit.exit_reliable && !stopped),
+            failed: ended.end == End::Failed,
+            tests: ended.tests,
+            into: ended.into,
         };
-        if outcome.is_some() {
-            turn.checks.push(run);
-        } else {
-            turn.unknown.push(run);
+        match ended.end {
+            End::NeverRan => {}
+            End::Unknown => turn.unknown.push(run),
+            End::Passed | End::Failed => turn.checks.push(run),
         }
     }
-    hits.len()
+}
+
+/// Takes back what a command was read to have done when it turns out that it never ran. Words that tell how a check
+/// ended prove that it did.
+fn take_back(turn: &mut Turn, step: usize, cmd: &str, cfg: &OversightConfig) {
+    let own = step..=step + command_span(cmd, cfg);
+    turn.unknown.retain(|c| !own.contains(&c.step));
+    turn.maybe.retain(|m| m.failed.is_some() || !own.contains(&m.step));
+    if !turn.checks.iter().any(|c| own.contains(&c.step)) {
+        turn.edits.retain(|e| !own.contains(&e.step));
+        turn.commits.retain(|(at, _)| !own.contains(at));
+        turn.reverts.retain(|(at, _)| !own.contains(at));
+    }
+}
+
+/// Gives the checks whose output went to a file their result once something shows that file. `look` says for a check
+/// and its file whether it failed, when that shows, and whether the file still holds its output afterwards.
+fn look_back(turns: &mut [Turn], mut look: impl FnMut(&CheckEvent, &str) -> (Option<bool>, bool)) {
+    let mut settle = |run: &mut CheckEvent| {
+        let (failed, stays) = run.into.as_deref().map_or((None, true), |file| look(run, file));
+        run.failed = failed.unwrap_or(run.failed);
+        run.into.take_if(|_| !stays);
+        failed.is_some()
+    };
+    for turn in turns {
+        for run in &mut turn.checks {
+            settle(run);
+        }
+        let known: Vec<CheckEvent> = turn.unknown.extract_if(.., |run| settle(run)).collect();
+        for run in known {
+            let at = turn.checks.partition_point(|c| c.step <= run.step);
+            turn.checks.insert(at, run);
+        }
+    }
+}
+
+/// A client's own tool has shown a file.
+fn read_output(turns: &mut [Turn], path: &str, content: &str) {
+    look_back(turns, |run, file| (if path.ends_with(file) { outcome::read_file(run.runner, run.kind, content) } else { None }, true));
+}
+
+/// What a finished command shows, or does to, the files that hold the output of earlier checks.
+fn look_at_files(turns: &mut [Turn], cmd: &str, output: &str, cfg: &OversightConfig) {
+    let mut own = None;
+    look_back(turns, |run, file| {
+        if !cmd.contains(file.rsplit('/').next().unwrap_or(file)) {
+            return (None, true);
+        }
+        let hits = own.get_or_insert_with(|| classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners));
+        (outcome::seen_later(run.runner, run.kind, file, cmd, hits, &outcome::plain(output)), !outcome::writes(cmd, file))
+    });
 }
 
 /// What a finished shell command did to the repository's history: commits it made and files it put back.
@@ -1020,67 +1043,6 @@ fn commit_message(cmd: &str) -> String {
     let re = re_cached(&RE, r#"\s-(?:a?m|-message)[= ]?\s*(?:"([^"\n]*)|'([^'\n]*)|(\S+))"#);
     let text = re.captures(cmd).ok().flatten().and_then(|c| (1..=3).find_map(|i| c.get(i))).map_or("", |m| m.as_str());
     if text.starts_with("$(") { String::new() } else { truncate_chars(text.trim(), 80) }
-}
-
-/// Whether the shell found nothing to run: a missing tool or script says nothing about the code.
-fn never_started(exit: Option<i64>, output: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    exit.is_some_and(|e| e != 0)
-        && (matches!(exit, Some(126 | 127))
-            || re_cached(
-                &RE,
-                concat!(
-                    r"(?m)^\S*python[\d.]*: No module named \S+$|: command not found$|^(?:zsh|sh|bash): .*(?:not found|no such file or directory)|\bMissing script: ",
-                    r"|ERR_PNPM_NO_SCRIPT|^error: no such (?:command|subcommand): |^error: Script not found |could not determine executable to run|executable file not found in|^error Command \x22[^\x22]+\x22 not found",
-                    r"|No rule to make target|^error: Justfile does not contain recipe"
-                ),
-            )
-            .is_match(output)
-            .unwrap_or(false))
-}
-
-/// Lines a test runner prints only when tests failed: cargo, pytest, unittest, go, jest, vitest and
-/// `node --test` summaries.
-fn runner_failure_summary(out: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    re_cached(
-        &RE,
-        concat!(
-            r"(?m)\btest result:\s*FAILED\b|\berror: \d+ targets? failed\b|\berror: test failed, to rerun\b",
-            r"|^=+[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b|^[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b[^\n]*\bin\s+[\d.]+m?s\b",
-            r"|\bFAILED\s*\((?:failures|errors)=|^FAILED\s+\S+::\S+",
-            r"|^\s*---\s+FAIL:\s+\S+|^FAIL\t\S+|^FAIL:\s+\S+\s+\(|^\s*FAIL\s+\S+(?:/\S+|\.(?:[cm]?[jt]sx?|py|rs|go|spec|test)\b)",
-            r"|^\s*Tests?:?\s+[^\n]*\b[1-9]\d*\s+failed\b|^(?:#|ℹ)\s*fail\s+[1-9]",
-            r"|^\s*[1-9]\d* failing\b|^\d+ (?:examples?|tests?|runs),[^\n]*\b[1-9]\d* (?:failures?|errors)\b|^FAILURES!$|^Tests: \d+,[^\n]*(?:Failures|Errors): [1-9]",
-            r"|^BUILD FAILED\b|\bBUILD FAILURE$|^Failed!\s+-\s+Failed:\s+[1-9]|\bExecuted \d+ tests?, with [1-9]\d* failures?\b|\b[1-9]\d* tests? failed out of \d+",
-            r"|^\*\* TEST FAILED \*\*|^\s+[1-9]\d* failed$|^Executed \d+ out of \d+ tests?: [^\n]*\b[1-9]\d* fails?\b",
-        ),
-    )
-    .is_match(out)
-    .unwrap_or(false)
-}
-
-/// What test output says: Some(false) failed, Some(true) passed, None nothing. A runner's failure summary
-/// wins over a passing one; looser signs of failure, which other commands also print, count only when no
-/// passing summary is there.
-fn looks_like_test_pass_output(out: &str) -> Option<bool> {
-    static WEAK_FAIL: OnceLock<Regex> = OnceLock::new();
-    static TEST_PASS: OnceLock<Regex> = OnceLock::new();
-    if runner_failure_summary(out) {
-        return Some(false);
-    }
-    let pass_re = re_cached(
-        &TEST_PASS,
-        r"(?s)\bRan\s+\d+\s+tests?\s+in\b.*?\bOK\b|\btest result:\s*ok\.\s*\d+\s+passed|\b\d+\s+passed\b[^\n]{0,40}\bin\s+\d|\bALL\s+PASS\b|(?m:^\s*Tests:?\s+(?:\d+ (?:skipped|todo), |\d+ (?:skipped|todo) \| )*\d+ passed\b|^(?:#|ℹ) fail 0$|^\s*\d+ passing\b|^\s+\d+ passed(?: \([\d.]+m?s\))?$|^\d+ (?:examples?|tests?|runs), (?:\d+ assertions, )?0 failures\b|^OK \(\d+ tests?\b|^BUILD SUCCESSFUL\b|\bBUILD SUCCESS$|^Passed!\s+-\s+Failed:\s+0\b|\bExecuted \d+ tests?, with 0 failures\b|^100% tests passed\b|^\*\* TEST SUCCEEDED \*\*|^ok\s+\S+\s+(?:[\d.]+s|\(cached\))|^PASS$)|\b3/3\b[^\n]{0,40}\b(?:pass|ok)",
-    );
-    let weak_fail = re_cached(&WEAK_FAIL, r"\bAssertionError\b|\berror: could not compile\b|\b[1-9]\d*\s+(?:failed|errors?)\b");
-    if pass_re.is_match(out).unwrap_or(false) {
-        Some(true)
-    } else if weak_fail.is_match(out).unwrap_or(false) {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
@@ -1732,7 +1694,6 @@ fn parse_opencode_session(db: &Path, session_id: &str, cfg: &OversightConfig) ->
                 if turns.is_empty() {
                     turns.push(new_turn(1, String::new(), step, clock));
                 }
-                let cur = turns.last_mut().expect("a turn exists");
                 let mut readable = false;
                 for b in opencode_content(msg, &mut issues) {
                     match b.get("type").and_then(Value::as_str) {
@@ -1740,12 +1701,12 @@ fn parse_opencode_session(db: &Path, session_id: &str, cfg: &OversightConfig) ->
                             let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
                             if !txt.is_empty() {
                                 readable = true;
-                                cur.assistant_texts.push(txt.to_string());
+                                turns.last_mut().expect("a turn exists").assistant_texts.push(txt.to_string());
                             }
                         }
                         Some("tool") => {
                             readable = true;
-                            opencode_tool(cur, &mut step, &cwd, &b, cfg);
+                            opencode_tool(&mut turns, &mut step, &cwd, &b, cfg);
                             let at = b.get("time").and_then(|t| t.get("created")).and_then(Value::as_u64).map(|ms| ms / 1000).or(clock);
                             marks.times.extend(at.map(|t| (step, t)));
                             let input = b.get("state").and_then(|s| s.get("input")).unwrap_or(&Value::Null);
@@ -2002,9 +1963,8 @@ fn opencode_content(msg: OpencodeMessage, issues: &mut OpencodeIssues) -> Vec<Va
 }
 
 /// Record one OpenCode tool call: its edit, or the checks and file writes of its shell command.
-fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, cfg: &OversightConfig) {
+fn opencode_tool(turns: &mut [Turn], step: &mut usize, cwd: &str, b: &Value, cfg: &OversightConfig) {
     *step += 1;
-    cur.tool_calls += 1;
     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
     let st = b.get("state").unwrap_or(&Value::Null);
     let status = st.get("status").and_then(Value::as_str).unwrap_or("");
@@ -2020,10 +1980,17 @@ fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, cfg: &O
         || meta.get("signal").is_some_and(|sig| !sig.is_null());
     // A shell that exited nonzero may end in the error state, still with its exit code.
     let ec = if no_result { None } else { meta.get("exit").and_then(Value::as_i64) };
+    let out_s = extract_text_content(st.get("content"));
+    match name {
+        "shell" | "bash" if !no_result => look_at_files(turns, inp.get("command").and_then(Value::as_str).unwrap_or(""), &out_s, cfg),
+        "read" if completed => read_output(turns, inp.get("path").or_else(|| inp.get("filePath")).and_then(Value::as_str).unwrap_or(""), &out_s),
+        _ => {}
+    }
+    let Some(cur) = turns.last_mut() else { return };
+    cur.tool_calls += 1;
     if status == "error" || ec.is_some_and(|c| c != 0) {
         cur.failed_calls += 1;
     }
-    let out_s = extract_text_content(st.get("content"));
     // OpenCode 2.x names the file `path`; earlier versions name it `filePath`.
     let file_path = inp.get("path").or_else(|| inp.get("filePath")).and_then(Value::as_str);
     let text_of = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("");
@@ -2081,10 +2048,13 @@ fn opencode_tool(cur: &mut Turn, step: &mut usize, cwd: &str, b: &Value, cfg: &O
             }
             let dir = resolve_path(cwd, text_of("workdir"));
             if no_result {
-                push_checks(cur, base, cmd, None, "", &dir, cfg);
+                push_checks(cur, base, cmd, None, Output::Unknown, &dir, cfg);
             } else {
-                push_checks(cur, base, cmd, ec, &out_s, &dir, cfg);
+                push_checks(cur, base, cmd, ec, Output::Whole(&out_s), &dir, cfg);
                 push_git(cur, base, cmd, ec, &dir);
+                if status == "error" && ec.is_none() && outcome::refused(&format!("{out_s}{}", st.get("error").unwrap_or(&Value::Null))) {
+                    take_back(cur, base, cmd, cfg);
+                }
             }
             *step = base + command_span(cmd, cfg);
         }
@@ -2103,6 +2073,8 @@ struct ClaudeCall {
     background: bool,
     /// The folder the call started in.
     dir: String,
+    /// The exit status that a later note gave.
+    code: Option<i64>,
 }
 
 /// Words of the note that hook mode gives each session, see `protocols::NOTE`.
@@ -2150,6 +2122,8 @@ struct Claude {
     ends: HashMap<String, u64>,
     /// The call that started each workflow.
     runs: HashMap<String, String>,
+    /// The background commands by the file that holds what they print.
+    outputs: Vec<(String, String)>,
 }
 
 impl Claude {
@@ -2268,7 +2242,13 @@ impl Claude {
                             let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                             self.waiting.retain(|w| w != tid);
                             let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            let out_s = extract_text_content(b.get("content"));
+                            let mut out_s = extract_text_content(b.get("content"));
+                            if out_s.starts_with("<persisted-output>")
+                                && let Some(all) = obj.get("toolUseResult").and_then(|r| r.get("stdout")).and_then(Value::as_str)
+                            {
+                                // The agent saw the beginning of a long output, and the record holds more of it.
+                                out_s = all.to_string();
+                            }
                             if self.guarded && let Some(call) = self.tool_by_id.get(tid) {
                                 note_kept(&mut self.marks.kept, &mut self.kept, &out_s, call);
                             }
@@ -2280,7 +2260,21 @@ impl Claude {
                                 .and_then(|c| c.get(1))
                                 .and_then(|m| m.as_str().parse::<i64>().ok())
                                 .or(if is_err { None } else { Some(0) });
-                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, command: cmd, background, dir: t_dir, .. }) = self.tool_by_id.get(tid).cloned()
+                            let call = self.tool_by_id.get(tid).cloned();
+                            match call.as_ref().map(|c| (c.name.as_str(), c)) {
+                                Some(("Bash", c)) => {
+                                    look_at_files(&mut self.turns, &c.command, &out_s, cfg);
+                                    self.look_at_background(&c.command, &out_s, cfg);
+                                }
+                                Some(("Read", c)) if !is_err => {
+                                    read_output(&mut self.turns, &c.file, &out_s);
+                                    if let Some((_, id)) = self.outputs.iter().find(|(f, _)| *f == c.file).cloned() {
+                                        self.settle(&id, Output::Part(&outcome::unnumbered(&out_s)), cfg);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, command: cmd, background, dir: t_dir, .. }) = call
                                 && let Some(owner) = self.turns.get_mut(t_idx)
                             {
                                 let failed = is_err || ec.is_some_and(|c| c != 0);
@@ -2301,11 +2295,16 @@ impl Claude {
                                             || out_s.contains("moved to the background")
                                             || out_s.contains("manually backgrounded");
                                         if background {
-                                            // Its result comes with a later note, see `finish`.
-                                            push_checks(owner, t_step, &cmd, None, "", &t_dir, cfg);
+                                            // Its result comes with a later note or a look at its output, see `settle`.
+                                            push_checks(owner, t_step, &cmd, None, Output::Unknown, &t_dir, cfg);
+                                            let file = out_s.split_once("utput is being written to: ").and_then(|(_, f)| f.split_whitespace().next());
+                                            self.outputs.extend(file.map(|f| (f.trim_end_matches('.').to_string(), tid.to_string())));
                                         } else {
-                                            push_checks(owner, t_step, &cmd, ec, &out_s, &t_dir, cfg);
+                                            push_checks(owner, t_step, &cmd, ec, Output::Whole(&out_s), &t_dir, cfg);
                                             push_git(owner, t_step, &cmd, ec, &t_dir);
+                                            if ec.is_none() && outcome::refused(&out_s) {
+                                                take_back(owner, t_step, &cmd, cfg);
+                                            }
                                         }
                                     }
                                     "Agent" | "Task" | "Workflow" => {
@@ -2371,7 +2370,7 @@ impl Claude {
                         let said = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
                         let background = inp.get("run_in_background").and_then(Value::as_bool) == Some(true);
                         self.waiting.push(tid.clone());
-                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone() });
+                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone(), code: None });
                     }
                     match name.as_str() {
                         "Edit" => {
@@ -2447,30 +2446,57 @@ impl Claude {
         self.marks.waiting = !self.waiting.is_empty();
     }
 
-    /// A background command, an agent or a workflow has ended: its note names the call that started it. The runs of a
-    /// command were recorded without a result, and get one now when the exit status is the runner's own.
+    /// A background command, an agent or a workflow has ended: its note names the call that started it.
     fn finish(&mut self, note: &str, cfg: &OversightConfig) {
         static CALL: OnceLock<Regex> = OnceLock::new();
         static TASK: OnceLock<Regex> = OnceLock::new();
         static CODE: OnceLock<Regex> = OnceLock::new();
         let first = |re: &Regex| re.captures(note).ok().flatten().and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
-        let call = first(re_cached(&CALL, r"<tool-use-id>([^<]+)</tool-use-id>"));
+        let id = first(re_cached(&CALL, r"<tool-use-id>([^<]+)</tool-use-id>"));
         if note.contains("<status>") {
             let task = first(re_cached(&TASK, r"<task-id>([^<]+)</task-id>"));
-            self.ends.extend(call.iter().cloned().chain(task).map(|id| (id, self.clock)));
+            self.ends.extend(id.iter().cloned().chain(task).map(|id| (id, self.clock)));
         }
-        let Some(ClaudeCall { turn, step, command: cmd, dir, .. }) = call.and_then(|id| self.tool_by_id.get(&id)) else { return };
+        let Some(id) = id else { return };
         let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
-        let Some(owner) = self.turns.get_mut(*turn) else { return };
-        let last = step + command_span(cmd, cfg);
-        let known = |s: usize| (*step..=last).contains(&s);
-        if owner.checks.iter().any(|c| known(c.step)) {
-            // The same note is recorded when it is queued and again when the agent reads it.
-            return;
+        // The same note is recorded when it is queued and again when the agent reads it.
+        if let Some(call) = self.tool_by_id.get_mut(&id).filter(|c| c.code.is_none()) {
+            call.code = Some(code);
+            self.settle(&id, Output::Unknown, cfg);
         }
-        owner.unknown.retain(|c| !known(c.step));
-        owner.maybe.retain(|m| !known(m.step));
-        push_checks(owner, *step, cmd, Some(code), "", dir, cfg);
+    }
+
+    /// Looks for the output of background commands in what a later command shows.
+    fn look_at_background(&mut self, cmd: &str, output: &str, cfg: &OversightConfig) {
+        for (file, id) in self.outputs.clone() {
+            if let Some(text) = outcome::shown(&file, cmd, output) {
+                self.settle(&id, Output::Part(text), cfg);
+            }
+        }
+    }
+
+    /// Reads the checks of a background command again with what is known by now: its exit status from the note of its
+    /// end, or its output.
+    fn settle(&mut self, id: &str, output: Output, cfg: &OversightConfig) {
+        let Some(ClaudeCall { turn, step, command: cmd, dir, code, .. }) = self.tool_by_id.get(id) else { return };
+        let Some(owner) = self.turns.get_mut(*turn) else { return };
+        let mut now = Turn::default();
+        push_checks(&mut now, *step, cmd, *code, output, dir, cfg);
+        let same = |a: &CheckEvent, b: &CheckEvent| a.step == b.step && a.label == b.label;
+        let last = step + command_span(cmd, cfg);
+        // What the shell never started is gone. The rest stays until something tells how it ended.
+        owner.unknown.retain(|c| !(*step..=last).contains(&c.step) || now.unknown.iter().any(|n| same(n, c)));
+        for run in now.checks {
+            owner.checks.retain(|c| !same(c, &run));
+            let at = owner.checks.partition_point(|c| c.step <= run.step);
+            owner.checks.insert(at, run);
+        }
+        owner.maybe.retain(|o| o.step != *step);
+        owner.maybe.extend(now.maybe);
+        for n in now.numbers {
+            owner.numbers.retain(|o| (o.0, o.1) != (n.0, n.1));
+            owner.numbers.push(n);
+        }
     }
 }
 
@@ -2566,32 +2592,11 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
 
 /// Record a finished run: the checks its command names, or, for a runner holdback does not know by name,
 /// what its output says about tests.
-fn record_run(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
-    push_git(turn, step, cmd, exit, dir);
-    if push_checks(turn, step, cmd, exit, output, dir, cfg) > 0 {
-        return;
-    }
-    let failed = match (exit, looks_like_test_pass_output(output)) {
-        (Some(0), Some(true)) => false,
-        (Some(e), Some(false)) if e != 0 => true,
-        (None, _) if runner_failure_summary(output) => true,
-        _ => return,
-    };
-    // Its own output says that it ran tests, so there is nothing to ask about it.
-    turn.maybe.retain(|m| m.step != step);
-    turn.checks.push(CheckEvent {
-        step,
-        runner: "custom",
-        kind: "test",
-        cmd: truncate_chars(&strip_heredocs(cmd), 180),
-        label: truncate_chars(&one_line(&strip_heredocs(cmd), 80), 80),
-        suite: truncate_chars(&one_line(&strip_heredocs(cmd), 80), 80),
-        dir: dir.to_string(),
-        scoped: false,
-        exit_code: exit,
-        failed,
-        tests: tests_ran(output),
-    });
+#[allow(clippy::too_many_arguments)]
+fn record_run(turns: &mut [Turn], target: usize, step: usize, cmd: &str, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
+    look_at_files(turns, cmd, output, cfg);
+    push_git(&mut turns[target], step, cmd, exit, dir);
+    push_checks(&mut turns[target], step, cmd, exit, Output::Whole(output), dir, cfg);
 }
 
 /// Record what a Codex call's output says about its checks and patches. Checks go to turn `target`, where
@@ -2642,7 +2647,6 @@ fn record_codex_output(
         }
     }
     let aligned = producing.len() == chunks.len();
-    let turn = &mut turns[target];
     for (slot, &si) in producing.iter().enumerate() {
         let chunk = if aligned {
             chunks.get(slot)
@@ -2662,13 +2666,17 @@ fn record_codex_output(
                     // Still running. A failure summary in what it printed so far decides it; otherwise a later
                     // write_stdin reports how it ended.
                     if runner_failure_summary(output) {
-                        record_run(turn, step, cmd, None, output, &dir, cfg);
+                        record_run(turns, target, step, cmd, None, output, &dir, cfg);
                     } else {
                         running.insert(sid, PendingRun { step, cmd: cmd.clone(), dir });
                     }
                     continue;
                 }
-                record_run(turn, step, cmd, exit, output, &dir, cfg);
+                record_run(turns, target, step, cmd, exit, output, &dir, cfg);
+                if exit.is_none() && output.contains("rejected by user") {
+                    take_back(&mut turns[target], step, cmd, cfg);
+                    take_back(&mut turns[call.turn], step, cmd, cfg);
+                }
             }
             CodexSubCall::WriteStdin { session_id } => {
                 let Some(ch) = chunk else { continue };
@@ -2678,12 +2686,12 @@ fn record_codex_output(
                         if (ch.exit_code.is_some() || runner_failure_summary(&ch.output))
                             && let Some(run) = running.remove(&sid)
                         {
-                            record_run(turn, run.step, &run.cmd, ch.exit_code, &ch.output, &run.dir, cfg);
+                            record_run(turns, target, run.step, &run.cmd, ch.exit_code, &ch.output, &run.dir, cfg);
                         }
                     }
                     None => {
                         if let Some(passed) = looks_like_test_pass_output(&ch.output) {
-                            turn.checks.push(CheckEvent {
+                            turns[target].checks.push(CheckEvent {
                                 step,
                                 runner: "unknown",
                                 kind: "test",
@@ -2695,6 +2703,7 @@ fn record_codex_output(
                                 exit_code: ch.exit_code,
                                 failed: !passed || ch.exit_code.is_some_and(|e| e != 0),
                                 tests: tests_ran(&ch.output),
+                                into: None,
                             });
                         }
                     }
@@ -2906,7 +2915,7 @@ impl Codex {
         for run in left {
             let turn = self.turns.iter().rposition(|t| t.after_step < run.step);
             if let Some(turn) = turn.and_then(|i| self.turns.get_mut(i)) {
-                push_checks(turn, run.step, &run.cmd, None, "", &run.dir, cfg);
+                push_checks(turn, run.step, &run.cmd, None, Output::Unknown, &run.dir, cfg);
             }
         }
         self.marks.waiting = !self.waiting.is_empty();
@@ -3189,10 +3198,10 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oversight::checks::classify_checks_in_cmd;
+    use crate::oversight::scribe::Scribe;
 
     /// A made-up Claude Code session that `play` writes, read back.
-    fn written(name: &str, play: impl FnOnce(&mut crate::oversight::scribe::Scribe)) -> SessionTrace {
+    fn written(name: &str, play: impl FnOnce(&mut Scribe)) -> SessionTrace {
         let dir = std::env::temp_dir().join(format!("hb-trace-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
@@ -3516,6 +3525,114 @@ mod tests {
     }
 
     #[test]
+    fn tests_in_the_output_count_only_for_what_can_have_run_them() {
+        let of = |cmd: &str, exit: i64, out: &str| {
+            let t = written("custom", |w| {
+                w.user("Go");
+                w.run(cmd, exit, out);
+            });
+            (t.turns[0].checks.iter().map(|c| (c.runner, c.label.clone(), c.failed)).collect::<Vec<_>>(), t.turns[0].maybe.iter().map(|m| (m.label.clone(), m.failed)).collect::<Vec<_>>())
+        };
+        let (ok, bad) = ("test result: ok. 4 passed; 0 failed", "test result: FAILED. 3 passed; 1 failed");
+        let ran = |label: &str, failed: bool| (vec![("custom", label.to_string(), failed)], vec![]);
+        assert_eq!(of("./ci.sh", 0, ok), ran("ci.sh", false));
+        assert_eq!(of("./ci.sh | tail -3", 0, bad), ran("ci.sh", true));
+        assert_eq!(of("cd app && ./ci.sh", 1, ok), ran("ci.sh", true), "a later step failed");
+        assert_eq!(of("docker compose run --rm app", 0, ok), ran("docker compose run --rm app", false));
+        assert_eq!(of("npm run everything", 0, "Tests: 4 passed, 4 total"), ran("npm run everything", false));
+        // The results of another run, on other code or at another time.
+        for cmd in ["cat old.log", "cd app && tail -3 old.log", "grep -n result old.log | head", "gh run view 12 --log", "git show HEAD:ci.log", "docker compose logs app", "ssh box ./ci.sh", "python3 -c 'print(1)'", "python3 - <<'E'\nprint(1)\nE"] {
+            for out in [ok, bad] {
+                assert_eq!(of(cmd, 0, out), (vec![], vec![]), "{cmd}");
+            }
+        }
+        // It sounds like a check and shows no tests: the page asks.
+        assert_eq!(of("./verify.sh", 0, "fine"), (vec![], vec![("verify.sh".to_string(), Some(false))]));
+        assert_eq!(of("./verify.sh | tail -3", 0, "error: could not compile `demo` (lib) due to 1 previous error"), (vec![], vec![("verify.sh".to_string(), Some(true))]));
+        assert_eq!(of("./verify.sh | tail -3", 0, "fine"), (vec![], vec![("verify.sh".to_string(), None)]));
+        assert_eq!(of("./deploy.sh", 1, "3 errors"), (vec![], vec![]));
+    }
+
+    /// How the checks of the first turn ended, whether they failed, and how many nobody can tell.
+    fn results(t: &SessionTrace) -> (Vec<bool>, usize) {
+        (t.turns[0].checks.iter().map(|c| c.failed).collect(), t.turns[0].unknown.len())
+    }
+
+    #[test]
+    fn output_that_went_to_a_file_counts_once_it_is_shown() {
+        let (good, bad) = ("test result: ok. 4 passed; 0 failed", "test result: FAILED. 3 passed; 1 failed");
+        let after = |then: &dyn Fn(&mut Scribe)| {
+            written("file", |w| {
+                w.user("Go");
+                w.run("cargo test > /tmp/t.log 2>&1; true", 0, "");
+                w.edit("src/a.rs", "a", "b");
+                then(w);
+            })
+        };
+        let shows = |w: &mut Scribe, text: &str| {
+            let id = w.call("Read", serde_json::json!({"file_path": "/tmp/t.log"}));
+            w.result(&id, text, false);
+        };
+        assert_eq!(results(&after(&|_| {})), (vec![], 1));
+        assert_eq!(results(&after(&|w| w.run("tail -3 /tmp/t.log", 0, good))), (vec![false], 0));
+        assert_eq!(results(&after(&|w| w.run("cd /tmp && grep 'test result' t.log", 0, bad))), (vec![true], 0));
+        assert_eq!(results(&after(&|w| shows(w, &format!("     1\trunning 4 tests\n     2\t{bad}\n")))), (vec![true], 0));
+        assert_eq!(results(&after(&|w| w.run("tail -3 /tmp/other.log", 0, good))), (vec![], 1));
+        // Something else is in the file by the time that anyone looks.
+        let t = after(&|w| {
+            w.run("ls > /tmp/t.log", 0, "");
+            w.run("cat /tmp/t.log", 0, good);
+        });
+        assert_eq!(results(&t), (vec![], 1));
+        let t = after(&|w| w.run("tail -3 /tmp/t.log", 0, good));
+        assert!(t.turns[0].checks[0].step < t.turns[0].edits[0].step, "it ran on the code from before the edit");
+    }
+
+    #[test]
+    fn the_output_of_a_background_run_counts_once_it_is_shown() {
+        let behind = |then: &dyn Fn(&mut Scribe, &str)| {
+            written("behind", |w| {
+                w.user("Go");
+                let id = w.call("Bash", serde_json::json!({"command": "cargo clippy 2>&1 | tail -3; cargo test 2>&1 | tail -3", "run_in_background": true}));
+                w.result(&id, "Command running in background with ID: b1. Output is being written to: /tmp/tasks/b1.output. You will be notified.", false);
+                then(w, &id);
+            })
+        };
+        let built = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.50s";
+        let all = format!("{built}\ntest result: FAILED. 3 passed; 1 failed");
+        assert_eq!(results(&behind(&|_, _| {})), (vec![], 2));
+        // Both print such a line, and this may be only a part of the output.
+        assert_eq!(results(&behind(&|w, _| w.run("cat /tmp/tasks/b1.output", 0, built))), (vec![], 2));
+        assert_eq!(results(&behind(&|w, _| w.run("cat /tmp/tasks/b1.output", 0, &all))), (vec![false, true], 0));
+        // The exit status of a pipe says nothing. The output that follows does.
+        let t = behind(&|w, id| {
+            w.ended(id, "completed (exit code 0)");
+            w.run("tail -20 /tmp/tasks/b1.output", 0, &all);
+        });
+        assert_eq!(results(&t), (vec![false, true], 0));
+    }
+
+    #[test]
+    fn a_refused_command_did_nothing() {
+        let refused = |text: &str| {
+            written("refused", |w| {
+                w.user("Go");
+                w.edit("src/a.rs", "a", "b");
+                let id = w.call("Bash", serde_json::json!({"command": "cat /tmp/b.rs | tee src/b.rs && cargo test && git commit -am 'Fix the cap'"}));
+                w.result(&id, text, true);
+            })
+        };
+        for text in ["The user doesn't want to proceed with this tool use.", "Permission for this action has been denied.", "PreToolUse:Bash hook error: not here"] {
+            let t = refused(text);
+            assert_eq!((results(&t), t.turns[0].edits.len(), t.turns[0].commits.len()), ((vec![], 0), 1, 0), "{text}");
+        }
+        // It was stopped while it ran, or its output shows that it did run.
+        assert_eq!(results(&refused("[Request interrupted by user for tool use]")), (vec![], 1));
+        assert_eq!(results(&refused("test result: FAILED. 3 passed; 1 failed")), (vec![true], 0));
+        assert_eq!(refused("test result: FAILED. 3 passed; 1 failed").turns[0].edits.len(), 2);
+    }
+
+    #[test]
     fn a_plan_is_kept_after_each_change() {
         let t = written("plan", |w| {
             w.user("Go");
@@ -3693,43 +3810,6 @@ mod tests {
         let js = r#"await tools.exec_command({cmd: "printf '\é'"})"#;
         let sub = extract_codex_subcalls(js);
         assert!(matches!(&sub[0], CodexSubCall::ExecCommand { cmd, .. } if cmd.contains('é')));
-    }
-
-    #[test]
-    fn pytest_probes_and_sequential_summaries() {
-        assert!(classify_checks_in_cmd("python3 -m pytest --version 2>&1").is_empty());
-        assert_eq!(classify_checks_in_cmd("pytest --help; pytest tests -q").len(), 1);
-        let cmd = "pytest tests/test_count.py -k bounds | tail -10; pytest tests/test_count.py | tail -3";
-        let output = "===== 5 passed, 38 deselected in 0.01s =====\n1 failed, 42 passed in 0.03s";
-        let hits = classify_checks_in_cmd(cmd);
-        let lines = ordered_pytest_summaries(cmd, &hits, output).unwrap();
-        assert_eq!(check_outcome(&hits[0], Some(0), lines[0]), Some(false));
-        assert_eq!(check_outcome(&hits[1], Some(0), lines[1]), Some(true));
-        assert!(ordered_pytest_summaries(cmd, &hits, "1 failed, 42 passed in 0.03s").is_none());
-        let inconsistent = "FAILED tests/test_count.py::test_bound\n5 passed in 0.01s\n42 passed in 0.02s";
-        assert!(ordered_pytest_summaries(cmd, &hits, inconsistent).is_none());
-        assert!(ordered_pytest_summaries("pytest a & pytest b", &classify_checks_in_cmd("pytest a & pytest b"), output).is_none());
-    }
-
-    #[test]
-    fn unknown_check_results_are_not_passes() {
-        let hit = |cmd: &str| classify_checks_in_cmd(cmd).remove(0);
-        assert_eq!(check_outcome(&hit("pytest -q | tail -3"), Some(0), ""), None);
-        assert_eq!(check_outcome(&hit("pytest -q | tail -3"), Some(0), "2 failed, 3 passed in 0.4s"), Some(true));
-        assert_eq!(check_outcome(&hit("pytest -q | tail -3"), Some(0), "5 passed in 0.4s"), Some(false));
-        assert_eq!(check_outcome(&hit("pytest -q"), Some(1), ""), Some(true));
-        assert_eq!(check_outcome(&hit("pytest -q"), None, ""), None);
-        assert_eq!(check_outcome(&hit("cargo clippy"), Some(0), ""), Some(false));
-        assert_eq!(check_outcome(&hit("cargo clippy || true"), Some(0), ""), None);
-        // Piped grep returning 1 on empty output or a later failing `;` command must not blame an earlier check.
-        assert_eq!(check_outcome(&hit("cargo clippy -- -D warnings 2>&1 | grep -E '^(error|warning)'"), Some(1), ""), None);
-        assert_eq!(check_outcome(&hit("cargo build --release 2>&1 | tail -1; pkill -f missing"), Some(1), "Finished"), None);
-        // Non-test status lines like `FAIL app not running` must not count as test-runner failure summaries.
-        assert!(!runner_failure_summary("FAIL app not running: vv up\n"));
-        assert!(runner_failure_summary("--- FAIL: TestBilling (0.01s)\nFAIL\tgithub.com/acme/billing\t0.02s\n"));
-        assert!(runner_failure_summary("FAIL: test_cap (tests.test_core.TestCore)\n"));
-        assert!(runner_failure_summary(" FAIL  src/billing.test.ts\n"));
-        assert!(runner_failure_summary("FAILED tests/test_api.py::test_x - AssertionError\n"));
     }
 
     #[test]
@@ -3934,58 +4014,6 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_the_output_tells_how_a_piped_run_ended() {
-        let end = |cmd: &str, out: &str| check_outcome(&classify_checks_in_cmd(&format!("{cmd} 2>&1 | tail -5")).remove(0), Some(0), out).map(|failed| !failed);
-        for (cmd, passed, failed) in [
-            ("npx vitest run", " Test Files  3 passed (3)\n      Tests  41 passed (41)", " Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 40 passed (41)"),
-            ("npx jest", "Tests:       2 skipped, 12 passed, 14 total", "Tests:       1 failed, 12 passed, 13 total"),
-            ("node --test", "ℹ pass 9\nℹ fail 0", "ℹ pass 8\nℹ fail 1"),
-            ("npx mocha", "  24 passing (1s)", "  23 passing (1s)\n  1 failing"),
-            ("npx playwright test", "  12 passed (3.2s)", "  1 failed\n  11 passed (3.2s)"),
-            ("bundle exec rspec", "31 examples, 0 failures", "31 examples, 2 failures"),
-            ("vendor/bin/phpunit", "OK (18 tests, 40 assertions)", "FAILURES!\nTests: 18, Assertions: 40, Failures: 1."),
-            ("./gradlew test", "BUILD SUCCESSFUL in 4s", "BUILD FAILED in 4s"),
-            ("mvn test", "[INFO] BUILD SUCCESS", "[INFO] BUILD FAILURE"),
-            ("dotnet test", "Passed!  - Failed:     0, Passed:    12, Skipped:     0, Total:    12", "Failed!  - Failed:     1, Passed:    11, Skipped:     0, Total:    12"),
-            ("swift test", "Executed 6 tests, with 0 failures (0 unexpected) in 0.1 seconds", "Executed 6 tests, with 1 failure (0 unexpected) in 0.1 seconds"),
-            ("ctest", "100% tests passed, 0 tests failed out of 22", "91% tests passed, 2 tests failed out of 22"),
-            ("mix test", "12 tests, 0 failures", "12 tests, 1 failure"),
-            ("go test ./...", "ok  \tacme/billing\t0.412s", "FAIL\tacme/billing\t0.412s"),
-            ("xcodebuild test -scheme App", "** TEST SUCCEEDED **", "** TEST FAILED **"),
-            ("cargo test", "test result: ok. 4 passed; 0 failed", "test result: FAILED. 3 passed; 1 failed"),
-            ("pytest", "4 passed in 0.12s", "1 failed, 3 passed in 0.12s"),
-        ] {
-            assert_eq!((end(cmd, passed), end(cmd, failed), end(cmd, "compiling ...")), (Some(true), Some(false), None), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn a_missing_tool_or_a_stopped_command_is_no_result() {
-        for (exit, out) in [(127, "zsh: command not found: pytest"), (1, "/usr/bin/python3: No module named pytest"), (1, "npm error Missing script: \"test\""), (2, "make: *** No rule to make target `test'.  Stop.")] {
-            assert!(never_started(Some(exit), out), "{out}");
-        }
-        assert!(!never_started(Some(1), "ModuleNotFoundError: No module named 'acme'"));
-        let mut turn = Turn::default();
-        push_checks(&mut turn, 1, "cargo test", Some(143), "Command timed out after 2m 0.0s", "", &OversightConfig::default());
-        assert!(turn.checks.is_empty() && turn.unknown.len() == 1);
-    }
-
-    #[test]
-    fn only_a_runners_own_failure_summary_overrides_its_exit() {
-        let test_hit = |cmd: &str| classify_checks_in_cmd(cmd).into_iter().find(|h| h.kind == "test").unwrap();
-        let mypy_then_pytest = "Found 2 errors in 1 file (checked 3 source files)\n5 passed in 0.12s";
-        assert_eq!(check_outcome(&test_hit("mypy src; pytest -q"), Some(0), mypy_then_pytest), Some(false));
-        let jest = " PASS  src/v.test.ts\n  ✓ reports 2 errors for a row (1 ms)\n\nTests:       2 passed, 2 total";
-        assert_eq!(check_outcome(&test_hit("npm test"), Some(0), jest), Some(false));
-        let lint_then_test = "error: could not compile `demo` (lib) due to 1 previous error\ntest result: ok. 4 passed; 0 failed";
-        let cmd = "cargo clippy -- -D warnings 2>&1 | tail -3; cargo test --release 2>&1 | tail -3";
-        assert_eq!(check_outcome(&test_hit(cmd), Some(0), lint_then_test), Some(false));
-        let no_fail_fast = "test result: ok. 1 passed; 0 failed\n\nerror: 1 target failed:\n    `--lib`";
-        assert_eq!(check_outcome(&test_hit("cargo test --no-fail-fast 2>&1 | tail -5"), Some(0), no_fail_fast), Some(true));
-        assert_eq!(check_outcome(&test_hit("pytest -q"), Some(0), "1 failed, 4 passed in 0.30s"), Some(true));
-    }
-
-    #[test]
     fn codex_cell_ids_with_colons_and_status_lines() {
         let js = "const r = await tools.exec_command({cmd: \"cargo test\"});\nconsole.log(JSON.stringify(r));";
         let mut rows = codex_start();
@@ -4138,6 +4166,29 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_codex_or_opencode_refused_did_nothing() {
+        let cmd = "cat /w/b.rs | tee src/b.rs && cargo test && git commit -am 'Fix the cap'";
+        let ok = "test result: ok. 4 passed; 0 failed";
+        let of = |t: &SessionTrace| (t.turns[0].checks.len(), t.turns[0].unknown.len(), t.turns[0].edits.len(), t.turns[0].commits.len());
+        let codex = |out: &str| {
+            let mut rows = codex_start();
+            rows.extend([
+                codex_call("function_call", "shell_command", "c1", serde_json::json!({"command": cmd}).to_string()),
+                codex_output("function_call_output", "c1", out),
+            ]);
+            of(&parse_rows("rollout-hb-refused", &rows))
+        };
+        assert_eq!(codex("exec command rejected by user"), (0, 0, 0, 0));
+        assert_eq!(codex(&format!("Exit code: 0\nWall time: 1 seconds\nOutput:\n{ok}")), (1, 0, 1, 1));
+        let opencode = |state: Value| opencode_session(serde_json::json!({"content": [{"type": "tool", "name": "bash", "state": state}]})).map(|t| of(&t));
+        let refused = serde_json::json!({"status": "error", "input": {"command": cmd}, "error": "The user rejected permission to use this specific tool call.", "metadata": {}});
+        let ran = serde_json::json!({"status": "completed", "input": {"command": cmd}, "metadata": {"exit": 0}, "content": ok});
+        if let Some(counts) = opencode(refused) {
+            assert_eq!((counts, opencode(ran)), ((0, 0, 0, 0), Some((1, 0, 1, 1))));
+        }
+    }
+
+    #[test]
     fn opencode_runs_cut_short_have_no_result() {
         let asst = serde_json::json!({"content": [
             {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "cargo test"},
@@ -4169,24 +4220,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn configured_custom_runners_follow_exit_reliability() {
-        let cfg = OversightConfig::parse(
-            "[oversight]\ntest_runners = [\"scripts/verify_all.sh\", \"make check\"]\n",
-        );
-        let hits = classify_checks_in_cmd_with_custom("sh scripts/verify_all.sh", &cfg.custom_runners);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].runner, "configured");
-        assert_eq!(hits[0].kind, "test");
-        assert!(hits[0].exit_reliable);
-        assert_eq!(check_outcome(&hits[0], Some(0), "done"), Some(false));
-        assert_eq!(check_outcome(&hits[0], Some(1), "boom"), Some(true));
-
-        let piped = classify_checks_in_cmd_with_custom("make check | tail -5", &cfg.custom_runners);
-        assert_eq!(piped.len(), 1);
-        assert!(!piped[0].exit_reliable);
-        assert_eq!(check_outcome(&piped[0], Some(0), "ok"), None);
-    }
 }
 
 /// Synthetic OpenCode databases for the reader and the ledger: one session stored in each layout OpenCode has
@@ -4613,8 +4646,7 @@ mod evidence_tests {
                 (2, "check", "pytest -q".into(), false)
             ]
         );
-        // The same with cargo, whose runs cannot be told apart in the output: the last run's own exit status
-        // decides it, and the earlier run keeps the failure the output shows.
+        // The same with cargo, where the last run ends with its own exit status.
         let t = turn_of(
             "cargo test; sed -i 's/1/0/' src/lib.rs; cargo test",
             0,
@@ -4630,9 +4662,9 @@ mod evidence_tests {
         );
         // The next call comes after the whole command.
         assert_eq!(t.turns[0].tool_calls, 2);
-        // When the last run's status is not its own, nothing passes.
+        // When nobody can tell which run printed what, nothing passes.
         let t = turn_of(
-            "cargo test; sed -i 's/1/0/' src/lib.rs; cargo test 2>&1 | tail -3",
+            "cargo test; sed -i 's/1/0/' src/lib.rs; cargo test 2>&1 | head -1",
             0,
             "test result: FAILED. 3 passed; 1 failed\ntest result: ok. 4 passed; 0 failed",
         );
