@@ -267,7 +267,7 @@ holdback 读取 Claude Code、Codex 和 OpenCode 存在本机的会话，和 Git
 | Codex，且版本支持 `codex queue` | 进入会话的队列 |
 | OpenCode、已关闭的会话，或没装插件的会话 | 按钮会把文字复制下来 |
 
-`holdback init --harness claude` 安装插件并打开钩子模式。只装插件，用 [Claude Code](#claude-code) 一节里的两条 `/plugin` 命令。之前已经打开的会话需要重启。
+`holdback init --harness claude` 安装插件并打开钩子模式。只装插件，用 [Claude Code](#claude-code) 一节里的两条 `/plugin` 命令。1.1.0 之前的插件不能传话，用 `claude plugin marketplace update holdback && claude plugin update holdback@holdback` 更新。之前已经打开的会话需要重启。
 
 - **按了才送。** holdback 不会自己发话，不会替你接受建议、批准权限或回答 agent 的提问。
 - **看到什么就送什么。** 在你的话前面，Claude 还会读到一行英文，说明这条消息是用户从 holdback 工作台发来的，并附上一个代码。插件在会话开始时已经把这个代码告诉了它，所以它能分清哪些话是你说的。

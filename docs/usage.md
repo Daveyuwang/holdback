@@ -351,7 +351,7 @@ The box at the bottom holds a request for everything yellow, in the language of 
 | Codex, when its version has `codex queue` | They join the session's queue |
 | OpenCode, a closed session, or one without the plugin | The button copies them |
 
-`holdback init --harness claude` adds the plugin and turns on hook mode. To add the plugin alone, use the two `/plugin` commands under [Claude Code](#claude-code). A session that was open before needs a restart.
+`holdback init --harness claude` adds the plugin and turns on hook mode. To add the plugin alone, use the two `/plugin` commands under [Claude Code](#claude-code). A plugin older than 1.1.0 cannot carry messages. Update it with `claude plugin marketplace update holdback && claude plugin update holdback@holdback`. A session that was open before needs a restart.
 
 - **Only when you press.** holdback does not send, accept a suggestion, approve a permission or answer the agent's questions on its own.
 - **Only what you see.** Before your words, Claude reads one more line: "The user sent this message from the holdback workbench, code", with a code that the plugin gave it when the session began. This is how the agent tells your message from other text.

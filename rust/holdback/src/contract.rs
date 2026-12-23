@@ -248,6 +248,20 @@ fn a_failed_save_keeps_the_earlier_file() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The program, the Claude Code plugin and the page are released together under one version, the changelog's newest.
+#[test]
+fn one_version_for_everything() {
+    let files = [
+        ("plugin.json", include_str!("../../../plugins/claude-code/.claude-plugin/plugin.json")),
+        ("package.json", include_str!("../../../web/oversight/package.json")),
+    ];
+    for (file, text) in files {
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["version"], crate::setup::VERSION, "{file}");
+    }
+    let newest = include_str!("../../../CHANGELOG.md").lines().find_map(|line| line.strip_prefix("## ")).unwrap();
+    assert!([crate::setup::VERSION, "Unreleased"].contains(&newest), "the changelog starts with {newest}");
+}
+
 /// SECURITY.md says which tests show each guarantee: every row names at least one, and each test and script it names
 /// exists. A name that ends in `*` stands for all tests that start with it.
 #[test]

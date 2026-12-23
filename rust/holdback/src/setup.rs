@@ -13,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The oldest Claude Code plugin whose hooks this binary answers.
 const MIN_PLUGIN: &str = "0.3.0";
+/// The oldest plugin that carries messages from the workbench to a session.
+const MESSAGE_PLUGIN: &str = "1.1.0";
+const UPDATE_PLUGIN: &str = "claude plugin marketplace update holdback && claude plugin update holdback@holdback";
 /// Where Claude Code finds the plugin. HOLDBACK_MARKETPLACE overrides it, for a local checkout.
 const MARKETPLACE: &str = "Daveyuwang/holdback";
 
@@ -1578,7 +1581,7 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                         "harness claude",
                         Some(false),
                         format!("the Claude Code plugin is {}, older than {MIN_PLUGIN}", p["version"]),
-                        "claude plugin marketplace update holdback && claude plugin update holdback@holdback",
+                        UPDATE_PLUGIN,
                     ),
                     Some(p) => {
                         let ver = p["version"].as_str().unwrap_or("?");
@@ -1603,7 +1606,11 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                                 (true, false) => "hook mode (desktop and terminal; `holdback run claude` uses proxy mode)",
                                 _ => "proxy mode (terminal only; desktop app needs HOLDBACK_HOOKS=1)",
                             };
-                            Check::new("harness claude", Some(true), format!("plugin {ver} ({scope} scope), {mode}"), "")
+                            let mut detail = format!("plugin {ver} ({scope} scope), {mode}");
+                            if older(ver, MESSAGE_PLUGIN) {
+                                detail += &format!(". The workbench sends messages through plugin {MESSAGE_PLUGIN} or later: {UPDATE_PLUGIN}");
+                            }
+                            Check::new("harness claude", Some(true), detail, "")
                         }
                     }
                 };
@@ -3187,7 +3194,8 @@ mod tests {
         assert_eq!(spoken(&["codex", "opencode", "dsh"], "or"), "codex, opencode or dsh");
     }
 
-    /// HOLDBACK_HOOKS=1 counts as hook mode only when the plugin that reads it is enabled here.
+    /// HOLDBACK_HOOKS=1 counts as hook mode only when the plugin that reads it is enabled here. An old plugin still
+    /// protects, and doctor says how to update it for the workbench.
     #[cfg(unix)]
     #[test]
     fn hook_mode_needs_the_plugin() {
@@ -3196,13 +3204,16 @@ mod tests {
         std::fs::create_dir_all(&env.claude_dir).unwrap();
         let bin = root.join("claude");
         let settings = serde_json::Map::from_iter([("HOLDBACK_HOOKS".to_string(), json!("1"))]);
-        for (listed, hooked) in [("[]", false), (r#"[{"id":"holdback@holdback","enabled":true,"scope":"user","version":"9.0.0"}]"#, true)] {
+        let plugin = |version: &str| format!(r#"[{{"id":"holdback@holdback","enabled":true,"scope":"user","version":"{version}"}}]"#);
+        for (listed, hooked, old) in [("[]".into(), false, false), (plugin("0.4.4"), true, true), (plugin("9.0.0"), true, false)] {
             std::fs::write(&bin, format!("#!/bin/sh\necho '{listed}'\n")).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             env.claude_bin = Some(bin.clone());
             let (checks, clients) = inspect_harnesses(&env, 18787, &settings);
             assert_eq!(clients.hooked == ["claude"], hooked, "{listed}: {clients:?}");
-            assert_eq!(checks.iter().find(|c| c.name == "harness claude").unwrap().ok, Some(hooked), "{listed}");
+            let check = checks.iter().find(|c| c.name == "harness claude").unwrap();
+            assert_eq!(check.ok, Some(hooked), "{listed}");
+            assert_eq!(check.detail.contains(UPDATE_PLUGIN), old, "{}", check.detail);
         }
         std::fs::remove_dir_all(root).ok();
     }

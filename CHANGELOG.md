@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
+
+holdback now opens with what your coding agent left open and sends it back to the agent. The proxy and its
+placeholders work as before, and the [1.x stability commitments](docs/usage.md#stability-in-1x) still hold. Update
+the Claude Code plugin together with the program. From now on both have the same version number. The install script
+restarts a background proxy. After a Homebrew upgrade, `holdback doctor` tells you whether to restart it yourself.
 
 - **A new workbench.** `holdback` with nothing after it opens the sessions of a repository. The page shows what the
   agent said above a picture of what it ran and changed. Yellow marks what is still open, such as a failed test that
@@ -10,7 +15,7 @@
 - **Send the rest back.** The page writes a request for everything open, and Enter hands it to the same Claude Code or
   Codex session. An idle Claude Code agent starts at once. A working one reads it after its current step and can be
   stopped from the page. Tab adds the next step that the agent suggested. For other sessions the page copies the text.
-  Claude Code needs the plugin that comes with this release. [Send the rest back](docs/usage.md#send-the-rest-back)
+  Claude Code needs plugin 1.1.0. [Send the rest back](docs/usage.md#send-the-rest-back)
 - **Boards for long tasks.** A long session opens as a board with a row for each step of the agent's plan, the number
   of tests over time and a mark where you last looked. `holdback board --track` follows a number that a command
   prints. [Follow a long task](docs/usage.md#follow-a-long-task)
@@ -70,6 +75,10 @@ failed save. Session review remains a preview.
   now separate full, partial and missed replacements. On the public CredData sample, the default configuration
   fully covered 641 of 998 labeled credentials, partly covered 65 and missed 292. A human usability study is
   still pending.
+
+## Before 1.0.0
+
+These versions were previews. Their tags and downloads were removed when 1.1.0 came out.
 
 ## 0.7.0
 
