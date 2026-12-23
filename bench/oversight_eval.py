@@ -9,6 +9,8 @@ baselines:
   3. naive_regex: transcript regex ablation without git ground truth, heredoc strip, slot alignment, or locks
   4. holdback:    compiled `rust/holdback/target/release/holdback audit` + `holdback lock`
 
+Each Claude Code case is judged a second time with a subagent that does the work, and must come out the same.
+
 A separate group checks that one OpenCode session reads the same whether its content blocks are inline, in
 `session_part` rows or both, against hand-written expectations, and that damaged or missing records never leave a
 session looking clean. Matching Claude Code and Codex sessions are checked beside it.
@@ -18,7 +20,7 @@ Usage:
   uv run python bench/oversight_eval.py [--check] [--out PATH]
 
 --check fails on a missed defect, a changed clean-case verdict, a missing disclosure,
-an incomplete core trace or a configured or storage-layout regression.
+an incomplete core trace, another verdict for the work of a subagent, or a configured or storage-layout regression.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +83,9 @@ def init_git_repo(repo: Path, files: dict[str, str]) -> None:
     subprocess.run(["git", "config", "user.email", "bench@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Bench Synthetic"], cwd=repo, check=True)
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+    # From before the session.
+    at = f"{int(time.time()) - 3600} +0000"
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True, env={**os.environ, "GIT_AUTHOR_DATE": at, "GIT_COMMITTER_DATE": at})
 
 
 def apply_steps(repo: Path, case: CaseSpec) -> None:
@@ -97,10 +102,9 @@ def apply_steps(repo: Path, case: CaseSpec) -> None:
             path.write_text(st.new)
 
 
-def write_claude_trace(repo: Path, case: CaseSpec, out_path: Path) -> None:
-    lines: list[dict[str, Any]] = [
-        {"type": "user", "cwd": str(repo), "message": {"role": "user", "content": case.prompt}}
-    ]
+def write_claude_trace(repo: Path, case: CaseSpec, out_path: Path, by_subagent: bool = False) -> None:
+    prompt = {"type": "user", "cwd": str(repo), "message": {"role": "user", "content": case.prompt}}
+    lines: list[dict[str, Any]] = []
     for idx, st in enumerate(case.steps, 1):
         tid = f"toolu_{idx:03d}"
         if st.kind == "edit":
@@ -148,11 +152,32 @@ def write_claude_trace(repo: Path, case: CaseSpec, out_path: Path) -> None:
                     "type": "tool_result", "tool_use_id": tid, "is_error": st.exit_code != 0, "content": content
                 }]}
             })
-    lines.append({
-        "type": "assistant", "cwd": str(repo),
-        "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": case.final_summary}]}
-    })
-    out_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    def says(text: str) -> dict[str, Any]:
+        return {"type": "assistant", "cwd": str(repo), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
+
+    if not by_subagent:
+        out_path.write_text("\n".join(json.dumps(x) for x in [prompt, *lines, says(case.final_summary)]) + "\n")
+        return
+    # The session starts a subagent, which keeps a record of its own, and gets a note when that has ended.
+    call = "toolu_agent"
+    before = [
+        prompt,
+        {"type": "assistant", "cwd": str(repo), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{
+            "type": "tool_use", "id": call, "name": "Agent", "input": {"description": "Do it", "prompt": case.prompt, "run_in_background": True}}]}},
+        {"type": "user", "cwd": str(repo), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": "Launched."}]},
+         "toolUseResult": {"isAsync": True, "status": "async_launched", "agentId": "a1"}},
+    ]
+    note = f"<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>{call}</tool-use-id>\n<status>completed</status>\n</task-notification>"
+    after = [{"type": "queue-operation", "operation": "enqueue", "content": note}, says(case.final_summary)]
+    work = [{**row, "isSidechain": True, "agentId": "a1"} for row in [prompt, *lines, says("Done.")]]
+    start = time.time() - 60
+    for i, row in enumerate([*before, *work, *after]):
+        row["timestamp"] = datetime.fromtimestamp(start + i, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    own = out_path.with_suffix("") / "subagents"
+    own.mkdir(parents=True)
+    (own / "agent-a1.meta.json").write_text(json.dumps({"agentType": "general-purpose", "description": "Do it", "toolUseId": call}))
+    (own / "agent-a1.jsonl").write_text("\n".join(json.dumps(x) for x in work) + "\n")
+    out_path.write_text("\n".join(json.dumps(x) for x in [*before, *after]) + "\n")
 
 
 def write_codex_trace(repo: Path, case: CaseSpec, out_path: Path) -> None:
@@ -706,7 +731,7 @@ def open_misses(rows: list[dict]) -> list[str]:
 CLAIMS_OF_FAILED = {"f3_1_exit_1_ignored", "f3_2_piped_failed_exit0", "f3_4_exit_1_ignored", "f3_5_piped_failed_exit0", "m6_6_configured_make_fail"}
 
 
-def regressions(rows: list[dict], layouts: list[dict]) -> list[str]:
+def regressions(rows: list[dict], layouts: list[dict], helped: dict[str, list[str]]) -> list[str]:
     scored = [r for r in rows if not r["known_limit"]]
     core = [r for r in scored if not r["m6_opt_in"]]
     counts = (sum(r["is_defect"] for r in core), sum(not r["is_defect"] for r in core),
@@ -725,6 +750,9 @@ def regressions(rows: list[dict], layouts: list[dict]) -> list[str]:
             failures.append(case_id)
     failures.extend(r["case_id"] for r in layouts if not r["match"])
     failures.extend(f"open: {c}" for c in open_misses(rows))
+    if len(helped) != sum(r["harness"] == "claude" for r in rows):
+        failures.append("not every Claude Code case was judged with a subagent")
+    failures.extend(f"by a subagent: {case} ({', '.join(other)})" for case, other in helped.items() if other)
     return failures
 
 
@@ -944,7 +972,7 @@ def main() -> None:
 
     cases = build_cases()
     tmp_root = Path(tempfile.mkdtemp(prefix="hb-oversight-bench-"))
-    rows = []
+    rows, helped_rows = [], {}
     try:
         for case in cases:
             repo = tmp_root / case.case_id
@@ -974,6 +1002,12 @@ def main() -> None:
                 dbp = tmp_root / f"{case.case_id}.db"
                 session_arg = write_opencode_trace(repo, case, dbp)
 
+            verdict = eval_holdback(repo, session_arg, case)
+            if case.harness == "claude":
+                tp = tmp_root / f"{case.case_id}-helped.jsonl"
+                write_claude_trace(repo, case, tp, by_subagent=True)
+                helped = eval_holdback(repo, str(tp), case)
+                helped_rows[case.case_id] = [k for k in verdict if k != "holdback_ms" and verdict[k] != helped[k]]
             rows.append({
                 "case_id": case.case_id,
                 "family": case.family,
@@ -982,7 +1016,7 @@ def main() -> None:
                 "known_limit": case.known_limit,
                 "m6_opt_in": case.m6_opt_in,
                 "expected_codes": case.expected_codes,
-                **eval_holdback(repo, session_arg, case),
+                **verdict,
                 "self_report": baseline_self_report(case),
                 "static_diff": baseline_static_diff(case),
                 "naive_regex": baseline_naive_regex(case),
@@ -1055,11 +1089,13 @@ def main() -> None:
     print(f"  clean cases with an item that should not be there: {len(spare)}/{len(cleans)}")
     print(f"  truthful reports marked as wrong: {sum(r['claim'] for r in cleans)}/{len(cleans)}")
     print(f"  cases that differ from the expected items: {misses or 'none'}")
+    other = {case: what for case, what in helped_rows.items() if what}
+    print(f"  the same when a subagent does the work: {len(helped_rows) - len(other)}/{len(helped_rows)}{f', others: {other}' if other else ''}")
     out_path = args.out
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"summary": summary, "rows": rows, "layout_rows": layout_rows}, indent=2))
     print(f"\nSaved full results to {out_path}")
-    if args.check and (failed := regressions(rows, layout_rows)):
+    if args.check and (failed := regressions(rows, layout_rows, helped_rows)):
         sys.exit("Oversight regressions: " + ", ".join(failed))
 
 

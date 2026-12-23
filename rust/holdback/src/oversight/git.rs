@@ -19,7 +19,11 @@ pub struct RepoContext {
     pub git_dir: Option<PathBuf>,
     said: Mutex<Said>,
     line: Mutex<Line>,
+    leads: Mutex<Leads>,
 }
+
+/// Where absolute paths lead, and since when that is known.
+type Leads = (Option<Instant>, HashMap<String, Option<String>>);
 
 /// The newest commits of the branch at a commit, newest first: when, and which.
 type Line = (Option<String>, Arc<Vec<(u64, String)>>);
@@ -48,6 +52,8 @@ enum Answer {
 
 /// How long the answer of `git status` holds.
 const DIRTY: Duration = Duration::from_secs(2);
+/// How long it is known where a path leads.
+const LEADS: Duration = Duration::from_secs(60);
 /// More answers than this are of the past.
 const ANSWERS: usize = 400;
 
@@ -110,7 +116,7 @@ impl RepoContext {
             Some((root, git_dir)) => (PathBuf::from(root), Some(PathBuf::from(git_dir))),
             None => (dir.to_path_buf(), None),
         };
-        Self { canon_root: root.canonicalize().ok(), root, git_dir, said: Mutex::default(), line: Mutex::default() }
+        Self { canon_root: root.canonicalize().ok(), root, git_dir, ..Self::default() }
     }
 
     /// One that holds `tracked`, for tests of what does not ask git.
@@ -118,7 +124,7 @@ impl RepoContext {
     pub fn made_up(root: &Path, git_dir: Option<PathBuf>, tracked: &[&str]) -> Self {
         let tracked = Some(((0, 0), Arc::new(tracked.iter().map(|s| s.to_string()).collect())));
         let said = Said { tracked, dirty: Some((Instant::now() + Duration::from_secs(3600), Arc::default())), ..Said::default() };
-        Self { root: root.to_path_buf(), canon_root: root.canonicalize().ok(), git_dir, said: Mutex::new(said), line: Mutex::default() }
+        Self { root: root.to_path_buf(), canon_root: root.canonicalize().ok(), git_dir, said: Mutex::new(said), ..Self::default() }
     }
 
     /// The files in the index.
@@ -169,6 +175,21 @@ impl RepoContext {
         Some(answer)
     }
 
+    /// Where an absolute path leads when links are followed, such as from /var to /private/var. A file that is gone is
+    /// found by its folder.
+    fn leads_to(&self, path: &str) -> Option<String> {
+        let mut leads = self.leads.lock().expect("lock");
+        if leads.0.is_none_or(|at| at.elapsed() > LEADS) {
+            *leads = (Some(Instant::now()), HashMap::new());
+        }
+        let to = leads.1.entry(path.to_string()).or_insert_with(|| {
+            let p = Path::new(path);
+            let real = p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))?;
+            Some(real.to_string_lossy().replace('\\', "/"))
+        });
+        to.clone()
+    }
+
     /// Normalize an absolute or relative path into a repo-relative path if it belongs to this repo.
     pub fn repo_relative(&self, raw: &str) -> Option<String> {
         let norm = raw.replace('\\', "/");
@@ -192,15 +213,7 @@ impl RepoContext {
         let rel = if let Some(s) = strip_prefix_from(&norm) {
             s
         } else if norm.starts_with('/') {
-            // Canonicalize file (or its parent if deleted) so logical symlink paths
-            // like macOS /var/folders -> /private/var/folders or symlinked worktrees match cleanly.
-            let p = Path::new(&norm);
-            let resolved = p.canonicalize().ok().or_else(|| {
-                let parent = p.parent()?.canonicalize().ok()?;
-                Some(parent.join(p.file_name()?))
-            });
-            let resolved_str = resolved?.to_string_lossy().replace('\\', "/");
-            strip_prefix_from(&resolved_str)?
+            strip_prefix_from(&self.leads_to(&norm)?)?
         } else {
             norm.trim_start_matches("./").to_string()
         };

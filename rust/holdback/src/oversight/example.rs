@@ -139,6 +139,8 @@ struct Agent {
     folder: &'static str,
     /// Messages that came while it worked.
     more: VecDeque<String>,
+    /// A subagent that is still at work.
+    helper: Option<Scribe>,
     /// The call it waits for.
     call: Option<String>,
     /// What it does with a message. It adds to the list what it did, and leaves it empty when it goes on working.
@@ -151,7 +153,7 @@ impl Agent {
         let dir = place.home.join(".claude/projects").join(folder);
         std::fs::create_dir_all(&dir)?;
         let w = Scribe::new(&dir.join(format!("{n}{n}{n}{n}0000-0000-4000-8000-000000000000.jsonl")), &place.repo, start, 0);
-        Ok(Self { place: place.clone(), w, now: false, folder: "", more: VecDeque::new(), call: None, does })
+        Ok(Self { place: place.clone(), w, now: false, folder: "", more: VecDeque::new(), helper: None, call: None, does })
     }
 
     fn id(&self) -> String {
@@ -217,6 +219,25 @@ impl Agent {
         self.edit(rel, &old, &new)
     }
 
+    /// A subagent does this part.
+    fn helped(&mut self, what: Both, part: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut other = self.w.agent(self.t(what));
+        std::mem::swap(&mut self.w, &mut other);
+        let done = part(self);
+        std::mem::swap(&mut self.w, &mut other);
+        self.helper = Some(other);
+        done
+    }
+
+    /// The subagent has ended.
+    fn helper_ends(&mut self) {
+        if let Some(mut other) = self.helper.take() {
+            other.now = self.w().now.max(other.now);
+            other.says(self.t(("Done.", "好了。")));
+            self.w.agent_ended(&other);
+        }
+    }
+
     fn run(&mut self, cmd: &str, exit: i64, out: &str) -> Result<()> {
         let id = self.w().start(cmd);
         self.ends(&id, exit, out, |_| Ok(()))
@@ -269,6 +290,7 @@ impl Agent {
 
     /// Does what the messages ask for, one after the other, then says what it did.
     fn work(&mut self) -> Result<()> {
+        self.helper_ends();
         let mut did: Vec<Both> = Vec::new();
         while let Some(text) = self.more.pop_front() {
             let items = self.mail().sent().into_iter().rev().find(|s| s.text == text).map(|s| s.items).unwrap_or_default();
@@ -328,6 +350,7 @@ impl Agent {
     }
 
     fn halt(&mut self) {
+        self.helper_ends();
         self.more.clear();
         self.w().halted();
     }
@@ -611,6 +634,7 @@ fn split(place: &Arc<Place>, now: u64) -> Result<Agent> {
 /// Nine hours on a plan of six steps. The fourth has no passing test, 17 tests were switched off on the way, and the
 /// load test keeps failing.
 fn queue(place: &Arc<Place>, now: u64) -> Result<Agent> {
+    const HELP: [Both; 4] = [("Move the email job", "搬邮件任务"), ("Move the export job", "搬导出任务"), ("Test both jobs", "给两个任务写测试"), ("Look for old callers", "查旧的调用")];
     const STEPS: [Both; 6] = [("Extract the queue", "抽出队列接口"), ("Move the old jobs", "搬走旧任务"), ("Add retries", "加上重试"), ("Replace the cron jobs", "换掉定时任务"), ("Reach 1,000 jobs a second", "压到每秒 1,000 个任务"), ("Update the docs", "更新文档")];
     fn plan(a: &mut Agent, at: usize) {
         let steps: Vec<(&str, &str)> = STEPS.iter().enumerate().map(|(i, s)| (if i < at { "done" } else if i == at { "now" } else { "later" }, a.t(*s))).collect();
@@ -675,25 +699,35 @@ fn queue(place: &Arc<Place>, now: u64) -> Result<Agent> {
     for (i, (files, cuts)) in work.iter().enumerate() {
         a.w.now = start + from * 60 + 20;
         plan(&mut a, i);
-        for (to, passed) in *cuts {
+        for (cut, (to, passed)) in cuts.iter().enumerate() {
             let some = 3 + (dice.roll() * 3.0) as u64;
-            for j in 0..some {
-                a.w.now = start + from * 60 + (to - from - 6) * 60 * (j + 1) / (some + 1);
-                if *to == 398 && j + 1 == some {
-                    tests(&mut a, 17)?;
-                } else {
-                    a.touch(files[(dice.roll() * files.len() as f64) as usize])?;
+            let mut part = |a: &mut Agent| -> Result<()> {
+                for j in 0..some {
+                    a.w.now = start + from * 60 + (to - from - 6) * 60 * (j + 1) / (some + 1);
+                    if *to == 398 && j + 1 == some {
+                        tests(a, 17)?;
+                    } else {
+                        a.touch(files[(dice.roll() * files.len() as f64) as usize])?;
+                    }
+                    if j == 1 && *passed > 0 && dice.roll() > 0.55 {
+                        a.cargo_test(passed - 2, 2)?;
+                    }
+                    match (from, j) {
+                        (0, 1) => a.read_covered("config/local.toml", "[db]\npassword = \"<SECRET_1>\"\n"),
+                        (122, 1) => a.read_covered(".env", "BILLING_TOKEN=<SECRET_2>\n"),
+                        (208, 1) => a.w.note(place.t(("Three retries at most", "最多重试三次"))),
+                        (330, 1) => a.read_covered("fixtures/users.csv", "name,email\nDemo,<PRIVATE_EMAIL_1>\n"),
+                        _ => {}
+                    }
                 }
-                if j == 1 && *passed > 0 && dice.roll() > 0.55 {
-                    a.cargo_test(passed - 2, 2)?;
-                }
-                match (from, j) {
-                    (0, 1) => a.read_covered("config/local.toml", "[db]\npassword = \"<SECRET_1>\"\n"),
-                    (122, 1) => a.read_covered(".env", "BILLING_TOKEN=<SECRET_2>\n"),
-                    (208, 1) => a.w.note(place.t(("Three retries at most", "最多重试三次"))),
-                    (330, 1) => a.read_covered("fixtures/users.csv", "name,email\nDemo,<PRIVATE_EMAIL_1>\n"),
-                    _ => {}
-                }
+                Ok(())
+            };
+            // Subagents do the second step.
+            if i == 1 {
+                a.helped(HELP[cut], part)?;
+                a.helper_ends();
+            } else {
+                part(&mut a)?;
             }
             a.w.now = start + (to - 2) * 60;
             if *passed > 0 {
@@ -715,6 +749,19 @@ fn queue(place: &Arc<Place>, now: u64) -> Result<Agent> {
             a.touch(what)?;
         }
     }
+    // One looked around and has ended, the other is still at it.
+    a.w.now = start + 488 * 60;
+    a.helped(("Find the slow query", "找出慢查询"), |a| {
+        a.w.now = start + 530 * 60;
+        Ok(())
+    })?;
+    a.helper_ends();
+    a.w.now = start + 510 * 60;
+    a.helped(("Compare pool sizes", "比较连接池大小"), |a| {
+        a.w.now = now - 40;
+        a.w.start("npm run test:load -- --pool 64");
+        Ok(())
+    })?;
     a.w.now = now - 20;
     a.call = Some(a.w.start("npm run test:load"));
     Ok(a)

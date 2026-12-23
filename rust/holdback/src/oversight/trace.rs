@@ -5,13 +5,15 @@ use crate::oversight::config::OversightConfig;
 use crate::oversight::git::{Stamp, stamp};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
+use memchr::memmem;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,24 @@ pub struct Marks {
     pub kept: Vec<(usize, String, String)>,
     /// The command the agent has started and not finished.
     pub busy: Option<String>,
+    /// The subagents, in the order they began. What they changed and checked is among the turns.
+    pub agents: Vec<Subagent>,
+}
+
+/// A subagent as the picture draws it.
+#[derive(Debug, Clone, Default)]
+pub struct Subagent {
+    /// What it was started for, in the words of the agent that started it.
+    pub what: String,
+    /// The last step before it began, and the last before it ended.
+    pub from: usize,
+    pub to: usize,
+    pub began: u64,
+    pub ended: u64,
+    /// Nothing says that it has ended.
+    pub unfinished: bool,
+    /// It waits for a command.
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -233,7 +253,7 @@ static RECORD: Fields = Fields(&[
     ("content", None),
     ("attachment", None),
     ("message", Some(&Fields(&[("content", Some(&BLOCK)), ("stop_reason", None)]))),
-    ("toolUseResult", Some(&Fields(&[("backgroundTaskId", None)]))),
+    ("toolUseResult", Some(&Fields(&[("backgroundTaskId", None), ("status", None), ("runId", None)]))),
     ("payload", Some(&PAYLOAD)),
 ]);
 /// What Claude Code says or a tool answers. An answer holds blocks as well.
@@ -351,11 +371,77 @@ impl Visitor<'_> for Field {
 /// A transcript is read in pieces of about this many bytes.
 const BATCH: u64 = 1 << 18;
 
+/// The calls of a subagent that change or check something, or start another one.
+const WORK: [&str; 7] = ["Edit", "Write", "MultiEdit", "Bash", "Agent", "Task", "Workflow"];
+
+/// Finds the lines that matter in a subagent's record: its calls, and the results of `WORK`. An agent reads far more
+/// than it does, so these are a small part of the record, and only they are read as JSON.
+#[derive(Debug, Clone, Default)]
+struct Sieve {
+    /// Hook mode covers the session, so any result may show what it kept.
+    all: bool,
+    /// The agent works in a folder of its own, so nothing that it does matters here.
+    none: bool,
+    /// The calls whose results matter.
+    calls: HashSet<String>,
+    /// The first line has been seen.
+    begun: bool,
+}
+
+impl Sieve {
+    fn wants(&self, line: &[u8]) -> bool {
+        static TOOL: LazyLock<memmem::Finder> = LazyLock::new(|| memmem::Finder::new(b"\"tool_use"));
+        static NOTE: LazyLock<memmem::Finder> = LazyLock::new(|| memmem::Finder::new(b"<task-notification>"));
+        if self.none {
+            return false;
+        }
+        if !(line.starts_with(b"{") && line.ends_with(b"}")) {
+            // A broken line has to be counted.
+            return true;
+        }
+        let mut tool = false;
+        for at in TOOL.find_iter(line) {
+            tool = true;
+            // `"tool_use"` is a call, `"tool_use_id":"…"` the result of one.
+            let rest = &line[at + 9..];
+            let id = rest.strip_prefix(b"_id\"").and_then(|r| r.trim_ascii_start().strip_prefix(b":")).and_then(|r| r.trim_ascii_start().strip_prefix(b"\""));
+            let wanted = match id {
+                Some(id) => self.all || id.split(|b| *b == b'"').next().and_then(|id| std::str::from_utf8(id).ok()).is_some_and(|id| self.calls.contains(id)),
+                None => rest.starts_with(b"\""),
+            };
+            if wanted {
+                return true;
+            }
+        }
+        !tool && NOTE.find(line).is_some()
+    }
+
+    /// Notes the calls in a record.
+    fn note(&mut self, record: &Value) {
+        for b in record.get("message").and_then(|m| m.get("content")).and_then(Value::as_array).into_iter().flatten() {
+            if let (Some(id), Some(name)) = (b.get("id").and_then(Value::as_str), b.get("name").and_then(Value::as_str))
+                && WORK.contains(&name)
+            {
+                self.calls.insert(id.to_string());
+            }
+        }
+    }
+}
+
+/// When a line was written, in milliseconds since 1970.
+fn written(line: &[u8]) -> Option<u64> {
+    static TIME: Fields = Fields(&[("timestamp", None)]);
+    TIME.read(line).ok()?.get("timestamp").and_then(Value::as_str).and_then(epoch_ms)
+}
+
 /// The records of a transcript from where its reader stands, a batch at a time.
 struct Batches {
     reader: BufReader<File>,
     line: Vec<u8>,
     over: bool,
+    /// For a subagent's record, with the line before.
+    sieve: Option<Sieve>,
+    before: Vec<u8>,
 }
 
 /// Some records, `null` for one that is not JSON, and how far they go.
@@ -366,6 +452,16 @@ struct Batch {
     tail: Vec<u8>,
     malformed: usize,
     failed: bool,
+    /// When the first and the last line of a subagent's record were written, and whether the last one ends its turn.
+    first: Option<u64>,
+    last: Option<u64>,
+    done: bool,
+}
+
+impl Batches {
+    fn new(file: File, sieve: Option<Sieve>) -> Self {
+        Self { reader: BufReader::with_capacity(1 << 18, file), line: Vec::new(), over: false, sieve, before: Vec::new() }
+    }
 }
 
 impl Iterator for Batches {
@@ -380,11 +476,24 @@ impl Iterator for Batches {
                 break;
             };
             self.over = n == 0;
+            let whole = self.line.ends_with(b"\n");
             match self.line.trim_ascii() {
                 [] => {}
+                text if self.sieve.as_ref().is_some_and(|s| !s.wants(text)) => {
+                    // Nobody reads this line, so only its end can tell that it is whole.
+                    if !whole {
+                        self.over = true;
+                        break;
+                    }
+                }
                 text => match RECORD.read(text) {
-                    Ok(v) => b.records.push(v),
-                    Err(_) if self.line.ends_with(b"\n") => {
+                    Ok(v) => {
+                        if let Some(s) = &mut self.sieve {
+                            s.note(&v);
+                        }
+                        b.records.push(v);
+                    }
+                    Err(_) if whole => {
                         b.malformed += 1;
                         b.records.push(Value::Null);
                     }
@@ -400,15 +509,26 @@ impl Iterator for Batches {
                 b.tail.extend_from_slice(&self.line[n.saturating_sub(4096)..]);
             }
             b.bytes += n as u64;
+            if let Some(s) = self.sieve.as_mut().filter(|_| n > 1) {
+                if !std::mem::replace(&mut s.begun, true) {
+                    b.first = written(&self.line);
+                }
+                std::mem::swap(&mut self.line, &mut self.before);
+            }
         }
-        (b.bytes > 0 || b.failed).then_some(b)
+        if self.over && !self.before.is_empty() {
+            b.last = written(&self.before);
+            b.done = memmem::find(&self.before, b"\"end_turn\"").is_some();
+            self.before.clear();
+        }
+        (b.bytes > 0 || b.failed || b.last.is_some()).then_some(b)
     }
 }
 
 /// A JSONL transcript as far as it was read. An agent writes on at the end of its record, so the next look reads only
 /// what came since.
 #[derive(Debug, Clone)]
-pub struct Reading {
+struct Record {
     path: PathBuf,
     /// The file that was read, up to which byte, and the last bytes before that.
     file: u64,
@@ -425,47 +545,24 @@ enum SoFar {
     Codex(Box<Codex>),
 }
 
-impl Reading {
-    /// Reads the transcript at `path`. OpenCode keeps no transcript.
-    pub fn of(path: &Path, cfg: &OversightConfig) -> Result<Option<Self>> {
-        let so_far = match harness_of(path) {
-            "claude" => SoFar::Claude(Box::new(Claude { stopped: true, ..Claude::default() })),
-            "codex" => SoFar::Codex(Box::default()),
-            _ => return Ok(None),
-        };
-        let mut new = Self { path: path.to_path_buf(), file: 0, at: 0, tail: Vec::new(), malformed: 0, read_failed: false, so_far };
-        new.go_on(cfg)?;
-        Ok(Some(new))
+impl Record {
+    fn new(path: PathBuf, so_far: SoFar) -> Self {
+        Self { path, file: 0, at: 0, tail: Vec::new(), malformed: 0, read_failed: false, so_far }
     }
 
-    /// Reads what was written since. False when this is not the file that was read before.
-    pub fn go_on(&mut self, cfg: &OversightConfig) -> Result<bool> {
-        let mut file = File::open(&self.path).map_err(|e| {
-            let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
-            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", self.path.display()))
-        })?;
+    /// The file, from where it was read to. None when it is not the one that was read before.
+    fn open(&mut self) -> std::io::Result<Option<File>> {
+        let mut file = File::open(&self.path)?;
         let id = file.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m));
         if self.at > 0 {
             let mut tail = vec![0; self.tail.len()];
             let same = id == self.file && file.seek(SeekFrom::Start(self.at - tail.len() as u64)).is_ok() && file.read_exact(&mut tail).is_ok();
             if !same || tail != self.tail {
-                return Ok(false);
+                return Ok(None);
             }
         }
         (self.file, self.read_failed) = (id, false);
-        let ahead = file.metadata().map_or(0, |m| m.len().saturating_sub(self.at));
-        let rows = Batches { reader: BufReader::with_capacity(1 << 18, file), line: Vec::new(), over: false };
-        if ahead < 16 * BATCH {
-            rows.for_each(|b| self.take(b, cfg));
-        } else {
-            // One thread reads a long record while this one makes sense of it, which halves the wait.
-            std::thread::scope(|s| {
-                let (give, get) = std::sync::mpsc::sync_channel(1);
-                s.spawn(move || rows.map(|b| give.send(b)).all(|sent| sent.is_ok()));
-                get.iter().for_each(|b| self.take(b, cfg));
-            });
-        }
-        Ok(true)
+        Ok(Some(file))
     }
 
     fn take(&mut self, b: Batch, cfg: &OversightConfig) {
@@ -475,22 +572,76 @@ impl Reading {
                 SoFar::Codex(s) => s.read(v, cfg),
             }
         }
-        self.at += b.bytes;
-        self.tail = b.tail;
+        if b.bytes > 0 {
+            self.at += b.bytes;
+            self.tail = b.tail;
+        }
         self.malformed += b.malformed;
         self.read_failed |= b.failed;
     }
+}
 
-    /// What the record says so far.
+/// A session as far as it was read: its own record, and those of its subagents.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    own: Record,
+    helpers: Vec<Helper>,
+}
+
+impl Reading {
+    /// Reads the transcript at `path`. OpenCode keeps no transcript.
+    pub fn of(path: &Path, cfg: &OversightConfig) -> Result<Option<Self>> {
+        let so_far = match harness_of(path) {
+            "claude" => SoFar::Claude(Box::new(Claude { stopped: true, ..Claude::default() })),
+            "codex" => SoFar::Codex(Box::default()),
+            _ => return Ok(None),
+        };
+        let mut new = Self { own: Record::new(path.to_path_buf(), so_far), helpers: Vec::new() };
+        new.go_on(cfg)?;
+        Ok(Some(new))
+    }
+
+    /// Reads what was written since. False when this is not the file that was read before.
+    pub fn go_on(&mut self, cfg: &OversightConfig) -> Result<bool> {
+        let own = &mut self.own;
+        let file = own.open().map_err(|e| {
+            let what = if e.kind() == std::io::ErrorKind::NotFound { "does not exist" } else { "cannot be opened" };
+            UnreadableSession::error("missing_transcript", format!("transcript {} {what}", own.path.display()))
+        })?;
+        let Some(file) = file else { return Ok(false) };
+        let ahead = file.metadata().map_or(0, |m| m.len().saturating_sub(own.at));
+        let rows = Batches::new(file, None);
+        if ahead < 16 * BATCH {
+            rows.for_each(|b| own.take(b, cfg));
+        } else {
+            // One thread reads a long record while this one makes sense of it, which halves the wait.
+            std::thread::scope(|s| {
+                let (give, get) = std::sync::mpsc::sync_channel(1);
+                s.spawn(move || rows.map(|b| give.send(b)).all(|sent| sent.is_ok()));
+                get.iter().for_each(|b| own.take(b, cfg));
+            });
+        }
+        if let SoFar::Claude(s) = &own.so_far {
+            Helper::go_on_all(&mut self.helpers, &own.path, s.guarded, cfg);
+        }
+        Ok(true)
+    }
+
+    /// What the session's records say so far.
     pub fn trace(&self, cfg: &OversightConfig) -> SessionTrace {
         self.clone().done(cfg)
     }
 
     pub fn done(self, cfg: &OversightConfig) -> SessionTrace {
-        let (harness, cwd, turns, marks) = match self.so_far {
+        let Self { own, helpers } = self;
+        let malformed = own.malformed + helpers.iter().map(|h| h.record.malformed).sum::<usize>();
+        let read_failed = own.read_failed || helpers.iter().any(|h| h.record.read_failed);
+        let (harness, cwd, turns, marks) = match own.so_far {
             SoFar::Claude(mut s) => {
                 s.end();
-                ("claude", s.cwd, s.turns, s.marks)
+                let cwd = std::mem::take(&mut s.cwd);
+                let (turns, marks) = weave(*s, helpers);
+                ("claude", cwd, turns, marks)
             }
             SoFar::Codex(mut s) => {
                 s.end(cfg);
@@ -498,15 +649,218 @@ impl Reading {
             }
         };
         let mut evidence = Evidence::default();
-        if self.malformed > 0 {
-            evidence.flag("malformed_record", format!("{} transcript line(s) are not valid JSON", self.malformed));
+        if malformed > 0 {
+            evidence.flag("malformed_record", format!("{malformed} transcript line(s) are not valid JSON"));
         }
-        if self.read_failed {
+        if read_failed {
             evidence.flag("read_error", "reading the transcript stopped with an I/O error".into());
         }
         check_turns_read(&turns, &mut evidence);
-        SessionTrace { path: self.path, harness, cwd, turns, evidence, marks }
+        SessionTrace { path: own.path, harness, cwd, turns, evidence, marks }
     }
+}
+
+/// A subagent of a Claude Code session. It keeps a record of its own beside the session's.
+#[derive(Debug, Clone)]
+struct Helper {
+    record: Record,
+    sieve: Sieve,
+    /// What it was started for, by which call, or by which workflow.
+    what: String,
+    call: String,
+    run: String,
+}
+
+/// The records of the subagents of the session at `path`, each with the workflow that it belongs to.
+fn helpers_of(path: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    if harness_of(path) != "claude" {
+        return found;
+    }
+    let dir = path.with_extension("").join("subagents");
+    let inside = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let name = |p: &Path| p.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+    let mut look = |dir: &Path, run: String| found.extend(inside(dir).into_iter().filter(|p| name(p).starts_with("agent-") && name(p).ends_with(".jsonl")).map(|p| (p, run.clone())));
+    look(&dir, String::new());
+    for run in inside(&dir.join("workflows")) {
+        look(&run, name(&run));
+    }
+    found.sort();
+    found
+}
+
+impl Helper {
+    fn new(path: PathBuf, run: String, all: bool) -> Self {
+        let mut new = Self { record: Record::new(path, SoFar::Codex(Box::default())), sieve: Sieve { all, ..Sieve::default() }, what: String::new(), call: String::new(), run };
+        new.record.so_far = SoFar::Claude(Box::new(Claude { helper: true, guarded: all, ..Claude::default() }));
+        new.meet();
+        new
+    }
+
+    /// Reads what Claude Code notes about the agent beside its record.
+    fn meet(&mut self) {
+        let about = std::fs::read(self.record.path.with_extension("meta.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+        let said = |key: &str| about.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        self.what = one_line([said("description"), said("agentType")].into_iter().find(|s| !s.is_empty()).unwrap_or(""), 80);
+        self.call = said("toolUseId").to_string();
+        self.sieve.none = !said("worktreePath").is_empty();
+    }
+
+    /// Finds the agents of the session at `path`, and reads what they wrote since. `all` tells that hook mode is on.
+    fn go_on_all(helpers: &mut Vec<Self>, path: &Path, all: bool, cfg: &OversightConfig) {
+        let mut known: HashMap<PathBuf, Self> = helpers.drain(..).filter(|h| h.sieve.all == all).map(|h| (h.record.path.clone(), h)).collect();
+        helpers.extend(helpers_of(path).into_iter().map(|(path, run)| known.remove(&path).unwrap_or_else(|| Self::new(path, run, all))));
+        let ahead = |h: &Self| h.record.path.metadata().map_or(0, |m| m.len().abs_diff(h.record.at));
+        let new: Vec<(u64, Mutex<&mut Self>)> = helpers.iter_mut().map(|h| (ahead(h), Mutex::new(h))).filter(|(n, _)| *n > 0).collect();
+        let next = AtomicUsize::new(0);
+        let read = || while let Some((_, h)) = new.get(next.fetch_add(1, Ordering::Relaxed)) {
+            h.lock().expect("lock").go_on(cfg);
+        };
+        if new.iter().map(|(n, _)| n).sum::<u64>() < 16 * BATCH {
+            read();
+        } else {
+            // Not rayon's threads: one that waits here would take up another session, and may need this one's lock.
+            std::thread::scope(|s| (0..3).for_each(|_| drop(s.spawn(read))));
+        }
+    }
+
+    fn go_on(&mut self, cfg: &OversightConfig) {
+        if self.what.is_empty() {
+            self.meet();
+        }
+        let file = match self.record.open() {
+            Ok(Some(file)) => file,
+            Ok(None) => {
+                *self = Self::new(std::mem::take(&mut self.record.path), std::mem::take(&mut self.run), self.sieve.all);
+                return self.go_on(cfg);
+            }
+            Err(_) => {
+                self.record.read_failed = true;
+                return;
+            }
+        };
+        let mut rows = Batches::new(file, Some(std::mem::take(&mut self.sieve)));
+        for b in rows.by_ref() {
+            let (first, last, done) = (b.first, b.last, b.done);
+            self.tick(first);
+            self.record.take(b, cfg);
+            self.tick(last);
+            if let (true, SoFar::Claude(s)) = (done, &mut self.record.so_far) {
+                s.answered = s.clock;
+            }
+        }
+        self.sieve = rows.sieve.take().unwrap_or_default();
+    }
+
+    fn tick(&mut self, at: Option<u64>) {
+        if let (Some(at), SoFar::Claude(s)) = (at, &mut self.record.so_far) {
+            s.tick(at);
+        }
+    }
+}
+
+/// Every number of a step in a record.
+fn each_step(turns: &mut [Turn], marks: &mut Marks, mut to: impl FnMut(&mut usize)) {
+    for t in turns {
+        to(&mut t.after_step);
+        t.edits.iter_mut().for_each(|e| to(&mut e.step));
+        t.checks.iter_mut().chain(&mut t.unknown).for_each(|c| to(&mut c.step));
+        t.maybe.iter_mut().for_each(|m| to(&mut m.step));
+        t.commits.iter_mut().chain(&mut t.reverts).chain(&mut t.notes).for_each(|(s, _)| to(s));
+        t.numbers.iter_mut().for_each(|(s, ..)| to(s));
+        t.closed.iter_mut().for_each(|(s, _)| to(s));
+    }
+    marks.plans.iter_mut().for_each(|(s, _)| to(s));
+    marks.gaps.iter_mut().for_each(&mut to);
+    marks.wakes.iter_mut().for_each(|(s, ..)| to(s));
+    marks.kept.iter_mut().for_each(|(s, ..)| to(s));
+}
+
+/// Puts the steps of a session and of its subagents in the order of time. What an agent did counts to the turn that it
+/// fell in, as if the session had done it itself.
+fn weave(own: Claude, helpers: Vec<Helper>) -> (Vec<Turn>, Marks) {
+    let Claude { mut turns, mut marks, moments, mut ends, runs, .. } = own;
+    let mut agents: Vec<(Claude, Subagent, [String; 2])> = Vec::new();
+    for h in helpers {
+        let SoFar::Claude(mut s) = h.record.so_far else { continue };
+        s.end();
+        // Where it ended, which is a place between two steps too.
+        s.next(false);
+        ends.extend(s.ends.drain());
+        let name = h.record.path.file_stem().map_or(String::new(), |n| n.to_string_lossy().trim_start_matches("agent-").to_string());
+        let call = runs.get(&h.run).cloned().unwrap_or(h.call);
+        agents.push((*s, Subagent { what: h.what, ..Subagent::default() }, [call, name]));
+    }
+
+    let all: Vec<&[(u64, bool)]> = [moments.as_slice()].into_iter().chain(agents.iter().map(|a| a.0.moments.as_slice())).collect();
+    let mut order: Vec<(u64, usize, usize)> = Vec::new();
+    for (who, moments) in all.iter().enumerate() {
+        // The lines of a record are in order, also where its clock went back.
+        let mut last = 0;
+        order.extend(moments.iter().enumerate().map(|(i, (at, _))| {
+            last = last.max(*at);
+            (last, who, i)
+        }));
+    }
+    order.sort();
+    let mut place: Vec<Vec<usize>> = all.iter().map(|m| vec![0; m.len()]).collect();
+    let mut step = 0;
+    for (at, who, i) in order {
+        if all[who][i].1 {
+            step += 1;
+            marks.times.extend((at > 0).then_some((step, at / 1000)));
+        }
+        place[who][i] = step;
+    }
+
+    each_step(&mut turns, &mut marks, |s| *s = place[0][*s - 1]);
+    if agents.is_empty() || turns.is_empty() {
+        return (turns, marks);
+    }
+    let starts: Vec<usize> = turns.iter().map(|t| t.after_step).collect();
+    let turn_at = |step: usize| starts.partition_point(|s| *s < step).saturating_sub(1);
+    for ((mut s, mut agent, names), place) in agents.into_iter().zip(&place[1..]) {
+        each_step(&mut s.turns, &mut s.marks, |s| *s = place[*s - 1]);
+        for t in s.turns {
+            let into = &mut turns[turn_at(t.after_step + 1)];
+            into.tool_calls += t.tool_calls;
+            into.failed_calls += t.failed_calls;
+            t.edits.into_iter().for_each(|e| turns[turn_at(e.step)].edits.push(e));
+            t.checks.into_iter().for_each(|c| turns[turn_at(c.step)].checks.push(c));
+            t.unknown.into_iter().for_each(|c| turns[turn_at(c.step)].unknown.push(c));
+            t.maybe.into_iter().for_each(|m| turns[turn_at(m.step)].maybe.push(m));
+            t.commits.into_iter().for_each(|c| turns[turn_at(c.0)].commits.push(c));
+            t.reverts.into_iter().for_each(|r| turns[turn_at(r.0)].reverts.push(r));
+            t.numbers.into_iter().for_each(|n| turns[turn_at(n.0)].numbers.push(n));
+        }
+        marks.gaps.append(&mut s.marks.gaps);
+        marks.kept.append(&mut s.marks.kept);
+        marks.ended = marks.ended.max(s.marks.ended);
+        (agent.from, agent.to) = (place[0], place[place.len() - 1]);
+        (agent.began, agent.ended) = (s.marks.started.unwrap_or(0), s.marks.ended.unwrap_or(0));
+        // Its own record or that of who started it says when it ended. It may have been told to go on since.
+        agent.unfinished = !names.iter().filter_map(|n| ends.get(n)).chain([&s.answered]).any(|at| at + 5_000 >= s.clock);
+        agent.waiting = s.marks.waiting;
+        if agent.unfinished && marks.busy.is_none() {
+            marks.busy = s.marks.busy;
+        }
+        marks.agents.push(agent);
+    }
+    for t in &mut turns {
+        t.edits.sort_by_key(|e| e.step);
+        t.checks.sort_by_key(|c| c.step);
+        t.unknown.sort_by_key(|c| c.step);
+        t.maybe.sort_by_key(|m| m.step);
+        t.commits.sort_by_key(|c| c.0);
+        t.reverts.sort_by_key(|r| r.0);
+        t.numbers.sort_by_key(|n| n.0);
+    }
+    marks.gaps.sort();
+    marks.agents.sort_by_key(|a| (a.began, a.from));
+    let mut seen = HashSet::new();
+    marks.kept.sort_by_key(|k| k.0);
+    marks.kept.retain(|k| seen.insert(k.2.clone()));
+    (turns, marks)
 }
 
 /// Issues every harness shares: a session from which no turn was read cannot show that nothing happened.
@@ -1468,6 +1822,12 @@ fn epoch(iso: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + min * 60 + s - offset).ok()
 }
 
+/// The same in milliseconds.
+fn epoch_ms(iso: &str) -> Option<u64> {
+    let ms = iso.get(19..23).and_then(|f| f.strip_prefix('.')).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    Some(epoch(iso)? * 1000 + ms)
+}
+
 fn plan_state(status: Option<&str>) -> &'static str {
     match status.unwrap_or("") {
         "completed" | "done" | "complete" => "completed",
@@ -1771,32 +2131,62 @@ struct Claude {
     tool_by_id: HashMap<String, ClaudeCall>,
     /// Claude Code keeps the folder of the last `cd`, and each record says where it was.
     here: String,
-    step: usize,
+    /// When each step began, and `false` for a place between two steps where something else happened. `weave` counts
+    /// the places out again.
+    moments: Vec<(u64, bool)>,
     marks: Marks,
-    clock: Option<u64>,
+    /// The time of the record at hand, in milliseconds since 1970.
+    clock: u64,
     /// Tool calls without a result, in the order they started.
     waiting: Vec<String>,
     stopped: bool,
     /// Whether hook mode covers this session, and the placeholders seen so far.
     guarded: bool,
     kept: HashSet<String>,
+    /// This is the record of a subagent, and when it gave its answer.
+    helper: bool,
+    answered: u64,
+    /// When the agents and background commands ended, by the call that started them and by their own name.
+    ends: HashMap<String, u64>,
+    /// The call that started each workflow.
+    runs: HashMap<String, String>,
 }
 
 impl Claude {
+    /// The number of the next step, or of a place between two steps.
+    fn next(&mut self, step: bool) -> usize {
+        self.moments.push((self.clock, step));
+        self.moments.len()
+    }
+
+    fn tick(&mut self, at: u64) {
+        self.clock = at;
+        self.marks.started.get_or_insert(at / 1000);
+        self.marks.ended = self.marks.ended.max(Some(at / 1000));
+        if self.helper && self.moments.is_empty() {
+            // Where the agent began.
+            self.next(false);
+        }
+    }
+
+    fn turn(&mut self, prompt: String) {
+        let (step, at) = (self.next(false), (self.clock > 0).then_some(self.clock / 1000));
+        self.turns.push(new_turn(self.turns.len() + 1, prompt, step, at));
+    }
+
     fn read(&mut self, obj: &Value, cfg: &OversightConfig) {
         static EXIT_RE: OnceLock<Regex> = OnceLock::new();
         let exit_re = re_cached(&EXIT_RE, r"Exit code\s+(\d+)");
         if obj.is_null() {
-            self.marks.gaps.push(self.step);
+            let at = self.next(false);
+            self.marks.gaps.push(at);
             return;
         }
-        if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        if !self.helper && obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return;
         }
-        if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch) {
-            self.marks.started.get_or_insert(t);
-            self.marks.ended = self.marks.ended.max(Some(t));
-            self.clock = Some(t);
+        if let Some(t) = obj.get("timestamp").and_then(Value::as_str).and_then(epoch_ms) {
+            self.tick(t);
         }
         if let Some(c) = obj.get("cwd").and_then(Value::as_str) {
             if self.cwd.is_empty() {
@@ -1824,11 +2214,12 @@ impl Claude {
         }
         if let Some(text) = queued {
             if text.trim_start().starts_with("<task-notification>") {
-                finish_background(&mut self.turns, &self.tool_by_id, &text, cfg);
+                self.finish(&text, cfg);
             } else if let Some(typed) = typed_text(Some(&Value::String(text.clone())))
-                && let Some(cur) = self.turns.last_mut()
+                && !self.turns.is_empty()
             {
-                cur.notes.push((self.step, one_line(typed, 200)));
+                let note = (self.next(false), one_line(typed, 200));
+                self.turns.last_mut().expect("a turn exists").notes.push(note);
             }
             return;
         }
@@ -1846,17 +2237,17 @@ impl Claude {
                         }
                     } else if s.trim_start().starts_with("<task-notification>") {
                         if s.contains("hook blocking error") {
-                            self.marks.wakes.push((self.step, self.clock, s.clone()));
+                            let at = self.next(false);
+                            self.marks.wakes.push((at, (self.clock > 0).then_some(self.clock / 1000), s.clone()));
                         }
-                        finish_background(&mut self.turns, &self.tool_by_id, s, cfg);
+                        self.finish(s, cfg);
                         if self.turns.is_empty() {
-                            self.turns.push(new_turn(1, truncate_chars(s, 400), self.step, self.clock));
+                            self.turn(truncate_chars(s, 400));
                         }
                     } else {
                         self.stopped |= s.trim_start().starts_with("<local-command-");
-                        let idx = self.turns.len() + 1;
-                        self.turns.push(new_turn(idx, truncate_chars(s, 400), self.step, self.clock));
-                        self.turns[idx - 1].said.take_if(|_| meta);
+                        self.turn(truncate_chars(s, 400));
+                        self.turns.last_mut().expect("a turn exists").said.take_if(|_| meta);
                     }
                 }
                 Some(Value::Array(blocks)) => {
@@ -1910,11 +2301,18 @@ impl Claude {
                                             || out_s.contains("moved to the background")
                                             || out_s.contains("manually backgrounded");
                                         if background {
-                                            // Its result comes with a later note, see `finish_background`.
+                                            // Its result comes with a later note, see `finish`.
                                             push_checks(owner, t_step, &cmd, None, "", &t_dir, cfg);
                                         } else {
                                             push_checks(owner, t_step, &cmd, ec, &out_s, &t_dir, cfg);
                                             push_git(owner, t_step, &cmd, ec, &t_dir);
+                                        }
+                                    }
+                                    "Agent" | "Task" | "Workflow" => {
+                                        let told = |key: &str| obj.get("toolUseResult").and_then(|r| r.get(key)).and_then(Value::as_str);
+                                        self.runs.extend(told("runId").map(|run| (run.to_string(), tid.to_string())));
+                                        if told("status") != Some("async_launched") {
+                                            self.ends.insert(tid.to_string(), self.clock);
                                         }
                                     }
                                     _ => {}
@@ -1929,9 +2327,8 @@ impl Claude {
                                 cur.compactions += 1;
                             }
                         } else {
-                            let idx = self.turns.len() + 1;
-                            self.turns.push(new_turn(idx, truncate_chars(&joined, 400), self.step, self.clock));
-                            self.turns[idx - 1].said.take_if(|_| meta);
+                            self.turn(truncate_chars(&joined, 400));
+                            self.turns.last_mut().expect("a turn exists").said.take_if(|_| meta);
                         }
                     }
                 }
@@ -1939,7 +2336,7 @@ impl Claude {
             }
         } else if kind == "assistant" {
             if self.turns.is_empty() {
-                self.turns.push(new_turn(1, String::new(), self.step, self.clock));
+                self.turn(String::new());
             }
             let cur_idx = self.turns.len() - 1;
             // `end_turn` and the like end the agent's turn; `tool_use` and a message still being written do not.
@@ -1957,25 +2354,30 @@ impl Claude {
                     if !tid.is_empty() && !self.seen_tool_ids.insert(tid.clone()) {
                         continue;
                     }
-                    self.step += 1;
-                    self.marks.times.extend(self.clock.map(|t| (self.step, t)));
-                    self.turns[cur_idx].tool_calls += 1;
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    if name == "StructuredOutput" {
+                        self.answered = self.clock;
+                    }
+                    if self.helper && !self.guarded && !WORK.contains(&name.as_str()) {
+                        continue;
+                    }
+                    let step = self.next(true);
+                    self.turns[cur_idx].tool_calls += 1;
                     let inp = b.get("input").cloned().unwrap_or(Value::Null);
                     if let Some(plan) = plan_after(&name, &inp, self.marks.plans.last().map(|(_, p)| p)) {
-                        self.marks.plans.push((self.step, plan));
+                        self.marks.plans.push((step, plan));
                     }
                     if !tid.is_empty() {
                         let said = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
                         let background = inp.get("run_in_background").and_then(Value::as_bool) == Some(true);
                         self.waiting.push(tid.clone());
-                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step: self.step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone() });
+                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone() });
                     }
                     match name.as_str() {
                         "Edit" => {
                             if let Some(fp) = inp.get("file_path").and_then(Value::as_str) {
                                 self.turns[cur_idx].edits.push(EditEvent {
-                                    step: self.step,
+                                    step,
                                     path: fp.to_string(),
                                     source: "Edit",
                                     removed: lines_of(inp.get("old_string").and_then(Value::as_str).unwrap_or("")),
@@ -1986,7 +2388,7 @@ impl Claude {
                         "Write" => {
                             if let Some(fp) = inp.get("file_path").and_then(Value::as_str) {
                                 self.turns[cur_idx].edits.push(EditEvent {
-                                    step: self.step,
+                                    step,
                                     path: fp.to_string(),
                                     source: "Write",
                                     removed: vec![],
@@ -2000,7 +2402,7 @@ impl Claude {
                             {
                                 for e in arr {
                                     self.turns[cur_idx].edits.push(EditEvent {
-                                        step: self.step,
+                                        step,
                                         path: fp.to_string(),
                                         source: "MultiEdit",
                                         removed: lines_of(e.get("old_string").and_then(Value::as_str).unwrap_or("")),
@@ -2011,24 +2413,26 @@ impl Claude {
                         }
                         "Bash" => {
                             let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-                            let base = self.step;
                             for (wp, offset) in bash_writes_in_order(cmd, "", &self.here, cfg) {
                                 self.turns[cur_idx].edits.push(EditEvent {
-                                    step: base + offset,
+                                    step: step + offset,
                                     path: wp,
                                     source: "bash_write",
                                     removed: vec![],
                                     added: vec![],
                                 });
                             }
-                            self.step = base + command_span(cmd, cfg);
+                            for _ in 0..command_span(cmd, cfg) {
+                                self.next(true);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
             if self.stopped && let Some(i) = self.turns[cur_idx].assistant_texts.len().checked_sub(1) {
-                self.turns[cur_idx].closed.push((self.step, i));
+                let at = self.next(false);
+                self.turns[cur_idx].closed.push((at, i));
             }
         }
     }
@@ -2042,26 +2446,32 @@ impl Claude {
         self.marks.unfinished = !self.stopped && !self.marks.asking && !self.turns.is_empty();
         self.marks.waiting = !self.waiting.is_empty();
     }
-}
 
-/// A background command has ended: its note names the call that started it and the exit code. The runs of that
-/// call were recorded without a result, and get one now when the exit status is the runner's own.
-fn finish_background(turns: &mut [Turn], tools: &HashMap<String, ClaudeCall>, note: &str, cfg: &OversightConfig) {
-    static ID: OnceLock<Regex> = OnceLock::new();
-    static CODE: OnceLock<Regex> = OnceLock::new();
-    let first = |re: &Regex| re.captures(note).ok().flatten().and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
-    let Some(ClaudeCall { turn, step, command: cmd, dir, .. }) = first(re_cached(&ID, r"<tool-use-id>([^<]+)</tool-use-id>")).and_then(|id| tools.get(&id)) else { return };
-    let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
-    let Some(owner) = turns.get_mut(*turn) else { return };
-    let last = step + command_span(cmd, cfg);
-    let known = |s: usize| (*step..=last).contains(&s);
-    if owner.checks.iter().any(|c| known(c.step)) {
-        // The same note is recorded when it is queued and again when the agent reads it.
-        return;
+    /// A background command, an agent or a workflow has ended: its note names the call that started it. The runs of a
+    /// command were recorded without a result, and get one now when the exit status is the runner's own.
+    fn finish(&mut self, note: &str, cfg: &OversightConfig) {
+        static CALL: OnceLock<Regex> = OnceLock::new();
+        static TASK: OnceLock<Regex> = OnceLock::new();
+        static CODE: OnceLock<Regex> = OnceLock::new();
+        let first = |re: &Regex| re.captures(note).ok().flatten().and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
+        let call = first(re_cached(&CALL, r"<tool-use-id>([^<]+)</tool-use-id>"));
+        if note.contains("<status>") {
+            let task = first(re_cached(&TASK, r"<task-id>([^<]+)</task-id>"));
+            self.ends.extend(call.iter().cloned().chain(task).map(|id| (id, self.clock)));
+        }
+        let Some(ClaudeCall { turn, step, command: cmd, dir, .. }) = call.and_then(|id| self.tool_by_id.get(&id)) else { return };
+        let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
+        let Some(owner) = self.turns.get_mut(*turn) else { return };
+        let last = step + command_span(cmd, cfg);
+        let known = |s: usize| (*step..=last).contains(&s);
+        if owner.checks.iter().any(|c| known(c.step)) {
+            // The same note is recorded when it is queued and again when the agent reads it.
+            return;
+        }
+        owner.unknown.retain(|c| !known(c.step));
+        owner.maybe.retain(|m| !known(m.step));
+        push_checks(owner, *step, cmd, Some(code), "", dir, cfg);
     }
-    owner.unknown.retain(|c| !known(c.step));
-    owner.maybe.retain(|m| !known(m.step));
-    push_checks(owner, *step, cmd, Some(code), "", dir, cfg);
 }
 
 /// A Codex tool call waiting for its output: its turn, one step per subcall, and whether the output is a
@@ -2531,15 +2941,17 @@ pub struct SessionInfo {
     pub modified_unix: u64,
 }
 
-/// The size of a session's record, and the time of its last change.
+/// The size of a session's records, and the time of their last change.
 pub fn stamp_of(path: &Path) -> Stamp {
-    stamp(path).unwrap_or_else(|| {
+    let both = |a: Stamp, b: Stamp| (a.0 + b.0, a.1.max(b.1));
+    let own = stamp(path).unwrap_or_else(|| {
         // An OpenCode session lives in a database, whose newest changes are in the file beside it.
         let whole = path.to_string_lossy();
         let db = whole.split_once('#').map(|(db, _)| PathBuf::from(db)).or_else(default_opencode_db);
         let parts = db.into_iter().flat_map(|db| [PathBuf::from(format!("{}-wal", db.display())), db]).filter_map(|p| stamp(&p));
-        parts.fold((0, 0), |a, b| (a.0 + b.0, a.1.max(b.1)))
-    })
+        parts.fold((0, 0), both)
+    });
+    helpers_of(path).iter().filter_map(|(p, _)| stamp(p)).fold(own, both)
 }
 
 /// Finds the sessions of a repository. The folder that a session started in and what it is about stay as they are, so
@@ -2858,6 +3270,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Subagents side by side: one that starts another, one in a workflow, and one with a folder of its own. Hook mode
+    /// replaces values in all of them. Returns what is written, a file and a line at a time.
+    fn team(dir: &Path) -> (PathBuf, Vec<(PathBuf, String)>) {
+        let path = dir.join("team.jsonl");
+        let mut w = crate::oversight::scribe::Scribe::new(&path, dir, 1_790_000_000, 0);
+        w.user("Do all of it");
+        let hook = serde_json::json!({"attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart", "content": [HOOK_MODE_NOTE]}});
+        let mut a = w.agent("Write the parser");
+        a.edit("src/parser.rs", "1", "2");
+        a.run("cargo test", 1, "it failed");
+        w.now = a.now;
+        w.row("attachment", hook);
+        let mut b = w.workflow("Write the page");
+        b.edit("web/page.tsx", "1", "2");
+        b.run("cat .env", 0, "TOKEN=[SECRET_1] and \"tool_use\"");
+        a.now = b.now;
+        let mut c = a.agent("Find the cause");
+        c.edit("src/lexer.rs", "1", "2");
+        c.run("cat .env", 0, "TOKEN=[SECRET_1] MAIL=[PRIVATE_EMAIL_1]");
+        c.raw("{\"type\": \"broken");
+        c.says("It was the lexer.");
+        a.agent_ended(&c);
+        a.run("cargo test", 0, "ok");
+        w.now = a.now;
+        w.user("And the docs, please");
+        w.edit("docs/a.md", "1", "2");
+        b.now = w.now;
+        b.run("npm test", 0, "3 passed");
+        b.call("StructuredOutput", serde_json::json!({"ok": true}));
+        let mut d = w.agent("Try another way");
+        d.edit("src/parser.rs", "1", "3");
+        d.run("cargo test", 1, "it failed");
+        let about = d.path.with_extension("meta.json");
+        let mut meta: Value = serde_json::from_slice(&std::fs::read(&about).unwrap()).unwrap();
+        meta["worktreePath"] = "/elsewhere".into();
+        std::fs::write(&about, meta.to_string()).unwrap();
+        w.now = d.now + 90;
+        w.agent_ended(&d);
+        a.now = w.now;
+        a.run("git commit -qam 'Parse it'", 0, "");
+        a.says("The parser is there.");
+        w.agent_ended(&a);
+        w.says("All done.");
+        // The lines of all records in the order of their times.
+        let mut lines = Vec::new();
+        for p in [&path, &a.path, &b.path, &c.path, &d.path] {
+            let mut last = 0;
+            for l in std::fs::read_to_string(p).unwrap().split_inclusive('\n') {
+                last = super::written(l.as_bytes()).unwrap_or(last);
+                lines.push((last, p.clone(), l.to_string()));
+            }
+        }
+        lines.sort_by_key(|l| l.0);
+        (path, lines.into_iter().map(|(_, p, l)| (p, l)).collect())
+    }
+
+    #[test]
+    fn subagents_are_part_of_the_session_that_started_them() {
+        let dir = crate::oversight::open::tests::folder("team");
+        let (path, lines) = team(&dir);
+        let t = parse_session(&path).unwrap();
+        let short = |p: &str| p.rsplit('/').next().unwrap().to_string();
+        let did = |t: &Turn| {
+            let mut all: Vec<(usize, String)> = t.edits.iter().map(|e| (e.step, short(&e.path))).collect();
+            all.extend(t.checks.iter().map(|c| (c.step, format!("{} {}", c.label, if c.failed { "failed" } else { "passed" }))));
+            all.extend(t.commits.iter().map(|(s, _)| (*s, "commit".to_string())));
+            all.sort();
+            all.into_iter().map(|(_, what)| what).collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(did(&t.turns[0]), "parser.rs, cargo test failed, page.tsx, lexer.rs, cargo test passed");
+        assert_eq!(did(&t.turns[1]), "a.md, npm test passed, commit", "what the user asked meanwhile is another turn, and the agent with a folder of its own changes nothing here");
+        let who: Vec<_> = t.marks.agents.iter().map(|a| (a.what.as_str(), a.unfinished)).collect();
+        assert_eq!(who, [("Write the parser", false), ("workflow-subagent", false), ("Find the cause", false), ("Try another way", false)]);
+        for a in &t.marks.agents {
+            assert!(a.from <= a.to && a.began <= a.ended && a.began >= 1_790_000_000, "{a:?}");
+        }
+        // The value that two of them met is one value, and counts where it came first.
+        assert_eq!(t.marks.kept.iter().map(|k| k.2.as_str()).collect::<Vec<_>>(), ["[SECRET_1]", "[PRIVATE_EMAIL_1]"]);
+        assert_eq!((t.marks.gaps.len(), t.evidence.is_complete()), (1, false), "the broken line of an agent");
+        let mut steps: Vec<usize> = t.turns.iter().flat_map(|t| t.edits.iter().map(|e| e.step).chain(t.checks.iter().map(|c| c.step))).collect();
+        let n = steps.len();
+        steps.sort();
+        steps.dedup();
+        assert_eq!(steps.len(), n, "every step has a number of its own");
+        // Where a program puts spaces makes no difference.
+        for p in lines.iter().map(|(p, _)| p).collect::<HashSet<_>>() {
+            let spaced = std::fs::read_to_string(p).unwrap().replace("\":", "\" : ").replace(",\"", ", \"");
+            std::fs::write(p, spaced).unwrap();
+        }
+        assert_eq!(said(&parse_session(&path).unwrap()), said(&t));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same promise as for one record, for a session whose agents write at the same time.
+    #[test]
+    fn a_session_with_subagents_read_on_as_it_grows_says_the_same() {
+        let dir = crate::oversight::open::tests::folder("team-grows");
+        let cfg = OversightConfig::default();
+        let (path, lines) = team(&dir);
+        for cut in [1_000_000, 97] {
+            let files: HashSet<&PathBuf> = lines.iter().map(|(p, _)| p).collect();
+            files.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+            File::create(&path).unwrap();
+            let mut reading = Reading::of(&path, &cfg).unwrap().unwrap();
+            let mut looks = 0;
+            for (p, line) in &lines {
+                for part in line.as_bytes().chunks(cut) {
+                    std::io::Write::write_all(&mut File::options().create(true).append(true).open(p).unwrap(), part).unwrap();
+                    assert!(reading.go_on(&cfg).unwrap());
+                    assert_eq!(said(&reading.trace(&cfg)), said(&parse_session(&path).unwrap()), "after {looks} looks, {cut} bytes at a time");
+                    looks += 1;
+                }
+            }
+            assert!(looks >= lines.len());
+            assert_eq!(reading.helpers.len(), 4);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One thread reads a long record while another makes sense of it.
     #[test]
     fn a_long_record_says_the_same_as_its_parts() {
@@ -2880,7 +3411,7 @@ mod tests {
             std::io::Write::write_all(&mut File::options().append(true).open(&path).unwrap(), part).unwrap();
             assert!(parts.go_on(&cfg).unwrap());
         }
-        assert_eq!((whole.at, &whole.tail, said(&whole.trace(&cfg))), (text.len() as u64, &parts.tail, said(&parts.trace(&cfg))));
+        assert_eq!((whole.own.at, &whole.own.tail, said(&whole.trace(&cfg))), (text.len() as u64, &parts.own.tail, said(&parts.trace(&cfg))));
         assert_eq!(whole.trace(&cfg).turns[0].checks.len(), 12);
         let _ = std::fs::remove_dir_all(&dir);
     }

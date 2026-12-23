@@ -86,7 +86,7 @@ function inspect(lang, typed) {
     const own = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
     if (own && !e.closest(".held, #say, :disabled:not(.path)") && against(e) < 4.5) add("pale text", `${label(e)} ${against(e).toFixed(2)}`);
     if (e.matches("svg.i") && !e.closest(":disabled") && against(e) < 3) add("pale icon", `${label(e.parentElement)} ${against(e).toFixed(2)}`);
-    if (e.matches(".seg.pass, .seg.fail, .dot.pass, .dot.fail, .kept, .job.pass")) {
+    if (e.matches(".seg.pass, .seg.fail, .dot.pass, .dot.fail, .kept, .agent, .job.pass")) {
       const [color, alpha] = parts(css.backgroundColor);
       const ratio = contrast(color, behind(e.closest(".main")));
       if (alpha && ratio < 3) add("pale mark", `${label(e)} ${ratio.toFixed(2)}`);

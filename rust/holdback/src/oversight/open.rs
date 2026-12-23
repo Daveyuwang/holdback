@@ -1058,18 +1058,24 @@ pub mod tests {
     /// with `*` before the step at hand, `@` minutes go by.
     pub fn play(dir: &Path, script: &str) -> SessionTrace {
         let path = dir.join("session.jsonl");
-        let _ = std::fs::remove_file(&path);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_dir_all(path.with_extension("")));
         act(&path, dir, 1_790_000_000, script);
         parse_session_with_config(&path, &OversightConfig::default()).unwrap()
     }
 
-    /// Writes the session of `play` to `path`, for an agent that works in `cwd` from `start` on.
+    /// Writes the session of `play` to `path`, for an agent that works in `cwd` from `start` on. `A` starts a subagent,
+    /// which does what stands behind a `^`, and `Z` ends it.
     pub fn act(path: &Path, cwd: &Path, start: u64, script: &str) {
-        let mut w = Scribe::new(path, cwd, start, 0);
-        w.user("Please do the work");
+        let mut own = Scribe::new(path, cwd, start, 0);
+        let mut helper: Option<Scribe> = None;
+        own.user("Please do the work");
         for (i, part) in script.split(';').map(str::trim).filter(|p| !p.is_empty()).enumerate() {
+            let (whose, part) = part.strip_prefix('^').map_or((false, part), |p| (true, p));
             let (kind, arg) = part.split_at(1);
             let arg = arg.trim();
+            let now = own.now.max(helper.as_ref().map_or(0, |h| h.now));
+            let w = if whose { helper.as_mut().expect("a subagent") } else { &mut own };
+            w.now = now;
             match kind {
                 "e" => w.edit(arg, &format!("old {i}"), &format!("new {i}")),
                 "+" => w.run(arg, 0, "ok"),
@@ -1090,6 +1096,8 @@ pub mod tests {
                 ">" => {
                     w.start(arg);
                 }
+                "A" => helper = Some(own.agent("Help with it")),
+                "Z" => own.agent_ended(helper.as_ref().expect("a subagent")),
                 "p" => {
                     let mut done = true;
                     let steps: Vec<(&str, &str)> = arg.split('|').map(str::trim).map(|s| match s.strip_prefix('*') {
@@ -1105,6 +1113,22 @@ pub mod tests {
                 other => panic!("{other}?"),
             }
         }
+    }
+
+    /// The same work, with a subagent for every `n`th step. The user, the plan and the last word stay with the session.
+    fn by_a_subagent(script: &str, n: usize) -> String {
+        let (mut parts, mut helper) = (Vec::new(), false);
+        for (i, part) in script.split("; ").enumerate() {
+            let own = part.starts_with(['t', 'n', 'w', 's', 'p', '@']);
+            if own && helper {
+                parts.push("Z".to_string());
+            } else if !own && !helper {
+                parts.push("A".to_string());
+            }
+            helper = !own;
+            parts.push(if own || i % n > 0 { part.to_string() } else { format!("^{part}") });
+        }
+        parts.join("; ")
     }
 
     fn open(dir: &Path, script: &str, running: bool) -> Vec<Item> {
@@ -1186,7 +1210,14 @@ pub mod tests {
             ("e src/a.rs; + make check; s Done.", "ask make check"),
             ("e src/a.rs; + make check; + cargo test; s Done.", ""),
             ("e src/a.rs; + make check; e src/a.rs; + cargo test; e src/a.rs; s Done.", "hole cargo test"),
+            // a subagent that works while the session goes on
+            ("A; s I started it.; ^e src/a.rs; t And the page?; e page.css; Z; s Done.", "none the tests"),
+            ("e src/a.rs; + cargo test; A; s I started it.; ^e src/a.rs; ^s Done.; Z; s All tests pass.", "hole cargo test"),
         ];
+        // Who does the work makes no difference, so a subagent does all of it, or every second or third step.
+        let helped = table.iter().filter(|(s, _)| !s.contains('^')).flat_map(|(s, want)| (1..4).map(move |n| (by_a_subagent(s, n), *want)));
+        let table: Vec<(String, &str)> = table.iter().map(|(s, want)| (s.to_string(), *want)).chain(helped).collect();
+        assert!(table.iter().filter(|(s, _)| s.contains('^')).count() > 150);
         let wrong: Vec<String> = table.iter().map(|(s, want)| (s, want, brief(&open(&dir, s, false)))).filter(|(_, want, got)| got != *want).map(|(s, want, got)| format!("{s}\n    want {want:?}\n    got  {got:?}")).collect();
         assert!(wrong.is_empty(), "{} of {} wrong\n{}", wrong.len(), table.len(), wrong.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1225,6 +1256,8 @@ pub mod tests {
             ("e src/a.rs; - cargo test; s Done.; t Go on; e src/a.rs; + cargo test; e src/a.rs", ""),
             ("e src/a.rs; + cargo test; s Done.; t Go on; e src/a.rs", ""),
             ("e src/a.rs; - cargo test; - cargo test; - cargo test; e src/a.rs", "stuck cargo test"),
+            ("e src/a.rs; - cargo test; s Done.; t Go on; A; ^e src/a.rs; s It is at it.", "hole cargo test"),
+            ("e src/a.rs; + cargo test; s Done.; t Go on; A; ^e src/a.rs; s It is at it.", ""),
         ] {
             assert_eq!(brief(&open(&dir, script, true)), want, "{script}");
         }

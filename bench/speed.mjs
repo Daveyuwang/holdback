@@ -1,5 +1,5 @@
-// How fast and how light the workbench is, on made-up sessions: 25 in one repository, one of them with 24 MB and an
-// agent at work in it. The real program and the real page in Chrome, no model and nothing of the user's.
+// How fast and how light the workbench is, on made-up sessions: 25 in one repository, one of them with 24 MB, an agent
+// at work in it, and 40 subagents with 19 MB more. The real program and the real page in Chrome, no model and nothing of the user's.
 //
 //   node bench/speed.mjs                               this build
 //   node bench/speed.mjs --bin OLD --bin NEW           two programs side by side
@@ -52,12 +52,12 @@ const code = (lines) => Array.from({ length: lines }, (_, i) => line(i)).join("\
 
 /** Writes the record of a session as Claude Code does, with the copies of file contents that it keeps. */
 class Record {
-  constructor(path, cwd, id, at) {
-    Object.assign(this, { path, cwd, id, at, n: 0, rows: [] });
+  constructor(path, cwd, id, at, agent) {
+    Object.assign(this, { path, cwd, id, at, agent, n: 0, rows: [] });
   }
   row(type, message, more = {}) {
     this.at += 2 + Math.floor(rand() * 6);
-    this.rows.push(JSON.stringify({ parentUuid: `u${this.n}`, isSidechain: false, userType: "external", cwd: this.cwd, sessionId: this.id, version: "2.1.0", gitBranch: "main", type, message, uuid: `u${++this.n}`, timestamp: new Date(this.at * 1000).toISOString(), ...more }));
+    this.rows.push(JSON.stringify({ parentUuid: `u${this.n}`, isSidechain: !!this.agent, agentId: this.agent, userType: "external", cwd: this.cwd, sessionId: this.id, version: "2.1.0", gitBranch: "main", type, message, uuid: `u${++this.n}`, timestamp: new Date(this.at * 1000).toISOString(), ...more }));
   }
   ask(text) {
     this.row("user", { role: "user", content: text });
@@ -66,10 +66,23 @@ class Record {
     this.row("assistant", { role: "assistant", model: "made-up", content: [{ type: "text", text }], stop_reason: end ? "end_turn" : "tool_use" });
   }
   call(name, input, output, result = output) {
-    const id = `toolu_${this.id.slice(0, 4)}_${this.n}`;
+    const id = `toolu_${this.agent ?? this.id.slice(0, 4)}_${this.n}`;
     this.row("assistant", { role: "assistant", model: "made-up", content: [{ type: "thinking", thinking: "", signature: "x".repeat(600) }], stop_reason: "tool_use" });
     this.row("assistant", { role: "assistant", model: "made-up", content: [{ type: "tool_use", id, name, input }], stop_reason: "tool_use" });
     this.row("user", { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: output }] }, { toolUseResult: result });
+  }
+  /** Starts a subagent, which works while this one goes on. It reads more than it changes. */
+  help(files, n) {
+    const agent = `a${n}`;
+    const call = `toolu_${this.id.slice(0, 4)}_${this.n}`;
+    this.call("Agent", { description: `Look at the ${pick(WORDS)}`, prompt: "…", run_in_background: true }, "Launched.", { isAsync: true, status: "async_launched", agentId: agent });
+    const path = join(this.path.replace(/\.jsonl$/, ""), "subagents", `agent-${agent}.jsonl`);
+    const other = new Record(path, this.cwd, this.id, this.at, agent);
+    other.ask("Look around, then change what has to change");
+    for (let i = 0; i < 40; i++) other.step(files, i * 3 + (i % 4 ? 0 : 1));
+    other.say("Done.", true);
+    other.save();
+    writeFileSync(path.replace(/\.jsonl$/, ".meta.json"), JSON.stringify({ agentType: "general-purpose", description: `Look at the ${pick(WORDS)}`, toolUseId: call }));
   }
   step(files, i) {
     const file = join(this.cwd, pick(files));
@@ -122,6 +135,7 @@ function world() {
   for (let i = 0; large.rows.reduce((n, r) => n + r.length, 0) < 1e6 || i < 2000; i++) {
     if (i % 60 === 59) large.ask(`Now the ${pick(WORDS)} as well`);
     large.step(files.slice(0, 40), i);
+    if (i % 50 === 25) large.help(files.slice(0, 40), i);
     if (i % 200 === 199) large.save();
   }
   large.at = now - 20;

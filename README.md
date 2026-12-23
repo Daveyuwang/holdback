@@ -43,7 +43,7 @@ holdback
 
 **Follow a long task.** Each step of the plan has a row with the tests behind it, and an eye marks when you last looked. The board can also follow a number of your own, such as throughput. [Read the board](https://daveyuwang.github.io/holdback/en/long-tasks/)
 
-![A board for a job that has run for over nine hours. Three steps are verified, step 4 waits for a test run, the load test in step 5 keeps failing, and 17 tests are missing.](docs/oversight-board.png)
+![A board for a job that has run for over nine hours. Three steps are verified, step 4 waits for a test run, the load test in step 5 keeps failing, and 17 tests are missing. A row at the bottom shows when six subagents worked.](docs/oversight-board.png)
 
 **Keep private data on your computer.** A 28.7M-parameter model on your computer finds names, emails and keys, and the agent's provider gets placeholders such as `[PRIVATE_EMAIL_2]`. Replies are restored, so a file that the agent writes holds the real address. `holdback init` sets it up for every agent it finds. [How it works](https://daveyuwang.github.io/holdback/en/privacy/)
 

@@ -129,7 +129,7 @@ function Opened({ s, k, deeds }: { s: Session; k: number; deeds: Deeds }) {
 }
 
 /** The same session from further away: a row per step of the agent's plan, clock time from left to right. */
-export function Board({ s, board, deeds, block, setBlock, follow, kept }: { s: Session; board: Data; deeds: Deeds; block: number | null; setBlock: (k: number | null) => void; follow: () => void; kept: React.ReactNode }) {
+export function Board({ s, board, deeds, block, setBlock, follow, foot }: { s: Session; board: Data; deeds: Deeds; block: number | null; setBlock: (k: number | null) => void; follow: () => void; foot: React.ReactNode }) {
   const fresh = useNew();
   const axis = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState(700);
@@ -194,7 +194,7 @@ export function Board({ s, board, deeds, block, setBlock, follow, kept }: { s: S
           </button>
         </li>
       </ul>
-      {kept}
+      {foot}
     </section>
   );
 }

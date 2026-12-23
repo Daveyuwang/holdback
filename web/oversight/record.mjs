@@ -21,26 +21,28 @@ async function record(chrome, lang, end) {
   const file = `oversight-demo${end}.gif`;
   try {
     // As wide as the text of a page on GitHub, so that nothing is scaled.
-    const p = await visit(chrome, bench, { width: 820, height: 640, scale: 2, lang: lang === "zh" ? "zh-CN" : "en-US" });
-    await p.go("queue");
+    const look = (height) => visit(chrome, bench, { width: 820, height, scale: 2, lang: lang === "zh" ? "zh-CN" : "en-US" });
+    const board = await look(850);
+    await board.go("queue");
     await sleep(1500);
-    await p.shot(join(DOCS, `oversight-board${end}.png`));
+    await board.shot(join(DOCS, `oversight-board${end}.png`));
+    const p = await look(640);
     await p.go("discount");
     await sleep(1500);
     const frames = [];
     let last = "";
-    const look = async () => {
+    const take = async () => {
       const path = join(dir, `${frames.length}.png`);
       await p.shot(path);
       const now = createHash("sha256").update(readFileSync(path)).digest("hex");
       if (now !== last) frames.push([path, Date.now()]);
       last = now;
     };
-    await look();
+    await take();
     await p.focus();
     await p.press("Enter");
     const done = async () => !(await p.has(".hole, .tag")) && (await p.ghost()) !== "";
-    for (let settled = 0; settled < 8; settled = (await done()) ? settled + 1 : 0) await look();
+    for (let settled = 0; settled < 8; settled = (await done()) ? settled + 1 : 0) await take();
     const list = frames.map(([path, at], i) => {
       const lasts = i === 0 ? FIRST : i === frames.length - 1 ? LAST : Math.min(STILL, (frames[i + 1][1] - at) / 1000);
       return `file '${path}'\nduration ${lasts.toFixed(3)}\n`;

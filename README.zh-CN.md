@@ -43,7 +43,7 @@ holdback
 
 **盯住长任务。** 计划里的每一步占一行，旁边是它的测试，眼睛图标标出你上次看到哪里。看板还能盯住你关心的数字，比如吞吐量。[看懂看板](https://daveyuwang.github.io/holdback/zh/long-tasks/)
 
-![一个跑了九个多小时的任务的看板。前三步已经验证，第 4 步等着跑测试，第 5 步的压测一直失败，测试少了 17 个。](docs/oversight-board.zh-CN.png)
+![一个跑了九个多小时的任务的看板。前三步已经验证，第 4 步等着跑测试，第 5 步的压测一直失败，测试少了 17 个。底部一行是六个子 agent 的工作时间。](docs/oversight-board.zh-CN.png)
 
 **把隐私数据留在本机。** 本机运行一个 2870 万参数的模型，找出姓名、邮箱和密钥，模型服务商只会收到 `[PRIVATE_EMAIL_2]` 这样的占位符。回复会还原，所以 agent 写进文件的仍是真实地址。`holdback init` 会给找到的每个 agent 配好。[工作原理](https://daveyuwang.github.io/holdback/zh/privacy/)
 

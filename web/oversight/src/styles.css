@@ -123,6 +123,10 @@ button.name:hover { text-decoration: underline; text-underline-offset: 3px; text
 .dense .dot:not(.last) { width: 8px; height: 8px; box-shadow: 0 0 0 1.5px var(--bg); }
 .dense .dot.fail:not(.last) { width: 7px; height: 7px; }
 .kept { top: calc(50% - 6px); width: 22px; height: 12px; border-radius: 3px; translate: -50% 0; background: var(--bar); }
+.agent { top: calc(50% - 1.5px + var(--y) * 7px); width: calc((var(--b) - var(--a)) * 100% - 1px); min-width: 4px; height: 3px; border-radius: 2px; background: var(--muted); }
+.agent.on { width: calc((1 - var(--a)) * 100% + var(--tag)); background: var(--pass); }
+.agent::after { content: ""; position: absolute; inset: -2px 0; }
+.agent:only-child::after { inset: -12px 0; }
 .state { position: relative; grid-area: 1 / 3; justify-self: end; padding-left: 12px; background: var(--bg); display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .state .ok, .plus { color: var(--ok); }
 .minus { color: var(--bad); }
@@ -155,7 +159,7 @@ button.tag:hover { background: var(--pen-hot); }
 .turn { position: absolute; top: 0; bottom: 0; left: calc(var(--a) * 100%); width: 1px; background: var(--line); }
 .gap { position: absolute; z-index: 1; top: -4px; bottom: -4px; left: calc(var(--a) * 100%); width: calc((var(--b) - var(--a)) * 100%); border-radius: 8px; background: repeating-linear-gradient(135deg, var(--line) 0 1.5px, var(--bg) 1.5px 7px); display: grid; place-items: center; }
 .gap span { padding: 3px 9px; border-radius: 7px; background: var(--bg); color: var(--ink); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-.seg { transform-origin: left; }
+.seg, .agent { transform-origin: left; }
 
 /* Motion shows what just changed. The picture comes in from the left once. After that, a new mark grows where something
    happened, the others make room, and what is no longer open turns green and goes. */
@@ -166,7 +170,7 @@ button.tag:hover { background: var(--pen-hot); }
 .hole { clip-path: inset(-8px round 16px); }
 .dot.last .i { stroke-dasharray: 24; transition: stroke-dashoffset .22s .06s ease-out; }
 @starting-style {
-  .tape .seg { scale: 0 1; }
+  .tape :is(.seg, .agent) { scale: 0 1; }
   .tape .dot { scale: 0; }
   .tape .dot.last .i { stroke-dashoffset: 24; }
   .tape :is(.tick, .kept, .job, .thread, .line, .tag), .over > * { opacity: 0; }

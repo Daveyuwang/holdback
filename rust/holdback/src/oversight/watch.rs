@@ -546,7 +546,16 @@ mod tests {
         });
         let heard = heard.expect("the page hears that the session went on");
         assert!(heard["list"] != list.as_str() && heard["one"] != one.as_str(), "{heard}");
-        assert_eq!((heard["list"].as_str().unwrap(), heard["one"].as_str().unwrap()), (mark("/api/sessions".into()).await.as_str(), mark(session).await.as_str()));
+        assert_eq!((heard["list"].as_str().unwrap(), heard["one"].as_str().unwrap()), (mark("/api/sessions".into()).await.as_str(), mark(session.clone()).await.as_str()));
+        // A subagent writes to a record of its own.
+        let mut helper = Scribe::new(Path::new(&s.id), &s.dir, crate::oversight::mail::now_ms() / 1000, 3000).agent("Look around");
+        let (list, one) = (mark("/api/sessions".into()).await, mark(session.clone()).await);
+        let (heard, ()) = tokio::join!(within(3000, news(&list, &one)), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            helper.edit("src/a.rs", "1", "2");
+        });
+        let heard = heard.expect("the page hears of what the subagent did");
+        assert!(heard["one"] != one.as_str(), "{heard}");
         std::fs::remove_file(&s.id).unwrap();
         assert_eq!(within(3000, news("1", heard["one"].as_str().unwrap())).await.unwrap()["one"], "0", "the record is gone");
     }

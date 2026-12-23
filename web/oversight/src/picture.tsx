@@ -116,34 +116,66 @@ export const Around = ({ p, children }: { p: Pick<Picture, "turns" | "commits" |
   </div>
 );
 
-/** `guard` is false while nothing keeps values here, and "next" once the user switched that on. */
-export function Kept({ p, n, open, guard }: { p: Pick<Picture, "kept">; n: number; open: () => void; guard: boolean | "next" | null }) {
-  if (!n && (guard === true || guard === null)) return null;
+/** The subagents: one on the line, and those that worked at the same time beside it. */
+function Agents({ agents }: Pick<Picture, "agents">) {
+  const free: number[] = [];
+  const line = agents.map(([a, b]) => {
+    let i = free.findIndex((end) => end <= a);
+    if (i < 0) i = free.length < 4 ? free.length : free.indexOf(Math.min(...free));
+    free[i] = Math.max(b, a + 0.01);
+    return i;
+  });
+  const n = agents.filter(([, , , atWork]) => atWork).length;
+  return (
+    <li className="lane" data-agents>
+      <span className="name say">{L("Subagents", "子 agent")}</span>
+      <div className="track">
+        {agents.map(([a, b, what, atWork], i) => (
+          <i key={i} className={`agent${atWork ? " on" : ""}`} style={{ "--a": a, "--b": b, "--y": [0, 1, -1, 2][line[i]] }} data-tip={what} />
+        ))}
+      </div>
+      <span className="state">
+        {n > 0 && <i className="pulse" />}
+        {agents.length}
+        {n > 0 && <span className="sr">{L(`${n} at work`, `${n} 个在工作`)}</span>}
+      </span>
+    </li>
+  );
+}
+
+/** Who helped, and what stayed on this computer. `guard` is false while nothing keeps values here, and "next" once the
+    user switched that on. */
+export function Foot({ p, n, open, guard }: { p: Pick<Picture, "agents" | "kept">; n: number; open: () => void; guard: boolean | "next" | null }) {
+  const kept = n > 0 || guard === false || guard === "next";
+  if (!kept && !p.agents.length) return null;
   return (
     <ul className="group">
-      <li className="lane" data-kept>
-        <button className="name say" onClick={open}>
-          {L("Kept here", "留在本机")}
-        </button>
-        <div className="track">
-          {p.kept.map(([x, source], i) => (
-            <i key={i} className="kept" style={at(x)} data-tip={source} />
-          ))}
-        </div>
-        <span className="state">
-          {n > 0 ? n : guard === "next" ? L("From the next session", "下个会话起") : (
-            <button className="btn sm" onClick={open}>
-              {L("Turn on", "开启")}
-            </button>
-          )}
-        </span>
-      </li>
+      {p.agents.length > 0 && <Agents agents={p.agents} />}
+      {kept && (
+        <li className="lane" data-kept>
+          <button className="name say" onClick={open}>
+            {L("Kept here", "留在本机")}
+          </button>
+          <div className="track">
+            {p.kept.map(([x, source], i) => (
+              <i key={i} className="kept" style={at(x)} data-tip={source} />
+            ))}
+          </div>
+          <span className="state">
+            {n > 0 ? n : guard === "next" ? L("From the next session", "下个会话起") : (
+              <button className="btn sm" onClick={open}>
+                {L("Turn on", "开启")}
+              </button>
+            )}
+          </span>
+        </li>
+      )}
     </ul>
   );
 }
 
-/** A session, or one block of its board: a row per check, a row per file, and what stayed on this computer. */
-export function Tape({ p, open, deeds, kept, busy, more, setMore }: { p: Picture; open: Item[]; deeds: Deeds; kept?: React.ReactNode; busy?: string | null; more: boolean; setMore?: (more: boolean) => void }) {
+/** A session, or one block of its board: a row per check, a row per file, and the last rows. */
+export function Tape({ p, open, deeds, foot, busy, more, setMore }: { p: Picture; open: Item[]; deeds: Deeds; foot?: React.ReactNode; busy?: string | null; more: boolean; setMore?: (more: boolean) => void }) {
   const flat = !setMore;
   const fresh = useNew();
   const of = (key: string) => open.find((i) => i.key === key);
@@ -202,7 +234,7 @@ export function Tape({ p, open, deeds, kept, busy, more, setMore }: { p: Picture
           )}
         </ul>
       )}
-      {kept}
+      {foot}
     </section>
   );
 }

@@ -29,7 +29,7 @@ holdback 会漏掉什么，哪些内容仍会离开电脑，审查又看不到�
 
 - holdback 对照的是说法、运行和改动，不会替你读代码找错误。通过的测试没有发现的错误，它看不到；没有[覆盖率报告](project.md#使用覆盖率报告)时，没测到的代码里的错误也看不到。
 - holdback 不认识的脚本可能就是测试。其中一部分页面会问你，[其余的请写明](project.md#写明你的检查命令)。
-- Claude Code 的子 agent 有自己单独的记录，holdback 目前还不读。
+- Claude Code 的子 agent 如果有自己单独的 worktree，改的就是另一份代码。holdback 不计入它，也看不到它的分支何时合并。
 
 [它是怎样测试的](../report-oversight.md)
 

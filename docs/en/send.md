@@ -15,6 +15,8 @@ The request is in the language of the session. Change it as you like. The arrow 
 | Codex, when its version has `codex queue` | They join the session's queue |
 | OpenCode, a closed session, or one without the plugin | The button copies them |
 
+Your words and the stop button reach the agent itself. They do not reach its subagents in the background.
+
 A `claude -p` run can take a message while it works. It ends when it is done, so nothing waits for you after that.
 
 ## What you can rely on

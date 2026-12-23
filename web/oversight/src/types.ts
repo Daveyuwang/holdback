@@ -48,6 +48,7 @@ export type Picture = {
   commits: [x: number, message: string][];
   gaps: [from: number, to: number, steps: number][];
   kept: [x: number, source: string][];
+  agents: [from: number, to: number, what: string, atWork: boolean][];
 };
 
 export type Job = { k: number; a: number; b: number; from: number; to: number; state: "pass" | "wait" | "plain" | "now"; empty: boolean };
@@ -65,6 +66,8 @@ export type Session = Picture & {
   started: number | null;
   ended: number | null;
   running: boolean;
+  /** The session's own agent is at work, and can be told to stop. */
+  stops: boolean;
   asking: boolean;
   busy: string | null;
   reach: "send" | "copy";

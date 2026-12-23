@@ -264,7 +264,8 @@ impl Desk {
         let (Post { ear, hooked, sent, waiting }, now) = (mail.look(), now_ms() / 1000);
         let later = Self::later(repo, trace, &s.path, all, commits);
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
-        let running = super::picture::is_running(&trace.marks, touched, now, &sent);
+        let (own, helpers) = super::picture::at_work(&trace.marks, touched, now, &sent);
+        let running = own || helpers > 0;
         let reach = match s.harness {
             "claude" => ear || (hooked && (running || now.saturating_sub(touched) < SETTLES)),
             "codex" => self.codex().is_some(),
@@ -283,7 +284,7 @@ impl Desk {
         let reports = super::coverage::reports(repo, cfg, self.report.as_deref());
         let stamps: Vec<Option<Stamp>> = files.iter().chain(&reports).chain([&super::steer::locks_path(repo)]).map(|p| look.stamp(p)).collect();
         let later_commits = later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b);
-        let key = hash((Arc::as_ptr(trace) as usize, running, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
+        let key = hash((Arc::as_ptr(trace) as usize, own, helpers, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
         let mark = hash((key, reach, lost, &waiting, mail.tip(0), kept["sessions"][&*id].to_string(), &s.title));
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
             return Now { view, reach, lost, waiting, mark };
@@ -467,7 +468,7 @@ impl Desk {
     pub fn stop(&self, id: &str) -> Result<std::result::Result<String, Unsent>> {
         let (s, Now { view, .. }, _) = self.one(id)?;
         let mail = Mailbox::of(&self.state, id);
-        if s.harness != "claude" || !view.running || !mail.hooked() {
+        if s.harness != "claude" || !view.own || !mail.hooked() {
             return Ok(Err(Unsent::Away));
         }
         Ok(Ok(mail.stop()?))
@@ -617,6 +618,10 @@ impl Desk {
         let mut trace = trace::parse_session_with_config(&path, &cfg).ok()?;
         if let Some(t) = trace.turns.last_mut().filter(|t| !told.is_empty() && t.assistant_texts.last().is_none_or(|l| l.trim() != told.trim())) {
             t.assistant_texts.push(told.to_string());
+        }
+        if trace.marks.agents.iter().any(|a| super::picture::is_at_work(a, now_ms() / 1000)) {
+            // The agent has stopped to wait for them, and more is to come.
+            return None;
         }
         trace.marks.unfinished = false;
         let commits = trace.marks.ended.map(|at| repo.commits_since(at)).unwrap_or_default();
@@ -802,7 +807,8 @@ mod tests {
         let c = Computer::new("desk-stop");
         let id = c.session("one", 60, "e src/a.rs; > cargo test");
         let (desk, state) = (c.desk(), c.dir.join("state"));
-        let hook = |name: &str| crate::oversight::mail::answer(&state, &json!({"hook_event_name": name, "transcript_path": id}), &|_, _| None);
+        let hears = |id: &str, name: &str| crate::oversight::mail::answer(&state, &json!({"hook_event_name": name, "transcript_path": id}), &|_, _| None);
+        let hook = |name: &str| hears(&id, name);
         assert_eq!(desk.session(&id, None, None).unwrap()["reach"], "copy", "no hooks in this session");
         assert_eq!(desk.stop(&id).unwrap(), Err(Unsent::Away));
         hook("SessionStart");
@@ -812,6 +818,10 @@ mod tests {
         desk.stop(&id).unwrap().unwrap();
         assert_eq!(hook("PostToolUse").unwrap()["continue"], false);
         assert_eq!(desk.stop(&c.session("two", 9000, OPEN)).unwrap(), Err(Unsent::Away), "it has stopped by itself");
+        let helped = c.session("three", 60, "A; ^e src/a.rs; s It is at it.");
+        hears(&helped, "SessionStart");
+        assert_eq!(desk.session(&helped, None, None).unwrap()["running"], true);
+        assert_eq!(desk.stop(&helped).unwrap(), Err(Unsent::Away), "only its subagent is at work");
     }
 
     #[test]
@@ -916,6 +926,9 @@ mod tests {
         assert_eq!(about, "Rerun cargo test");
         assert_eq!(line, "holdback: Rerun cargo test. Type /holdback:next to hand it to Claude");
         assert_eq!(c.desk().hint(&c.session("two", 60, CLEAN), "All tests pass."), None);
+        // A subagent is still at work, so more is to come.
+        assert_eq!(c.desk().hint(&c.session("three", 60, "e src/a.rs; + cargo test; A; ^e src/a.rs"), "All tests pass."), None);
+        assert!(c.desk().hint(&c.session("four", 60, "e src/a.rs; + cargo test; A; ^e src/a.rs; ^s Done.; Z"), "All tests pass.").is_some());
         assert_eq!(c.desk().hint("/etc/passwd", "x"), None);
     }
 
