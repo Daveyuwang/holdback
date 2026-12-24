@@ -523,8 +523,13 @@ static LOGIN: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)(?:\b(?:log|sign)[ -]
 static CONNECT: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(?:connect|authenticate|melde)\b.*(?:\b(?:with|using|mit|avec|con)|/)\s*["'`(]*$"#));
 /// Words that make a number that of an account or a person, or stand near one by chance.
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i){OFFICIAL}|\b(?:account|acct|konto|bank|card)\b|账号|账户|帳號|帳戶")));
-/// What stands in front of a user, as in `reset the password for`, and not of a password.
+/// A longer way to it: `the password of the test user is`.
+static PASSWORD_OF: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)(?:{PASSWORD})\s+(?:of|for|to|von|für|de|del|pour)\b[^.!?。]{{1,60}}(?:\b(?:is|ist|est|es)\b|[:：=])\s*["'`]*$"#)));
+/// What stands in front of a user, as in `reset the password for`, and a name that a user has.
 static USER: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(?:for|of|user(?:name)?|für|von)\s+["'`(]*$"#));
+static USER_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"^\p{L}[\p{Ll}._-]{1,20}\d{1,4}$"));
+/// What a developer says about passwords is often the name of a method: `the password is SHA256 hashed`.
+static METHOD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:sha|md|aes|hs|rs|es|ps|rsa|ed|base|utf|oauth|bcrypt|scrypt|argon|crc|blake|chacha|pbkdf|hmac)[-_]?\d{1,4}(?:[-_]?\w{1,6})?$"));
 /// A US social security number, and a Chinese identity number with the date of birth in it.
 static IDENTITY: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:\d{3}-\d{2}-\d{4}|\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])$"));
@@ -577,20 +582,13 @@ pub fn whole_word<'a>(text: &'a str, sp: &Span) -> &'a str {
 pub fn care(text: &str, sp: &Span) -> Care {
     let (from, to) = widened(text, sp, in_number);
     let plain = text[sp.start..sp.end].replace(['\u{a0}', '\u{202f}'], " ");
-    let user = || sp.label == "secret" && mixed(&plain) && USER.is_match(chars_before(text, sp.start, 40)).unwrap_or(false);
+    let value = whole_word(text, sp);
+    if METHOD.is_match(value).unwrap_or(false) || sp.label == "private_email" && plain.contains('@') {
+        return Care::Open;
+    }
+    let user = || USER_NAME.is_match(&plain).unwrap_or(false) && USER.is_match(chars_before(text, sp.start, 40)).unwrap_or(false);
     if sp.label == "secret" && !user() || text[from..to].split(|c| !in_number(c)).any(holds_card) || [&*IBAN, &*IDENTITY].iter().any(|shape| shape.is_match(&plain).unwrap_or(true)) {
         return Care::Guard;
-    }
-    let value = whole_word(text, sp);
-    // These say by their form what they are, when they have it.
-    let formed = match &*sp.label {
-        "private_email" => value.contains('@') || plain.contains('@'),
-        "private_url" => plain.contains(['.', '/']),
-        "private_address" | "private_date" => !value.split_whitespace().any(mixed),
-        _ => value.starts_with('+'),
-    };
-    if formed {
-        return Care::Open;
     }
     let from = value.as_ptr() as usize - text.as_ptr() as usize;
     let after = &text[from + value.len()..];
@@ -602,10 +600,22 @@ pub fn care(text: &str, sp: &Span) -> Care {
     let says = |words: &Regex, part: &str| words.is_match(part).unwrap_or(true);
 
     let name = value.matches('-').count() < 2 && value.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '.' | '-' | '\'' | '’' | '·'));
-    let number = value.contains(|c: char| c.is_ascii_digit());
     // An ordinary word is a password only when the sentence says so: `the password is Harbor`, not `the password, Maya`.
     let given = PASSWORD_BEFORE.captures(before).ok().flatten().is_some_and(|found| !name || !found[1].trim().is_empty());
-    if given || says(&PASSWORD_AFTER, after) || says(&LOGIN, before) && !after.starts_with(['\'', '’']) || !name && says(&CONNECT, before) {
+    if given || says(&PASSWORD_OF, before) {
+        return Care::Guard;
+    }
+    // These say by their form what they are, when they have it.
+    let formed = match &*sp.label {
+        "private_url" => plain.contains(['.', '/']),
+        "private_address" | "private_date" => !value.split_whitespace().any(mixed),
+        _ => value.starts_with('+'),
+    };
+    if formed {
+        return Care::Open;
+    }
+    let number = value.contains(|c: char| c.is_ascii_digit());
+    if says(&PASSWORD_AFTER, after) || says(&LOGIN, before) && !after.starts_with(['\'', '’']) || !name && says(&CONNECT, before) {
         return Care::Guard;
     }
     if number && (says(&OFFICIAL_BEFORE, before) || says(&OFFICIAL_AFTER, after)) {
@@ -1212,6 +1222,10 @@ mod tests {
             ("パスワードは «Kumquat4821» です", person),
             ("Пароль: «Kumquat»", person),
             ("Password\n\n«Kumquat4821»", person),
+            ("The password of the test user is «Lantern»", person),
+            ("The password for the shop is «Kumquat4821»", person),
+            ("The password is «27 Harbor Street»", "private_address"),
+            ("Check the usage for «AKIAQ7ZB4T2MXW9LRV4C» please", "secret"),
             ("비밀번호는 «Kumquat4821»", "private_address"),
         ] {
             assert_eq!(care(text, label), super::Care::Guard, "{text}");
@@ -1245,6 +1259,9 @@ mod tests {
             ("My passport says «17 March 1984»", "private_date"),
             ("The password page is «www.example.org/reset»", "private_url"),
             ("It took «12.5s»", "account_number"),
+            ("密码是 «SHA256» 加密的", person),
+            ("密码是 «argon2id» 加密的", "secret"),
+            ("The password reset for customers is «Maya»'s job", person),
             ("The run used «n=24.3k» tokens", "account_number"),
         ] {
             assert_eq!(care(text, label), super::Care::Open, "{text}");

@@ -1059,14 +1059,16 @@ impl Vault {
     /// Whether `sp` is a password or an official number of the user, or has been one before in the hook session. The detector
     /// can find another part of it each time, so whole words count.
     fn guard(&mut self, text: &str, sp: &Span, session: &str) -> bool {
-        let (value, word) = (&text[sp.start..sp.end], whole_word(text, sp));
+        let (value, word) = (&text[sp.start..sp.end], whole_word(text, sp).trim_matches(|c: char| !c.is_alphanumeric()));
         if care(text, sp) != Care::Guard {
-            let touches = |known: &String| known == value || known.len() >= 4 && word.contains(known.as_str()) || value.len() >= 4 && known.contains(value);
-            return self.guarded.get(session).is_some_and(|known| known.iter().any(touches));
+            // A word can hold a password, such as `tilda:Harbor42`. A longer number is another one, and a name that is a part of
+            // a password is still that of a person.
+            let holds = |known: &String| known == word || known.len() >= 6 && known.contains(char::is_alphabetic) && word.contains(known.as_str());
+            return self.guarded.get(session).is_some_and(|known| known.iter().any(holds));
         }
         if self.guarded.entry(session.to_owned()).or_default().insert(word.to_owned()) && let Some(typed) = self.typed.get_mut(session) {
             let before = typed.values.len();
-            typed.values.retain(|open| !(open == value || open.len() >= 4 && word.contains(open.as_str())));
+            typed.values.retain(|open| open != value && open != word);
             self.dirty |= typed.values.len() < before;
         }
         true
@@ -1165,10 +1167,18 @@ impl Vault {
         if self.echoes.len() >= CACHE_LIMIT {
             self.echoes.clear();
         }
-        for line in said.iter().flat_map(|text| text.lines()) {
-            let again: Vec<String> = held.iter().filter(|value| !whole_matches(line, value).is_empty()).cloned().collect();
-            if !again.is_empty() {
-                self.echoes.insert(self.line(session, line), again);
+        for text in said {
+            let (mut from, mut to, mut line) = (0, 0, 0);
+            for (at, value) in held.iter().flat_map(|value| whole_matches(text, value).into_iter().map(move |at| (at, value))) {
+                if at < from || to <= at {
+                    from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                    to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                    line = self.line(session, &text[from..to]);
+                }
+                let values = self.echoes.entry(line).or_default();
+                if !values.contains(value) {
+                    values.push(value.clone());
+                }
             }
         }
     }
@@ -1260,6 +1270,7 @@ impl Vault {
 
     pub fn forget_checked(&mut self, session: &str) {
         self.checked.remove(session);
+        self.prompted.remove(session);
         self.told.remove(session);
     }
 

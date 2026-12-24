@@ -1230,6 +1230,17 @@ pub(crate) mod tests {
             println!("{kind}: {found} of {} found in a file, {left} times one leaves, {lent} times one that the sentence tells reaches a server", values.len());
             assert!(found * 10 >= values.len() * 7 && left * 50 <= found && lent * 50 <= found, "{kind}: {found} found, {left} left, {lent} lent");
         }
+        // a name and a number that stand in a password too
+        for text in ["The password is Maya1984", "My PIN is 4821."] {
+            answer(&mut vault, &typed("parts", text)).unwrap();
+            sent(&mut vault, "parts", text);
+        }
+        for (text, hidden) in [("Ask Maya about the refund.", false), ("Look up order 48210397 for me.", true)] {
+            answer(&mut vault, &typed("parts", text)).unwrap();
+            let said = sent(&mut vault, "parts", text);
+            assert!(said == text || hidden, "{said}");
+            assert_eq!(gets(&mut vault, "parts", "mcp__shop__order", &said), text);
+        }
         // a word that was a name until the user called it their password
         for (n, text) in ["Ask Kumquat about it.", "My password is Kumquat", "Please ask Kumquat about the refund."].into_iter().enumerate() {
             answer(&mut vault, &typed("later", text)).unwrap();
@@ -1262,11 +1273,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// What is piped into a terminal's `claude` is its first prompt. After that the user types.
+    /// What is piped into a terminal's `claude` is its first prompt, also when it takes up an earlier session. After that the
+    /// user types.
     #[test]
     fn a_pipe_brings_the_first_prompt_only() {
         let mut vault = new_vault();
+        answer(&mut vault, &typed("sess-A", "Hello there.")).unwrap();
         for (first, address) in [(true, "omar.haddad@example.org"), (false, "lena.fischer@example.org")] {
+            if first {
+                answer(&mut vault, &json!({"hook_event_name": "SessionStart", "session_id": "sess-A", "source": "resume"})).unwrap();
+            }
             let text = format!("Mail {address} today.");
             let mut event = typed("sess-A", &text);
             event["piped"] = json!(true);
