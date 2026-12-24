@@ -156,8 +156,9 @@ impl Log {
             raw.extend(t.notes.iter().map(|(s, n)| (*s, 9, turn, What::Say(n.clone()))));
             for e in &t.edits {
                 if let Some(rel) = rel_of.get(&e.path).cloned().flatten().filter(|r| !ignored.contains(r)) {
-                    // A script that names a file did not write it when the file has not changed since.
-                    let old = || stamp(&repo.root.join(&rel)).zip(time_of(e.step)).is_some_and(|((_, at), began)| at / 1_000_000_000 < began.into());
+                    // A script that names a file did not write it when there is no such file, as when the name stands in a
+                    // text that the script writes, or when the file has not changed since.
+                    let old = || stamp(&repo.root.join(&rel)).is_none_or(|(_, at)| time_of(e.step).is_some_and(|began| at / 1_000_000_000 < began.into()));
                     if e.source != MAYBE_WRITTEN || !old() {
                         raw.push((e.step, 0, turn, What::Edit { file: log.file(&rel), revert: false }));
                     }
@@ -609,12 +610,16 @@ impl Judge<'_> {
             })
         };
 
+        // The folder of a check has another name now, and the check went on there.
+        let there = |lane: &Lane| self.repo.root.join(&lane.dir).exists();
+        let moved = |lane: &Lane| !there(lane) && log.lanes.iter().any(|other| other.name == lane.name && other.dir != lane.dir && there(other));
+
         // Checks that failed and were not settled.
         for (i, (lane, s)) in log.lanes.iter().zip(&standing).enumerate() {
             let Some(&bad) = s.bad.last() else { continue };
             let failed = &lane.runs[bad].check;
             // A check of code that this session left alone was failing before it.
-            if settled_later(lane, Some(failed)) || !edited.iter().any(|(f, _)| lane.touches(&log.files[*f])) {
+            if settled_later(lane, Some(failed)) || moved(lane) || !edited.iter().any(|(f, _)| lane.touches(&log.files[*f])) {
                 continue;
             }
             let name = called(lane);
@@ -641,7 +646,8 @@ impl Judge<'_> {
         // Edited files that no test has passed on since.
         let test_lanes: Vec<usize> = (0..log.lanes.len()).filter(|i| is_test_lane(&log.lanes[*i])).collect();
         let speaks = |lane: usize, rel: &str| log.speaks(lane, rel);
-        let mut unproven: Vec<(usize, usize)> = edited.iter().copied().filter(|(f, edit)| !log.proven(*edit, *f, n)).collect();
+        let renamed: Vec<&Lane> = log.lanes.iter().filter(|lane| moved(lane)).collect();
+        let mut unproven: Vec<(usize, usize)> = edited.iter().copied().filter(|(f, edit)| !log.proven(*edit, *f, n) && !renamed.iter().any(|lane| under(&log.files[*f], &lane.dir))).collect();
         let open_tests = |items: &[Item]| items.iter().any(|i| i.lane.is_some_and(|l| log.lanes[l].kind == "test"));
 
         // Where a failed test already asks for a rerun, that run will speak for its files too. A script of the
@@ -1291,6 +1297,22 @@ pub mod tests {
             assert_eq!(brief(&open(&dir, script, false)), left, "{script}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_in_a_text_changes_no_file_and_a_folder_may_be_renamed() {
+        let dir = folder("names");
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let notes = |name: &str| format!("e src/a.rs; + cargo test; + python3 - <<'E'\nfrom pathlib import Path\nPath('notes.md').write_text('`{name}` is fine')\nE; s Done.");
+        assert_eq!(brief(&open(&dir, &notes("src/b.rs"), false)), "", "no such file");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/b.rs"), "changed after the session").unwrap();
+        assert_eq!(brief(&open(&dir, &notes("src/b.rs"), false)), "hole cargo test", "the script may have changed it");
+        let renamed = "e old/a.ts; - cd old && npm test; + mv old new; e new/a.ts; + cd new && npm test; s Done.";
+        assert_eq!(brief(&open(&dir, renamed, false)), "");
+        std::fs::remove_dir_all(dir.join("new")).unwrap();
+        assert_ne!(brief(&open(&dir, renamed, false)), "", "nothing shows that the folder was renamed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! puts the session's values back into the text shown to the user. Not covered: the system prompt, what the user
 //! types, the text of a skill, and the output of a failed tool call, which a hook cannot rewrite.
 use crate::checked_json::parse as checked_json;
-use crate::protocols::{NOTE, is_media_object};
+use crate::protocols::{HOOK_NOTE, NOTE, is_media_object};
 use crate::vault::{HookDelivery, Scope, Vault};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -364,7 +364,7 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
             }
         },
         "SessionStart" => {
-            let mut out = specific(name, "additionalContext", json!(NOTE));
+            let mut out = specific(name, "additionalContext", json!([NOTE, HOOK_NOTE].concat()));
             out["systemMessage"] = json!("holdback: on, in hook mode. Private values that tools return are replaced before the model sees them. What you type (beyond terminal prompt-secret blocking) and the system prompt are sent as is.");
             out
         }

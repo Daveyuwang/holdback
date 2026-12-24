@@ -184,6 +184,9 @@ pub struct HookDelivery {
 
 pub struct Vault {
     detector: Detector,
+    /// The name of the user's home folder. Hook mode leaves it: Claude Code sends the path of the working directory in the
+    /// system prompt, which no hook sees, and an edit of a file by a path with a placeholder fails.
+    login: Option<String>,
     to_ph: HashMap<String, String>,
     to_val: HashMap<String, String>,
     meta: HashMap<String, EntryMeta>, // placeholder -> session and timestamps
@@ -228,6 +231,7 @@ impl Vault {
         let counter = 100 + micros as usize % 800;
         Vault {
             detector,
+            login: crate::setup::home_dir().file_name().and_then(|name| name.to_str()).map(str::to_string),
             to_ph: HashMap::new(),
             to_val: HashMap::new(),
             meta: HashMap::new(),
@@ -696,11 +700,11 @@ impl Vault {
 
     /// The parts of `text` to replace, in order, each with its placeholder: the values the user always replaces,
     /// what the detector and the rules found, then values known from the same session that the detector missed here.
-    /// Placeholders already in the text are left alone. `log` notes each value that the saved map does not hold yet
-    /// in `sightings.log`: hook mode is about to hand them out, which saves them.
-    fn replacements_in(&mut self, text: &str, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
+    /// Placeholders already in the text are left alone. `hook` is true for hook mode, which leaves the login name and notes
+    /// each value that the saved map does not hold yet in `sightings.log`: it is about to hand them out, which saves them.
+    fn replacements_in(&mut self, text: &str, session: Option<&str>, hook: bool) -> Result<Vec<(usize, usize, String)>> {
         let spans = self.spans(text)?;
-        self.replace_spans(text, spans, session, log)
+        self.replace_spans(text, spans, session, hook)
     }
 
     /// A detector can see only fragments of a credential that this session already knows.
@@ -729,8 +733,9 @@ impl Vault {
         }
     }
 
-    fn replace_spans(&mut self, text: &str, mut spans: Vec<Span>, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
+    fn replace_spans(&mut self, text: &str, mut spans: Vec<Span>, session: Option<&str>, hook: bool) -> Result<Vec<(usize, usize, String)>> {
         let session_key = session.unwrap_or("");
+        let login = self.login.clone().filter(|_| hook);
         let [text_id, _] = self.id(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
@@ -747,13 +752,14 @@ impl Vault {
             let value = &text[sp.start..sp.end];
             if WHOLE_PLACEHOLDER.is_match(value.trim()).unwrap_or(false)
                 || self.lists.keep.contains(value)
+                || login.as_deref() == Some(value)
                 || self.lists.kinds.contains(&sp.label)
                 || listed.iter().any(|&(s, e)| s <= sp.start && sp.end <= e)
             {
                 continue;
             }
             let saved = self.to_ph.get(value).and_then(|ph| self.meta.get(ph)).is_some_and(|m| m.saved);
-            if log && !saved && logged.insert(value) {
+            if hook && !saved && logged.insert(value) {
                 self.log_sighting(&sp.label, value, &context(text, sp.start, sp.end))?;
             }
             let fresh = !self.to_ph.contains_key(value);
@@ -775,7 +781,7 @@ impl Vault {
             && let Some(known) = self.active.get(session_key)
         {
             for value in known {
-                if memmem::find(text.as_bytes(), value.as_bytes()).is_none() || !self.spreads(value, session_key) {
+                if login.as_ref() == Some(value) || memmem::find(text.as_bytes(), value.as_bytes()).is_none() || !self.spreads(value, session_key) {
                     continue;
                 }
                 for at in whole_matches(text, value) {
@@ -804,11 +810,11 @@ impl Vault {
 
     /// Replace private values with placeholders, scoping known-value spread to `session`, and add each placeholder
     /// written to `wrote`.
-    fn rewrite(&mut self, text: &str, session: Option<&str>, log: bool, wrote: &mut HashSet<String>) -> Result<String> {
+    fn rewrite(&mut self, text: &str, session: Option<&str>, hook: bool, wrote: &mut HashSet<String>) -> Result<String> {
         if text.trim().is_empty() {
             return Ok(text.to_string());
         }
-        let found = self.replacements_in(text, session, log)?;
+        let found = self.replacements_in(text, session, hook)?;
         Ok(Self::substitute(text, &found, wrote))
     }
 
@@ -1814,6 +1820,20 @@ mod tests {
         // outside the scope both forms stay as they are, and each counts as kept
         let (out, kept) = vault.restore(&text, false, &Scope::Request(&HashSet::new()));
         assert_eq!((out, kept), (text.clone(), 2));
+    }
+
+    /// Claude Code sends the login name in the system prompt, which no hook sees. The proxy replaces it there and everywhere.
+    #[test]
+    fn only_hook_mode_leaves_the_login_name() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        vault.login = Some("mlindqvist".into());
+        let text = "cd /Users/mlindqvist/code/app\ncp /Users/hkovacs/notes.txt /Users/mlindqvist/";
+        for _ in 0..2 {
+            let hooked = vault.redact_in(text, Some("a session")).unwrap();
+            assert!(hooked.starts_with("cd /Users/mlindqvist/code/app\n") && hooked.ends_with(" /Users/mlindqvist/") && !hooked.contains("hkovacs"), "{hooked}");
+            let sent = vault.redact_proxy(text, "a conversation", "anthropic", None, false, &mut HashSet::new()).unwrap();
+            assert!(!sent.contains("mlindqvist") && !sent.contains("hkovacs"), "{sent}");
+        }
     }
 
     /// The saved map keeps the sessions that hook mode handed each placeholder to, so after a restart the

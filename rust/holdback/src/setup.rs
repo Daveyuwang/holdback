@@ -15,8 +15,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIN_PLUGIN: &str = "0.3.0";
 /// The oldest plugin that carries messages from the workbench to a session.
 const MESSAGE_PLUGIN: &str = "1.1.0";
-/// An older plugin refuses most built-in tools in hook mode.
-const TOOLS_PLUGIN: &str = "1.1.11";
+/// In hook mode an older plugin leaves what failed commands print, and one from before 1.1.11 refuses most built-in tools.
+const HOOK_PLUGIN: &str = "1.2.0";
 const UPDATE_PLUGIN: &str = "claude plugin marketplace update holdback && claude plugin update holdback@holdback";
 /// Where Claude Code finds the plugin. HOLDBACK_MARKETPLACE overrides it, for a local checkout.
 const MARKETPLACE: &str = "Daveyuwang/holdback";
@@ -1611,8 +1611,8 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                             let mut detail = format!("plugin {ver} ({scope} scope), {mode}");
                             if older(ver, MESSAGE_PLUGIN) {
                                 detail += &format!(". The workbench sends messages through plugin {MESSAGE_PLUGIN} or later: {UPDATE_PLUGIN}");
-                            } else if hooks_env && older(ver, TOOLS_PLUGIN) {
-                                detail += &format!(". Hook mode runs search, skills and subagents with plugin {TOOLS_PLUGIN} or later: {UPDATE_PLUGIN}");
+                            } else if hooks_env && older(ver, HOOK_PLUGIN) {
+                                detail += &format!(". Hook mode runs every tool and checks failed commands with plugin {HOOK_PLUGIN} or later: {UPDATE_PLUGIN}");
                             }
                             Check::new("harness claude", Some(true), detail, "")
                         }

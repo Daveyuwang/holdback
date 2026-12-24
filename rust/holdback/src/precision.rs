@@ -67,6 +67,8 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // `passport` and `report` are other words
         r#"(?i)(?:(?<![a-z])|(?<=\bpg))port["']?[ \t]*[:=][ \t]*["']?(\d{2,5})(?!\d)|端口[ \t：:]{0,2}(\d{2,5})(?!\d)"#,
         r"(?i)\b(?:no-?reply|do-?not-?reply)@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", // an address nobody reads
+        // a model by its name, as `Opus 5.5` or `--model sonnet`
+        r"(?i)\b(?:Opus|Sonnet|Haiku|Gemini|Qwen|Llama|Mistral|DeepSeek|Grok)\b(?:[ -]?\d{1,3}(?:\.\d{1,3})*)?",
         r"\bClaude (?:Code|Opus|Sonnet|Haiku|Fable)\b(?: \d+(?:\.\d+)*)?", // the agent's own name, as in a commit trailer
         r"(?m)^\s*[-*] ([a-z][a-z0-9_-]*):(?= )", // the key of a definition list, as in a list of skills or commands
         // a checksum: hex after a word that says so, as in a lockfile, and the algorithm in front of it
@@ -103,15 +105,25 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?:^|[\s"'=(])(/(?:opt|usr(?!/home/)|etc|dev|Library|Applications|System|nix|bin|sbin)(?:/[^\s"',;]+)+)"#,
         // seconds or milliseconds since 1970 under a key that names a time
         r#"(?i)"[\w-]*(?:time|timestamp|_at)":\s*(\d{9,13})\b"#,
+        r#""\w*[a-z]At":\s*(\d{9,13})\b"#,
         // a package name in a manifest or lockfile: `name = "x"`, or a line that is only a quoted name
         r#"(?m)^name = "([a-z0-9][a-z0-9_.-]*)""#,
         r#"(?m)^\s*"([a-z0-9][a-z0-9_.-]*)(?: [^"\n]*)?",?$"#,
         // ls -l: a file name without spaces, like the paths that are kept elsewhere
         r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+\s+\S+\s+\S+\s+\d+\s+\w{3}\s+\d+\s+[\d:]+\s+(\S+)$",
+        // what is left of `ls -l` when only the mode, the size and the name are printed
+        r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?[ \t]+(\d{1,12})[ \t]+(\S+)$",
+        // the place of a change in a diff: `@@ -47,7 +47,9 @@`
+        r"@@ -\d{1,7}(?:,\d{1,7})? \+\d{1,7}(?:,\d{1,7})? @@",
+        // where home folders lie: the name after it is somebody's, `/Users/` is not
+        r#"(?:^|[\s"'=(:,\[])(/(?:Users|home)/)[^/\s]"#,
         // a command at the start of a line, before its first option, or at the start of a substitution: `$(gh auth token)`
         r"(?m)^[ \t]*(?:\$ )?([a-z][a-z_-]+\d{0,2}) --?[a-z]|(\$\([a-z][a-z0-9_-]+)[ )]",
         // the number of a run, a job or a build: `gh run view 12345678901`
         r"(?i)\b(?:run|job|build|pipeline)(?: (?:view|watch|rerun|cancel|download))? #?(\d{6,12})\b",
+        // the same in the table of `gh run list`, and a number under a key that names a size or the start of a random run
+        r"\b(?:push|pull_request|workflow_dispatch|schedule|release|queued|in_progress|completed)[ \t]+(\d{9,12})\b",
+        r#""(?:seed|size|bytes|duration|offset|length|width|height|frames?)":\s*(\d{1,13})\b"#,
         // a license named after the word license
         r"(?i)\blicen[sc]e\b[^\n]{0,16}?\b(MIT|ISC|0BSD|Zlib|Unlicense|Apache-2\.0|BSD-[23]-Clause|MPL-2\.0|L?GPL-[23]\.[01](?:-only|-or-later)?)\b",
         // owner/name@ref, as a workflow names an action; an email has a dot after the @ and no slash before it
@@ -210,7 +222,7 @@ static NOT_A_HOME: LazyLock<Regex> = LazyLock::new(|| {
     )$"#)
 });
 /// The owner column of `ls -l`, also with sizes as `ls -lh` writes them.
-static LS_OWNER: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?\s+\d+\s+(\S+)\s+\S+\s+\d[\d.,]*[BKMGTPE]?\s"));
+static LS_OWNER: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[dlcbps-][rwxsStT-]{9}[@+.]?[ \t]+\d+[ \t]+(\S+)[ \t]+\S+[ \t]+\d[\d.,]*[BKMGTPE]?\s"));
 /// Accounts of systems, containers, cloud images and build machines, and the names that documents use for anybody.
 const ACCOUNTS: &[&str] = &[
     "root", "daemon", "nobody", "www-data", "admin", "Administrator", "Shared", "Public", "Default", "linuxbrew", "ubuntu", "debian", "centos",
@@ -236,12 +248,21 @@ static SECRET_NEAR: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)secret|(?:(?<![A-Za-z])token|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|passw|passphrase|(?<![a-z])pass[ \t]*[:=]|pwd|credential|\bkey\b|\bpin\b")
 });
 static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^[\w().-]+\.(?:toml|lock|rs|md|json|jsonl|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig|pdf|png|jpe?g|gif|webp|svg|tex|bib|docx|xlsx|pptx|zip|tar|gz|whl|mp3|mp4|wav)$")
+    re(r"^[\w().-]+\.(?:toml|lock|rs|md|json|jsonl|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig|pdf|png|jpe?g|gif|webp|svg|tex|bib|docx|xlsx|pptx|zip|tar|gz|whl|mp3|mp4|wav|mov|mkv|webm|m4a|aac|flac|ogg|srt|vtt|ass|npz|npy|parquet|ipynb|swift|kt|php|mjs|cjs|vue|svelte|patch|diff|tsv|avif|heic|woff2?|ttf|otf|dmg|db|sqlite)$")
 });
 static FLOAT_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:0|[1-9]\d{0,5})\.\d{1,20}$"));
 /// Numeric timestamps, durations, decimals and ranges mistaken for URLs (`99`, `99.99`, `12.34-56.78`), not
 /// multi-dot SSNs (`179.03.7418`), dotted phone numbers or IP addresses (`203.0.113.42`).
 static NUMERIC_URL: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,5}(?:\.\d{1,4})?(?:-\d{1,5}(?:\.\d{1,4})?)?$"));
+/// Numbers of a table or a list: decimals only, as `10.433 14.533`, or any numbers beside one like `607.2`. A phone number may be
+/// written with points too, as `+44 20.7946 0958`, but no group of it has one digit.
+static TABLE_NUMBERS: LazyLock<Regex> = LazyLock::new(|| {
+    let row = |number: &str| format!(r"{number}(?:(?: ?[,;|/-] ?| ){number}){{0,40}}");
+    re(&format!(r"^(?:{}|(?=(?:[^.]|\.\d{{2}})*\.\d(?!\d)){})$", row(r"\d{1,4}\.\d{1,3}"), row(r"\d{1,7}(?:\.\d{1,3})?")))
+});
+/// Two numbers in brackets, one of them below zero: `[48.13, -1.57]` is a place.
+static PLACE: LazyLock<Regex> = LazyLock::new(|| re(r"[\[(][+-]?\d{1,3}\.\d+, ?-\d{1,3}\.\d|[\[(]-\d{1,3}\.\d+, ?\d{1,3}\.\d"));
+static ON_THE_MAP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)lat|lon|lng|gps|coord|geo|location|address|street|phone|tel|mobile|fax"));
 /// An IBAN, also in groups of four as it is printed.
 static IBAN: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b"));
 pub static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
@@ -692,6 +713,54 @@ fn decimal_float(text: &str, start: usize, end: usize, min_frac: usize) -> bool 
         && !SECRET_NEAR.is_match(line).unwrap_or(false)
 }
 
+/// Whether `start..end` is one of the numbers of a table, or some of them in a row.
+fn table_numbers(text: &str, start: usize, end: usize) -> bool {
+    let row = |c: char| !(c.is_ascii_digit() || matches!(c, '.' | ' ' | ','));
+    let (from, to) = (since_last(text, start, row), until_next(text, end, row));
+    let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
+    TABLE_NUMBERS.is_match(text[from..to].trim_matches(['.', ' ', ','])).unwrap_or(false)
+        && !text[..from].ends_with('+')
+        && !PLACE.is_match(&text[text.floor_char_boundary(start.saturating_sub(12))..text.floor_char_boundary(end + 12)]).unwrap_or(false)
+        && ![&*NUMBER_NAMED, &*SECRET_NEAR, &*ON_THE_MAP].iter().any(|named| named.is_match(line).unwrap_or(false))
+}
+
+/// Ordinary words that the detector sometimes takes for a name when they stand alone, as the value of a field or a cell of a
+/// table. None of them is a common first name or surname.
+const PLAIN_WORDS: &str = "add all any app apply archive ask audio back background badge bar bare best better big blank blue body border both \
+    box branch bright broken brush bug build button calm camera cancel canvas caption change channel chart check checked choose clean clear \
+    click client clip clock close cloud cold color column command commit common compare content continue copy correct cover create crop current \
+    cursor custom daily dashboard data deep default demo desk detail device dialog different disk dock document double download draft drag draw \
+    drawer dry each easy edit editor effect enable engine enter error even every everyone everything exact exit explain export extra fade fail \
+    false fast feature feed fetch fill filter final find fine finish first fit fix flash flat focus folder follow font footer format forward free \
+    fresh full funny gap general generate gentle get give global go good great grid group guide handle harder hard head header heading heavy hello \
+    help helper here hey hidden hide high home host hot huge icon idea image import index info inner input insert inside install instance issue item \
+    jump keep key label lane late later launch layer layout leave left library light line link list listen live load local lock log logo look loop \
+    loose loud low main make many map mask master match maybe media memory menu merge message meter middle minimal missing mix mode model monitor more \
+    most mouse move music mute narrow navigate near network new next nice nobody none normal note nothing now null number object off okay old only \
+    open option order other out outer outline output outside overlay own panel paste pause pick picture pink pipeline plain plan play player plugin \
+    point pop position press preview print private profile program project prompt public pull purple push put question queue quick quiet quit random \
+    range rare raw real recent record red redo reference refresh region release reload remote remove rename render repeat replace reply report request \
+    reset resize resolve restart restore result resume retry return review right role rough round route row rule run safe same sample save say scene \
+    schema scope score screen script scroll search section see select send sentence server session set settings several shape share shell show shuffle \
+    side signal silent simple single size skip slide slider slot slow smooth snap soft solid some someone something song sort sound source space \
+    speaker special speech speed split stable stabilize stage standard start state status stay step stop stream strip stuck studio style submit \
+    sudden summary support surface swap switch symbol sync system table tag take talk tap target task tell template terminal test text thanks theme \
+    then there thick thin thread through ticket tie tight tile timeline tiny title toggle token tone tool toolbar tooltip top total track trailer \
+    transcript transition tree trial trigger trim true try turn twice type undo unknown unlock unlink until update upload use user usual utility value \
+    vector version very video view visible voice volume wait warm watch wave weak website welcome wet whisper whole wide widget window wonderful \
+    word work worker workflow workspace wrap write wrong yeah yellow yes yet you your zoom";
+
+/// Whether `value` is an ordinary word that nothing names as somebody's: `undo` alone, not `user: undo` or `@undo`.
+fn plain_word(text: &str, start: usize, value: &str) -> bool {
+    let same_case = value.chars().skip(1).all(char::is_lowercase) || value.chars().all(char::is_uppercase);
+    let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
+    same_case
+        && value.bytes().all(|b| b.is_ascii_alphabetic())
+        && PLAIN_WORDS.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case(value))
+        && !line.ends_with('@')
+        && !PERSON_NAMED.is_match(line).unwrap_or(false)
+}
+
 /// The parts of `start..end` on each line.
 fn lines_of(text: &str, start: usize, end: usize) -> Vec<Range> {
     let mut out = vec![];
@@ -889,6 +958,21 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
             at.1 = at.0 + stripped.len();
             let known = |word: &str| [FIELD_WORDS, AGENT_NAMES].iter().any(|words| words.contains(&word.to_ascii_lowercase().as_str()));
             if known(stripped) || known(word_around(text, at.0, at.1)) {
+                continue;
+            }
+            if matches!(sp.label.as_str(), "private_address" | "private_url" | "private_phone" | "account_number") && table_numbers(text, at.0, at.1) {
+                continue;
+            }
+            // a short number that is no group of a longer one: nothing beside it has a digit
+            let group = |word: Option<&str>| word.is_some_and(|word| word.contains(|c: char| c.is_ascii_digit()));
+            if sp.label == "private_phone"
+                && standalone_number(text, at.0, at.1, spans, sp)
+                && !group(chars_before(text, at.0, 24).split_whitespace().next_back())
+                && !group(text[at.1..text.floor_char_boundary(at.1 + 24)].split_whitespace().next())
+            {
+                continue;
+            }
+            if sp.label == "private_person" && word_around(text, at.0, at.1) == stripped && plain_word(text, at.0, stripped) {
                 continue;
             }
             // a word and its count name nobody and open nothing
@@ -1503,6 +1587,25 @@ mod tests {
             let text = text_of(&entry["text"]);
             let now: Vec<&str> = replaced(&text).iter().map(|s| &text[s.start..s.end]).collect();
             assert_eq!(serde_json::json!(now), entry["replaced"], "{text:?} no longer changes as `known` says ({})", text_of(&entry["why"]));
+        }
+    }
+
+    /// What looks like the numbers and words of `what tools print` in the corpus, and is private all the same.
+    #[test]
+    fn numbers_and_words_that_name_somebody_are_replaced() {
+        let mut detector = DISTILLED.open(&DISTILLED.dir()).unwrap();
+        for (text, private) in [
+            ("Call me at +44 20.7946 0958.", "20.7946 0958"),
+            ("Phone: +49.30-901-8200, ask for the desk", "30-901-8200"),
+            ("Tel. 0161 496.000 21", "0161 496"),
+            ("Meet at [48.137, -11.575] at noon", "48.137, -11.575"),
+            ("{\"user\": \"snap\", \"plan\": \"pro\"}", "snap"),
+            ("cd /Users/hkovacs/code", "hkovacs"),
+            ("-rw-r--r--  1 hkovacs  staff  587 Dec 24 07:18 notes.md", "hkovacs"),
+        ] {
+            let spans = super::refine(text, &super::detect_prose(&mut detector, &[text]).unwrap()[0]);
+            let at = text.find(private).unwrap();
+            assert!((at..at + private.len()).filter(|i| text.as_bytes()[*i].is_ascii_alphanumeric()).all(|i| spans.iter().any(|s| s.start <= i && i < s.end)), "{text}: {spans:?}");
         }
     }
 

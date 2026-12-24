@@ -82,6 +82,10 @@ for a real value that is substituted automatically wherever you write it. Use pl
 in tool calls, file edits and replies, as if they were the real values. Never try to recover the real values: \
 do not ask for them, and do not dump, encode or decode files (od, xxd, hexdump, base64) to see them.";
 
+/// What hook mode adds: Claude Code compares an edit with the file before it asks any hook.
+pub const HOOK_NOTE: &str = " Only the Edit tool is different: it looks for file_path and old_string on the disk before the values are put in. \
+Give it text without a placeholder there, or make that change with Bash.";
+
 fn type_of(m: &Map<String, Value>) -> &str {
     m.get("type").and_then(Value::as_str).unwrap_or("")
 }

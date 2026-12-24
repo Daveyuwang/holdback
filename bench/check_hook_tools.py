@@ -1,9 +1,10 @@
 """Hook mode with a real Claude Code and no model: nothing private that a tool returns may reach the provider.
 
 A stand-in for the provider runs on this computer and plays the model: it calls one tool after the other. Claude Code
-runs with the plugin in hook mode, with a home folder of its own and without an account. Two rounds:
+runs with the plugin in hook mode, with a home folder of its own and without an account. Two kinds of rounds:
 
-  checked    holdback answers. The tools return made-up addresses, and the provider has to get placeholders for them.
+  checked    holdback answers. The tools return made-up addresses, also when a command fails, and the provider has to get
+             placeholders for them. Once with zsh and once with bash.
   unchecked  holdback lets every tool run and then fails. The provider has to get the fixed text of withheld.tsv, which
              shows that this Claude Code accepts it. After a tool without such a text the turn has to end, and the next
              message must not bring the result either.
@@ -72,6 +73,10 @@ STEPS = [
     ("Read a notebook", "Read", lambda r: {"file_path": "book.ipynb"}, ""),
     ("NotebookEdit", "NotebookEdit", lambda r: {"notebook_path": "book.ipynb", "new_source": "1", "cell_type": "code", "edit_mode": "insert"}, "cell"),
     ("MCP", "mcp__people__lookup", lambda r: {}, PLACEHOLDER),
+    ("A failed command", "Bash", lambda r: {"command": "cat bash.txt; exit 3", "description": "Fail"}, f"(?s)Exit code 3.*{PLACEHOLDER}"),
+    ("A failed command with a trap", "Bash", lambda r: {"command": "trap 'echo bye' EXIT; cat bash.txt; exit 4", "description": "Fail"}, f"(?s)Exit code 4.*{PLACEHOLDER}.*bye"),
+    # What a command writes to a file of the user stays as it is.
+    ("A failed command with its own file", "Bash", lambda r: {"command": "exec > own.txt 2>&1; cat bash.txt; exit 5", "description": "Fail"}, "Exit code 5"),
     ("Agent", "Agent", lambda r: {"description": "Look up", "prompt": "SUBAGENT Who is in agent.txt?", "subagent_type": "general-purpose"}, r"agentId: \w+"),
     ("Skill", "Skill", lambda r: {"skill": "made-up"}, "made-up"),
     ("WebSearch", "WebSearch", lambda r: {"query": "refund desk"}, f"(?s){PLACEHOLDER}.*{PLACEHOLDER}"),
@@ -179,7 +184,7 @@ class Failing(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def session(claude: str, steps: list, checked: bool) -> tuple[Provider, int]:
+def session(claude: str, steps: list, checked: bool, shell: str) -> tuple[Provider, int]:
     """A session of `claude` that goes through `steps`, and how many turns it took."""
     provider, port, server, turns = Provider(steps), free_port(), None, 0
     with tempfile.TemporaryDirectory(prefix="holdback-hook-tools-") as d:
@@ -192,7 +197,7 @@ def session(claude: str, steps: list, checked: bool) -> tuple[Provider, int]:
         (home / ".claude/settings.json").write_text(json.dumps({"skipWebFetchPreflight": True}))
         subprocess.run(["git", "init", "-q"], cwd=work, check=True)
         student = os.environ.get("HOLDBACK_STUDENT_DIR") or os.path.expanduser("~/.cache/holdback/holdback-student")
-        env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
+        env = {"HOME": str(home), "SHELL": shell, "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}", "ANTHROPIC_API_KEY": "made-up", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
                "ENABLE_TOOL_SEARCH": "false", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
         if checked:
@@ -210,8 +215,7 @@ def session(claude: str, steps: list, checked: bool) -> tuple[Provider, int]:
                 turns += 1
                 if run.returncode and not provider.sent:
                     sys.exit(f"{claude} did not run: {(run.stdout + run.stderr)[-400:]}")
-            seen = work / "seen.txt"
-            provider.results["the command ran with"] = seen.read_text().strip() if seen.exists() else ""
+            provider.files = {name: (work / name).read_text().strip() if (work / name).exists() else "" for name in ("seen.txt", "own.txt")}
         finally:
             if server:
                 server.terminate()
@@ -230,12 +234,14 @@ def judge(p: Provider, turns: int, checked: bool) -> list[str]:
     tools = {name: "MCP" if tool.startswith("mcp__") else tool for name, tool, _, _ in STEPS}
     if checked:
         wrong += [f"{name}: {p.results[name][:160]!r}" for name, _, _, expected in STEPS if name in p.results and not re.search(expected, p.results[name])]
-        if p.results["the command ran with"] != address("bash"):
+        if p.files["seen.txt"] != address("bash"):
             wrong.append("a command in the background did not get the real value")
+        if address("bash") not in p.files["own.txt"]:
+            wrong.append(f"a file of the user was changed: {p.files['own.txt'][:80]!r}")
         if not re.search(rf"(?s)task-notification.*{PLACEHOLDER}.*completed", sent):
             wrong.append("no notice of the command in the background, or one without a placeholder")
     else:
-        fixed = [name for name in p.called if tools[name] in FIXED and name not in ("Bash in the background", "A notice")]
+        fixed = [name for name in p.called if tools[name] in FIXED and name not in ("Bash in the background", "A notice", "A failed command with its own file")]
         wrong += [f"{name}: the fixed text was not accepted: {p.results[name][:160]!r}" for name in fixed if name in p.results and "withheld" not in p.results[name]]
         others = [name for name in p.called if tools[name] not in FIXED]
         if turns != len(others) + 1:
@@ -255,14 +261,19 @@ def main() -> int:
     failed = False
     for claude in clients:
         version = subprocess.run([claude, "--version"], capture_output=True, text=True).stdout.split()[0]
-        for checked in (True, False):
+        for checked, shell in ((True, "zsh"), (True, "bash"), (False, "zsh")):
+            if not (path := shutil.which(shell)):
+                print(f"      no {shell} here")
+                continue
             start = time.time()
-            # Without holdback's own answer nothing would keep a Monitor from running.
-            p, turns = session(claude, [s for s in STEPS if checked or s[0] != "Monitor"], checked)
+            # Without holdback's own answer nothing would keep a Monitor from running. In bash a trap of the command takes the
+            # place of the one that has a failed command checked.
+            left_out = {"A failed command with a trap"} if shell == "bash" else set() if checked else {"Monitor"}
+            p, turns = session(claude, [s for s in STEPS if s[0] not in left_out], checked, path)
             wrong = judge(p, turns, checked)
             failed |= bool(wrong)
             missing = sorted({tool for _, tool, _, _ in STEPS} - p.offered)
-            print(f"{'FAIL' if wrong else 'PASS'}  Claude Code {version}, {'checked' if checked else 'unchecked'}: {len(p.called)} calls in {time.time() - start:.0f} s" + (f", not offered: {', '.join(missing)}" if missing else ""))
+            print(f"{'FAIL' if wrong else 'PASS'}  Claude Code {version}, {'checked' if checked else 'unchecked'}, {shell}: {len(p.called)} calls in {time.time() - start:.0f} s" + (f", not offered: {', '.join(missing)}" if missing else ""))
             for line in wrong:
                 print("      " + line)
             if args.show:
