@@ -241,11 +241,12 @@ def stop(server: subprocess.Popen, port: int) -> None:
 
 def terminal(claude: str) -> list[str]:
     """What went wrong when a person used `claude` at a terminal."""
-    wrong, notes = [], f"Customer: {address('file')}\nPlan: basic\n"
+    wrong, notes = [], f"Customer:\t{address('file')}\nPlan:\tbasic\n"
     paste = f"\x1b[200~Look at this:\none\nPasted: {address('pasted')}\ntwo\nthree\x1b[201~"
     # The command, what the person then does, and the words that have to reach the provider after each step.
     for line, steps in (("CLAUDE", [(f"Ask {address('typed')} first", re.escape(f"Ask {address('typed')} first")), (paste, f"Pasted: {PLACEHOLDER}")]),
-                        ('CLAUDE "$(cat notes.txt)"', [("", f"Customer: {PLACEHOLDER}")]), ("cat notes.txt | CLAUDE", [("", f"Customer: {PLACEHOLDER}")])):
+                        ('CLAUDE "$(cat notes.txt)"', [("", rf"Customer:\\t{PLACEHOLDER}")]),
+                        ("cat notes.txt | CLAUDE", [("", rf"Customer:\\t{PLACEHOLDER}"), (f"Now ask {address('typed')}", re.escape(f"Now ask {address('typed')}"))])):
         provider, port = Provider([]), free_port()
         with tempfile.TemporaryDirectory(prefix="holdback-terminal-") as d:
             work, env = Path(d).resolve() / "work", environment(d, provider, port, "/bin/sh") | {"TERM": "xterm-256color"}

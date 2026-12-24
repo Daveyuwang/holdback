@@ -75,18 +75,19 @@ fn givers<'a>(tool: &str, server: &'a str, checked: bool) -> Vec<&'a str> {
 /// and a prompt that is very long without one holds a paste too. Where no person types, a program wrote the prompt, maybe from
 /// a file, so all of it counts as pasted. So does what stands in another tag, such as the lines that are selected in an editor.
 /// A tag with a hyphen is one of Claude Code's own, such as `task-notification`, and what it holds is neither.
-fn from_user(event: &Value) -> (String, String) {
+fn from_user(event: &Value, typed_by_a_person: bool) -> (String, String) {
     const LONG: usize = 2_000;
     let prompt = event["prompt"].as_str().unwrap_or("");
     let (mut typed, mut pasted, mut at) = (String::new(), String::new(), 0);
     while let Some(tag) = prompt[at..].find('<').map(|i| at + i) {
         typed.push_str(&prompt[at..tag]);
         let rest = &prompt[tag + 1..];
-        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+        // A tag is short. To look further takes long in a text that only seems to have some.
+        let opening: String = rest.chars().take(200).collect();
+        let name: String = opening.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
         // The end of a paste repeats the ID of its beginning, so that the pasted text cannot end it.
         let find = |end: &str| memmem::find(rest.as_bytes(), end.as_bytes()).map(|i| tag + 1 + i);
-        let whole = rest.split_once('>').map_or("", |(whole, _)| whole);
-        let end = if name.starts_with(char::is_alphabetic) { find(&format!("</{whole}>")).or_else(|| find(&format!("</{name}"))) } else { None };
+        let end = opening.split_once('>').filter(|_| name.starts_with(char::is_alphabetic)).and_then(|(whole, _)| find(&format!("</{whole}>")).or_else(|| find(&format!("</{name}"))));
         at = match end {
             Some(end) => {
                 let end = prompt[end..].find('>').map_or(prompt.len(), |i| end + i + 1);
@@ -109,7 +110,7 @@ fn from_user(event: &Value) -> (String, String) {
         }
     }
     typed.push_str(&prompt[at..]);
-    if event["typed"] == true && typed.chars().count() <= LONG { (typed, pasted) } else { (String::new(), typed + "\n" + &pasted) }
+    if typed_by_a_person && typed.chars().count() <= LONG { (typed, pasted) } else { (String::new(), typed + "\n" + &pasted) }
 }
 
 /// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
@@ -372,7 +373,7 @@ pub fn texts(event: &Value, vault: &Vault) -> Vec<String> {
         return texts;
     }
     if event["hook_event_name"] == "UserPromptSubmit" {
-        texts.push(from_user(event).0);
+        texts.push(from_user(event, event["typed"] == true).0);
     } else if rewritten(event) {
         let _ = rewrite_output(event, |s| {
             texts.push(s.to_owned());
@@ -398,7 +399,11 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
                     vault.type_in(answer, session)?;
                 }
             }
-            let mut delivery = HookDelivery::from(server(event["tool_name"].as_str().unwrap_or("")));
+            let server = server(event["tool_name"].as_str().unwrap_or(""));
+            if let Some(session) = session {
+                vault.expect(&event["tool_input"], &texts(event, vault), session, !server.is_empty());
+            }
+            let mut delivery = HookDelivery::from(server);
             match rewrite_output(event, |s| vault.redact_hook(s, session, &mut delivery)) {
                 Err(_) => withhold(event, "holdback could not preserve the tool output"),
                 Ok((out, changed)) => {
@@ -429,21 +434,14 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
             if tool == "WebSearch" && let (Some(query), Some(session)) = (event["tool_input"]["query"].as_str(), session) {
                 vault.look_up(query, session, &known);
             }
-            let (mut input, mut foreign, mut lent) = (event["tool_input"].clone(), HashSet::new(), vec![]);
+            let (mut input, mut foreign) = (event["tool_input"].clone(), HashSet::new());
             let changed = map_strings(&mut input, &mut Vec::new(), &[], &mut |path, s, _| {
                 if local {
                     foreign.extend(vault.foreign(s, session));
                 }
                 let scope = if local || named.is_some_and(|key| path == [key]) { &all } else { &known };
-                let real = vault.restore(s, false, scope).0;
-                if !local && real != s {
-                    lent.push((s.to_owned(), scope));
-                }
-                Ok(real)
+                Ok(vault.restore(s, false, scope).0)
             });
-            for (text, scope) in lent {
-                vault.lend(&text, session.unwrap_or(""), scope);
-            }
             if changed.is_err() {
                 json!({"hookSpecificOutput":{"hookEventName":name,"permissionDecision":"deny","permissionDecisionReason":"holdback could not preserve all tool arguments"}})
             } else if !foreign.is_empty() {
@@ -468,7 +466,9 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
         "UserPromptSubmit" => {
             let prompt = event["prompt"].as_str().unwrap_or("");
             if let Some(session) = session {
-                let (typed, pasted) = from_user(event);
+                // What is piped into a terminal's `claude` is its first prompt. After that the user types.
+                let piped = vault.first_prompt(session) && event["piped"] == true;
+                let (typed, pasted) = from_user(event, event["typed"] == true && !piped);
                 vault.paste_in(&pasted, session);
                 vault.type_in(&typed, session)?;
             }
@@ -483,7 +483,11 @@ what you type in this session. Put it in a file that the agent reads, or send it
             }
         },
         // A hook cannot change the output of a failed call. The request that holds it is checked, or else the user is told.
-        "PostToolUseFailure" if vault.checks_requests(session) => json!({}),
+        "PostToolUseFailure" if vault.checks_requests(session) => {
+            let elsewhere = !server(event["tool_name"].as_str().unwrap_or("")).is_empty();
+            vault.expect(&event["tool_input"], &[event["error"].as_str().unwrap_or("").to_owned()], session.unwrap_or(""), elsewhere);
+            json!({})
+        }
         "PostToolUseFailure" => match vault.count(event["error"].as_str().unwrap_or(""))? {
             0 => json!({}),
             sent => {
@@ -1093,10 +1097,10 @@ pub(crate) mod tests {
         assert_eq!(gets(&mut vault, "sess-A", "mcp__mail__send", &customer), customer);
     }
 
-    /// The server says a value that it got in words in which the detector does not find it, also in the error of a call that
-    /// failed. The model still gets the placeholder. A value that no tool got is replaced where the detector finds it, as ever.
+    /// A tool says a value that it got in words in which the detector does not find it, also in the error of a call that failed.
+    /// The model still gets the placeholder. The same word elsewhere is no private value for that.
     #[test]
-    fn what_a_server_says_again_stays_hidden() {
+    fn what_a_tool_says_again_stays_hidden() {
         let echoes = ["No entry for {}", "OK {}", "{\"ok\":true,\"assignee\":\"{}\"}", "Updated: {} (active)", "{}", "Error 404: {} not found", "Duplicate key {}", "Not allowed to change {}"];
         for (first, value) in [
             ("Assignee: {}, who works on the refund.", "Maya"),
@@ -1105,24 +1109,47 @@ pub(crate) mod tests {
             ("Date of birth: {}", "1984-03-17"),
             ("负责人是{}，她在处理退款。", "王小芳"),
         ] {
-            for echo in echoes {
+            for (echo, tool) in echoes.iter().flat_map(|echo| [(echo, "mcp__crm__update"), (echo, "Bash")]) {
                 let mut vault = new_vault();
                 sent(&mut vault, "sess-A", "Hello");
+                if tool == "Bash" {
+                    // a command says again what the user pasted, and not every word that was once taken for a name
+                    let pasted = format!("<pasted_content>\n{}\n</pasted_content>", first.replace("{}", value));
+                    answer(&mut vault, &typed("sess-A", &pasted)).unwrap();
+                    sent(&mut vault, "sess-A", &pasted);
+                }
                 let shown = returned(&mut vault, "sess-A", "mcp__crm__find", &first.replace("{}", value));
                 let (before, after) = first.split_once("{}").unwrap();
                 let placeholder = shown.strip_prefix(before).unwrap().strip_suffix(after).unwrap();
                 assert!(placeholder.starts_with('['), "{shown}");
-                assert_eq!(gets(&mut vault, "sess-A", "mcp__crm__update", placeholder), value);
+                let real = gets(&mut vault, "sess-A", tool, placeholder);
+                assert_eq!(real, value);
                 let said = echo.replace("{}", value);
-                for back in [returned(&mut vault, "sess-A", "mcp__crm__update", &said), sent(&mut vault, "sess-A", &format!("The tool failed: {said}"))] {
+                let ended = |event: &str, field: &str, said: Value| json!({"hook_event_name": event, "session_id": "sess-A", "tool_name": tool, "tool_input": {"query": [real]}, field: said});
+                let out = answer(&mut vault, &ended("PostToolUse", "tool_response", json!({"stdout": said, "stderr": "", "interrupted": false}))).unwrap();
+                let out = out.pointer("/hookSpecificOutput/updatedToolOutput/stdout").and_then(Value::as_str).unwrap_or(&said).to_owned();
+                assert_eq!(answer(&mut vault, &ended("PostToolUseFailure", "error", json!(format!("{said}\n")))).unwrap(), json!({}));
+                for back in [out, sent(&mut vault, "sess-A", &format!("The tool failed.\n{said}"))] {
                     assert!(!back.contains(value), "{back}");
                 }
             }
         }
+
+        let [quiet, lent] = [Value::Null, json!({"query": "Mark"})].map(|input| {
+            let mut vault = new_vault();
+            sent(&mut vault, "sess-A", "Hello");
+            let shown = returned(&mut vault, "sess-A", "mcp__crm__find", "Assignee: Mark, who works on the refund.");
+            assert!(shown.starts_with("Assignee: ["), "{shown}");
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "mcp__crm__update", "tool_input": input, "tool_response": {"stdout": "set key Mark=1", "stderr": "", "interrupted": false}});
+            let out = answer(&mut vault, &event).unwrap().to_string();
+            (out.contains("Mark"), returned(&mut vault, "sess-A", "Bash", "Mark all rows as done.").contains("Mark"))
+        });
+        assert_eq!((lent.0, lent.1), (false, quiet.1), "a word that a tool got is no more private elsewhere than before");
     }
 
-    /// Of keys, passwords and official numbers that the user types in all kinds of sentences, nearly none may leave, and no tool
-    /// elsewhere gets one, typed or pasted. The detector cuts such a number into pieces or takes a password for a name.
+    /// Of keys, passwords and official numbers that the user types in all kinds of sentences, nearly none may leave. A word right
+    /// beside one, or its form, keeps it from the tools elsewhere too, typed or pasted, and in later messages. The detector cuts such
+    /// a number into pieces or takes a password for a name.
     #[test]
     fn typed_secrets_stay_on_the_computer() {
         let mut seed = 7u64;
@@ -1137,58 +1164,124 @@ pub(crate) mod tests {
             digits.push((10 - sum % 10) % 10);
             digits.chunks(4).map(|group| group.iter().map(u64::to_string).collect::<String>()).collect::<Vec<_>>().join(gap)
         };
-        let pay = ["Pay with {} today.", "Use {} for the order.", "My card is {}", "Please charge {}, it expires 04/29.", "Please charge {} 04/29 482", "{}", "用 {} 付款", "Fill in the form: name Maya Okafor, number {}, expiry 04/29, CVV 482."];
-        let mut kinds: Vec<(&str, Vec<&str>, Vec<String>)> = vec![];
+        // Sentences that tell what the value is, and others in which it can as well be something that a tool needs.
+        type Sentences = Vec<&'static str>;
+        let mut kinds: Vec<(&str, Sentences, Sentences, Vec<String>)> = vec![];
         for gap in [" ", "-", "", "\u{a0}"] {
-            kinds.push(("card", pay.to_vec(), (0..40).map(|_| card(gap)).collect()));
+            let pay = vec!["Pay with {} today.", "Use {} for the order.", "My card is {}", "Please charge {}, it expires 04/29.", "Please charge {} 04/29 482", "{}", "用 {} 付款", "Fill in the form: name Maya Okafor, number {}, expiry 04/29, CVV 482."];
+            kinds.push(("card", pay, vec![], (0..40).map(|_| card(gap)).collect()));
         }
-        kinds.push((
-            "password",
-            vec!["The password is {}.", "Log in as tilda with {} and check the page.", "My password: {}", "wifi password {}", "Use {} as the password for the test user.", "The login is tilda / {}", "密码是 {}", "用 tilda 和密码 {} 登录",
-                "The password is {}.\nTry {} on the test page."],
-            (0..120).map(|n| match n % 3 {
+        let passwords: Vec<String> = (0..240)
+            .map(|n| match n % 3 {
                 0 => format!("{}{}", words[next(8) as usize], 1000 + next(9000)),
                 1 => format!("{}{}!", words[next(8) as usize].to_lowercase(), 10 + next(90)),
                 _ => format!("{}-{}-{}", words[next(8) as usize], words[next(8) as usize], next(100)),
-            }).collect(),
+            })
+            .collect();
+        kinds.push((
+            "password",
+            vec!["The password is {}.", "Log in as tilda with {} and check the page.", "My password: {}", "wifi password {}", "Use {} as the password for the test user.", "The login is tilda / {}", "密码是 {}", "用 tilda 和密碼 {} 登入",
+                "The password is {}.\nTry {} on the test page.", "La contraseña es {}", "パスワードは {} です", "비밀번호는 {}", "Passordet er {}", "Connect to the server as root with {}", "user tilda pass {}", "Password\n\n{}"],
+            vec!["Test user: tilda / {}", "The wifi is Harbor-Net and the key is {}", "Login data\n- tilda\n- {}", "Log in to the test shop. Take tilda and {}"],
+            passwords,
         ));
-        kinds.push(("passport", vec!["My passport number is {}.", "Passport: {}", "{} is my passport.", "护照号 {}"], (0..60).map(|_| format!("C{}", 10_000_000 + next(89_999_999))).collect()));
+        kinds.push((
+            "passport",
+            vec!["My passport number is {}.", "Passport: {}", "{} is my passport.", "护照号 {}", "Mi pasaporte es {}", "Meine Reisepassnummer ist {}", "我的護照是 {}"],
+            vec!["The number in the passport of Maya is {}"],
+            (0..80).map(|_| format!("C{}", 10_000_000 + next(89_999_999))).collect(),
+        ));
         kinds.push((
             "bank account",
-            vec!["My bank account number is {}.", "Wire it to account {}, routing 021000021.", "Send the rent to {}", "Bank account:\n{}", "银行账号 {}", "My bank account is {}.\nSend the refund to {} today."],
+            vec!["My bank account number is {}.", "Bank account:\n{}", "银行账号 {}", "My bank account is {}.\nSend the refund to {} today.", "我的銀行帳號是 {}"],
+            vec!["Wire it to account {}, routing 021000021.", "Send the rent to {}"],
             (0..80).map(|_| (1_000_000_000 + next(8_999_999_999)).to_string()).collect(),
         ));
         let mut vault = new_vault();
-        for (kind, sentences, values) in kinds {
+        for (kind, told, open, values) in kinds {
             let (mut found, mut left, mut lent) = (0, 0, 0);
             for (n, value) in values.iter().enumerate() {
-                let text = sentences[n % sentences.len()].replace("{}", value);
-                let whole = |said: &str| value.split([' ', '-', '\u{a0}']).filter(|part| said.contains(*part)).count() * 2 > value.split([' ', '-', '\u{a0}']).count();
+                let frame = told.iter().chain(&open).nth(n % (told.len() + open.len())).unwrap();
+                let text = frame.replace("{}", value);
+                let parts: Vec<&str> = value.split([' ', '-', '\u{a0}']).collect();
+                let whole = |said: &str| parts.iter().filter(|part| said.contains(**part)).count() * 2 > parts.len();
                 let session = |how: &str| format!("{kind} {n} {how} {}", value.len());
+                let again = format!("So try {value} again.");
                 if whole(&sent(&mut vault, &session("file"), &text)) {
                     continue; // the detector misses it everywhere
                 }
+                let missed_later = whole(&sent(&mut vault, &session("file"), &again));
                 found += 1;
-                answer(&mut vault, &typed(&session("typed"), &text)).unwrap();
-                let said = sent(&mut vault, &session("typed"), &text);
-                left += usize::from(whole(&said));
-                let mut event = typed(&session("pasted"), &text);
-                event["typed"] = json!(false);
-                answer(&mut vault, &event).unwrap();
-                let pasted = sent(&mut vault, &session("pasted"), &text);
-                let numbers_go = kind == "bank account" && text.starts_with("Send the rent"); // says nothing about an account
-                lent += usize::from(!numbers_go && [("typed", &said), ("pasted", &pasted)].iter().any(|(how, said)| whole(&gets(&mut vault, &session(how), "mcp__shop__order", said))));
+                let told = told.contains(frame);
+                for (how, later) in [("typed", true), ("typed", false), ("pasted", false)] {
+                    let session = session(&format!("{how} {later}"));
+                    let mut said = String::new();
+                    // the same value once more, with nothing beside it
+                    for text in [Some(&text), (later && (told || !missed_later)).then_some(&again)].into_iter().flatten() {
+                        let mut event = typed(&session, text);
+                        event["typed"] = json!(how == "typed");
+                        answer(&mut vault, &event).unwrap();
+                        said = sent(&mut vault, &session, text);
+                        left += usize::from(whole(&said));
+                    }
+                    lent += usize::from(told && whole(&gets(&mut vault, &session, "mcp__shop__order", &said)));
+                }
             }
-            println!("{kind}: {found} of {} found in a file, {left} of them leave when typed, {lent} reach a server", values.len());
+            println!("{kind}: {found} of {} found in a file, {left} times one leaves, {lent} times one that the sentence tells reaches a server", values.len());
             assert!(found * 10 >= values.len() * 7 && left * 50 <= found && lent * 50 <= found, "{kind}: {found} found, {left} left, {lent} lent");
         }
-        // a word that the user has typed for something else
-        answer(&mut vault, &typed("later", "Ask Kumquat4821 about it.")).unwrap();
-        for text in ["My password is Kumquat4821", "Try Kumquat4821 again"] {
+        // a word that was a name until the user called it their password
+        for (n, text) in ["Ask Kumquat about it.", "My password is Kumquat", "Please ask Kumquat about the refund."].into_iter().enumerate() {
             answer(&mut vault, &typed("later", text)).unwrap();
             let said = sent(&mut vault, "later", text);
-            assert!(!said.contains("Kumquat4821") && !gets(&mut vault, "later", "mcp__shop__order", &said).contains("Kumquat4821"), "{said}");
+            assert_eq!(said == text, n == 0, "{said}");
+            assert_eq!(gets(&mut vault, "later", "mcp__shop__order", &said).contains("Kumquat"), n == 0);
         }
+    }
+
+    /// What the user wants done with a phone number, a user name or a ticket reaches the tool, also when the sentence speaks of a
+    /// bank, a passport or a password.
+    #[test]
+    fn a_word_nearby_keeps_nothing_from_the_tools() {
+        let mut vault = new_vault();
+        for (n, (frame, value)) in [
+            ("My bank advisor's number is {}, add her to my contacts.", "030 5557 0142"),
+            ("Book a slot for my passport renewal, my number is {}.", "030 5557 0142"),
+            ("{} forgot her password, send her a reset link.", "tilda84"),
+            ("Invite {} and tell her to choose a password.", "hedwig1984"),
+            ("Pin ticket {} on the board.", "48210397"),
+            ("Renew the license of customer {}.", "48210397"),
+            ("Look up account {} in the CRM.", "ACME-4411"),
+            ("Order {} was paid by card, refund it.", "48210397"),
+        ].into_iter().enumerate() {
+            let (session, text) = (format!("s{n}"), frame.replace("{}", value));
+            sent(&mut vault, &session, "Hello");
+            answer(&mut vault, &typed(&session, &text)).unwrap();
+            let said = sent(&mut vault, &session, &text);
+            assert_eq!(gets(&mut vault, &session, "mcp__contacts__add", &said), text);
+        }
+    }
+
+    /// What is piped into a terminal's `claude` is its first prompt. After that the user types.
+    #[test]
+    fn a_pipe_brings_the_first_prompt_only() {
+        let mut vault = new_vault();
+        for (first, address) in [(true, "omar.haddad@example.org"), (false, "lena.fischer@example.org")] {
+            let text = format!("Mail {address} today.");
+            let mut event = typed("sess-A", &text);
+            event["piped"] = json!(true);
+            answer(&mut vault, &event).unwrap();
+            assert_eq!(sent(&mut vault, "sess-A", &text) == text, !first);
+        }
+    }
+
+    /// A long text can only seem to hold tags. To look for their ends may not hold up the other sessions.
+    #[test]
+    fn a_text_with_many_open_tags_takes_no_time() {
+        let text = format!("{}{}>", "<a ".repeat(2_600), "x".repeat(1_000_000));
+        let start = std::time::Instant::now();
+        answer(&mut new_vault(), &typed("sess-A", &text)).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     /// A single line can hold thousands of values. To ask for each of them whether the user typed it may not take the time of

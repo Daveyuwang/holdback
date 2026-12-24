@@ -64,7 +64,7 @@ The second check takes Claude Code 2.1.328 or later. [Where it is not possible](
 
 ## What you type
 
-What you type is sent as you typed it. You decide what to tell the model, and it can then look up the person you ask about or write to the address you name. holdback still replaces keys, passwords, the numbers of cards, bank accounts and identity documents, and everything on your [replace list](correct.md#keep-or-replace-a-value).
+What you type is sent as you typed it. You decide what to tell the model, and it can then look up the person you ask about or write to the address you name. holdback still replaces keys, passwords, the numbers of cards, bank accounts and identity documents, and everything on your [replace list](correct.md#keep-or-replace-a-value). An ordinary word that is a password can slip through where the sentence does not say so. Put it in a file, or on that list.
 
 - **It stays readable** in everything that this session reads later, so that a file matches your words. If the agent met the value in a file or a result first, it keeps the placeholder in your words too.
 - **A paste is checked like a file.** Claude Code marks longer pastes: in a terminal those of more than three lines or 800 characters, in the desktop app also shorter ones. What it does not mark counts as typed, up to 2,000 characters. A longer message is checked as a whole, and so is what an editor adds to yours, such as the lines that you selected.
@@ -102,7 +102,7 @@ All tools work, `Monitor` only where holdback sees the requests. They differ in 
 
 For any other value a tool gets the placeholder. So the agent can update a customer that your CRM listed, and an address from a file on your computer reaches no mail server until you type or paste it.
 
-Keys, passwords, and the numbers of cards, bank accounts and identity documents that you typed or pasted go only to the tools of the first row. An account number that may be that of a customer goes to your MCP tools too.
+Keys, passwords, and the numbers of cards, bank accounts and identity documents that you typed or pasted go only to the tools of the first row. holdback knows them by their form or by a word right beside them, as in "the password is". What only looks like one, such as the number of a customer or a user name with digits, goes to your other tools too, and not to the model.
 
 holdback checks the successful output of these tools before the model reads it, except for `ToolSearch`, whose result it sees only in the request. If it cannot inspect a result or keep its data keys apart, the model gets a replacement in the tool's own format. For the most common tools this replacement is fixed, and a check with the real client shows that Claude Code accepts it. For any other tool holdback takes the texts and numbers out of the result, ends the turn and tells you. Fixed words of a format, such as `Read.type` and `Grep.mode`, and the IDs of tasks and agents stay as they are, even if they are on your replace list.
 
