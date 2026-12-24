@@ -1731,7 +1731,7 @@ pub fn reset_file(store: &Path) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
+    use super::{HookDelivery, PLACEHOLDER, Scope, StreamRestorer, Vault};
     use crate::detect::Span;
     use crate::models::DISTILLED;
     use crate::odd::{Odd, quoted};
@@ -1771,23 +1771,62 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// What the rules make of any places in `text` that a detector could name.
+    fn any_spans(odd: &mut Odd, text: &str) -> Vec<Span> {
+        const LABELS: &[&str] = &["private_person", "private_email", "private_phone", "private_address", "private_url", "private_date", "account_number", "secret"];
+        let mut cuts: Vec<usize> = (0..2 * odd.draw(5)).map(|_| odd.place(text)).collect();
+        cuts.sort_unstable();
+        let found: Vec<Span> = cuts.chunks(2).filter(|c| c[0] < c[1]).map(|c| Span { start: c[0], end: c[1], label: LABELS[odd.draw(LABELS.len())].into() }).collect();
+        crate::precision::refine_with(text, &found, crate::precision::TextRules::of(text))
+    }
+
+    /// The tests of the rules hold what the rules look for.
+    fn any_texts() -> Vec<String> {
+        let mut texts = quoted(concat!(include_str!("precision.rs"), include_str!("vault.rs"), include_str!("testdata/unchanged.json")), true);
+        texts.retain(|t| !PLACEHOLDER.is_match(t).unwrap());
+        texts
+    }
+
+    /// Whatever the user types or pastes in hook mode, and however a tool says it again, the placeholders stand for just that.
+    #[test]
+    fn any_words_of_the_user_come_back_as_they_were() {
+        let (mut vault, texts) = (Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), any_texts());
+        let (mut open, mut again) = (0, 0);
+        for n in 1..=20_000 {
+            let mut odd = Odd::new(n);
+            let (text, session) = (odd.text(&texts), format!("s{}", n / 20));
+            let spans = any_spans(&mut odd, &text);
+            vault.remember(&text, spans.clone());
+            if odd.draw(3) > 0 { vault.type_in(&text, &session).unwrap() } else { vault.paste_in(&text, &session) }
+            let mut wrote = HashSet::new();
+            let sent = vault.redact_proxy(&text, &session, None, None, true, &mut wrote).unwrap();
+            open += usize::from(wrote.is_empty() && !spans.is_empty());
+            vault.grant(&session, wrote).unwrap();
+            assert_eq!(vault.restore(&sent, false, &Scope::Session(Some(&session))).0, text, "case {n}");
+
+            let answer = [odd.text(&texts), text.clone()][..1 + odd.draw(2)].join(["\n", ": ", ""][odd.draw(3)]);
+            let spans = any_spans(&mut odd, &answer);
+            vault.remember(&answer, spans.clone());
+            vault.expect(&json!({"text": [text]}), std::slice::from_ref(&answer), &session, odd.draw(2) == 0);
+            let mut delivery = HookDelivery::from("mcp__crm".into());
+            let shown = vault.redact_hook(&answer, Some(&session), &mut delivery).unwrap();
+            again += usize::from(delivery.written.len() > spans.len());
+            vault.deliver(Some(&session), delivery).unwrap();
+            assert_eq!(vault.restore(&shown, false, &Scope::Session(Some(&session))).0, answer, "case {n}");
+        }
+        assert!(open > 1_000 && again > 1_000, "{open} went out as typed, {again} times a tool said something again");
+    }
+
     /// Whatever the detector says about whatever text, the rules answer, and the text comes back as it was: whole, inside a
     /// JSON string and in pieces.
     #[test]
     fn any_text_comes_back_as_it_was() {
-        const LABELS: &[&str] = &["private_person", "private_email", "private_phone", "private_address", "private_url", "private_date", "account_number", "secret"];
-        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
-        // The tests of the rules hold what the rules look for.
-        let mut texts = quoted(concat!(include_str!("precision.rs"), include_str!("vault.rs"), include_str!("testdata/unchanged.json")), true);
-        texts.retain(|t| !PLACEHOLDER.is_match(t).unwrap());
+        let (mut vault, texts) = (Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), any_texts());
         let mut replaced = 0;
         for n in 1..=20_000 {
             let mut odd = Odd::new(n);
             let text = odd.text(&texts);
-            let mut cuts: Vec<usize> = (0..2 * odd.draw(5)).map(|_| odd.place(&text)).collect();
-            cuts.sort_unstable();
-            let found: Vec<Span> = cuts.chunks(2).filter(|c| c[0] < c[1]).map(|c| Span { start: c[0], end: c[1], label: LABELS[odd.draw(LABELS.len())].into() }).collect();
-            let spans = crate::precision::refine_with(&text, &found, crate::precision::TextRules::of(&text));
+            let spans = any_spans(&mut odd, &text);
             assert!(spans.iter().all(|s| s.start < s.end && text.get(s.start..s.end).is_some()) && spans.windows(2).all(|w| w[0].end <= w[1].start), "case {n}");
             vault.remember(&text, spans);
             let (session, mut wrote) = (format!("s{}", n / 40), HashSet::new());
