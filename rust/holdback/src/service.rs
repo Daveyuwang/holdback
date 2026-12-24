@@ -849,14 +849,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "run by installing_the_service_again_restarts_another_version"]
     async fn child_installs_again() {
-        use std::os::unix::fs::PermissionsExt;
         crate::tests::in_child();
         // stand-ins for the service managers, which write down what they are asked and say yes
         let (bin, log) = (home().join("bin"), home().join("asked"));
-        std::fs::create_dir_all(&bin).unwrap();
         for name in ["launchctl", "systemctl"] {
-            std::fs::write(bin.join(name), format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display())).unwrap();
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::tests::script(&bin.join(name), &format!("echo \"$*\" >> '{}'", log.display()));
         }
         // SAFETY: this process runs this one test, and nothing else reads its environment now.
         unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display())) };

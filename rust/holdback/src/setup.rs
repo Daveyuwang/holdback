@@ -2280,13 +2280,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn doctor_flags_every_holdback_of_another_version() {
-        use std::os::unix::fs::PermissionsExt;
         let (root, _) = temp_env("binaries");
         let fake = |dir: &str, version: &str| {
             let file = root.join(dir).join("holdback");
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, format!("#!/bin/sh\necho holdback {version}\n")).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::tests::script(&file, &format!("echo holdback {version}"));
             file
         };
         let (cargo, brew, local) = (fake("cargo/bin", "0.6.2"), fake("brew/bin", "0.7.0"), fake("local/bin", "0.7.0"));
@@ -3203,15 +3200,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_mode_needs_the_plugin() {
-        use std::os::unix::fs::PermissionsExt;
         let (root, mut env) = temp_env("hooked");
         std::fs::create_dir_all(&env.claude_dir).unwrap();
         let bin = root.join("claude");
         let settings = serde_json::Map::from_iter([("HOLDBACK_HOOKS".to_string(), json!("1"))]);
         let plugin = |version: &str| format!(r#"[{{"id":"holdback@holdback","enabled":true,"scope":"user","version":"{version}"}}]"#);
         for (listed, hooked, old) in [("[]".into(), false, false), (plugin("0.4.4"), true, true), (plugin("9.0.0"), true, false)] {
-            std::fs::write(&bin, format!("#!/bin/sh\necho '{listed}'\n")).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::tests::script(&bin, &format!("echo '{listed}'"));
             env.claude_bin = Some(bin.clone());
             let (checks, clients) = inspect_harnesses(&env, 18787, &settings);
             assert_eq!(clients.hooked == ["claude"], hooked, "{listed}: {clients:?}");
