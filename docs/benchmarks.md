@@ -162,69 +162,59 @@ Chinese prose. Each text goes through alone and then in one session that already
 change. The same file, `rust/holdback/src/testdata/unchanged.json`, lists 11 texts in which something is still replaced by
 mistake, each with the reason.
 
-## Proxy latency
+## Speed of the proxy and the hooks
 
-`bench/latency.py` sends the same input directly to a loopback server and through `holdback serve`, alternating
-the order. The server returns a fixed Anthropic Messages stream. Added latency is the difference within each
-pair. Each proxy starts with empty state and settings folders. All runs completed with matching replies and
-HTTP 200.
+`bench/latency.py` measures what holdback costs an agent. A local server stands in for the provider and answers every
+request with the same short stream. A request goes straight to it and through `holdback serve`, and the table shows the
+difference. A hook event goes through the plugin's own script, as in Claude Code, and the table shows the whole wait, of
+which 6 ms start the script and `holdback hook`. The inputs are cut from this repository's source and documentation, and
+both programs get the same ones in turn. A refused request or a changed reply counts as an error.
 
-### After the 1.0 candidate
+Medians of three runs on an Apple M5 with the default detector:
 
-Each column gives the median of three alternating runs on an Apple M5 with the distilled detector.
-One and four clients each sent the same 128 new short requests to a fresh proxy with warm connections.
-The four-client times include the entire request. Memory was sampled after the indicated workload.
-
-| Measure | 1.0 candidate (`2c34c22`) | 1.0.0 (`70d4d09`) |
+| Measure | 1.1.5 | 1.1.6 |
 | --- | ---: | ---: |
-| Four clients, requests per second | 119.27 | 186.22 |
-| One client, requests per second | 118.52 | 115.38 |
-| Four clients, 95th percentile | 47.99 ms | 23.72 ms |
-| Four clients, memory | 60 MB | 103 MB |
-| New 900 characters, added time to first content | 8.43 ms | 8.37 ms |
-| Same, added time to completion | 8.44 ms | 8.38 ms |
-| Exact resend | 0.15 ms | 0.16 ms |
-| One line changed in 13 KB | 11.02 ms | 10.80 ms |
-| New 48,000 characters | 416.07 ms | 416.50 ms |
-| 100 KB inline base64 data URI with an email | 62.67 ms | 58.50 ms |
-| Idle memory | 53 MB | 54 MB |
+| From the command to an answer | 46.0 ms | 39.4 ms |
+| Message of 900 characters | 7.9 ms | 7.5 ms |
+| The same message again | 0.2 ms | 0.2 ms |
+| 13 KB of code with one line changed | 11.3 ms | 10.8 ms |
+| 48 KB of new code | 403 ms | 309 ms |
+| Data URI of 100 KB beside an email address | 58.2 ms | 49.9 ms |
+| Request with 5 MB of pictures | refused | 8.1 ms |
+| Conversation of 1,100 turns, first request | 7,784 ms | 1,858 ms |
+| Its next turn | 365 ms | 20.8 ms |
+| The same request again | 354 ms | 6.9 ms |
+| Hook: output seen before | 7.0 ms | 7.0 ms |
+| Hook: 900 characters of new output | 17.5 ms | 17.0 ms |
+| Hook: 12 KB of new code | 108 ms | 86.6 ms |
+| Hook: 12 KB of new Chinese text | 56.7 ms | 43.1 ms |
+| Hook: edit with 60 changed lines | 101 ms | 35.1 ms |
+| Four clients with new messages, requests per second | 198 | 195 |
+| Message while another session reads 48 KB at a time | 198 ms | 0.6 ms |
+| The same, 95 of 100 within | 336 ms | 0.6 ms |
+| One turn of that other session | 234 ms | 173 ms |
+| Processor time of all this | 62.7 s | 55.8 s |
+| Memory after the first message | 54 MB | 25 MB |
+| Memory after all this | 213 MB | 70 MB |
 
-Four clients handled 1.54 to 1.65 times as many requests per second as one client across the three updated
-runs. The gain costs memory. The 8 ms short-request, 250 ms long-request and 50 MB idle targets remain
-unmet. Both builds used the same source for this comparison. The 48,000-character samples now exclude the
-region already used for the 13 KB edit, so the earlier times below are not directly comparable.
+Text that holdback has looked at costs nothing again, so a turn costs what its new text costs. 1.1.5 lost this in a
+conversation with more than 4,096 texts, and it refused requests over 2 MB. Most of the remaining time is the model's
+matrix math, about 5 ms for each 254 tokens of new text.
 
-### Earlier comparison with the 1.0 candidate
+**The same replacements.** 1.1.5 and 1.1.6 find the same spans in the 4,720 texts of `detect_eval.py`, `public_eval.py`
+and `dev_eval.py`, held-out sets included.
 
-| Distilled detector (Apple M5, three alternating runs) | 0.7.0 | 1.0 candidate |
-| --- | --- | --- |
-| Start until the status page answers | 44-48 ms | 44-46 ms |
-| First request after start | 26.4 ms | 15.5 ms |
-| New request of about 900 characters, median of 40 | 12.8 ms | 7.8 ms |
-| Same, 95th percentile | 13.8 ms | 8.1-8.5 ms |
-| Exact resend | 0.16 ms | 0.16 ms |
-| One-line edit in 13 KB of source, median of 5 | 23.4 ms | 10.6 ms |
-| New 48,000 characters of source, median of 3 | 414 ms | 374 ms |
-| 100 KB inline base64 data URI with an email, median of 3 | 51 ms | 56 ms |
-| Four clients, requests per second (sequential) | 78 (77) | 129 (126) |
-| Slowest request with four clients | 90 ms | 54 ms |
-| Memory, idle and after the workload | 50 and 127 MB | 51-53 and 126-127 MB |
+**In CI.** Each change is timed on Linux beside the last release, with the static programs that a release contains. The run
+fails when a measure is more than 1.4 times as slow, when a long text holds up another session, or when memory passes its
+limit.
 
-The candidate's gains came from running the attention heads in parallel, reusing repeated windows, computing the text
-rules beside detection, and keeping short calls on the performance cores. Logits stay bitwise identical, and the
-spans and rewritten bytes match 0.7.0. Three targets were missed: a new 48,000-character input still costs 374 ms
-against a 250 ms goal, because its matrix products alone take about 250 ms at about 1.4 TFLOPS; four clients reach
-only 1.03 times the sequential throughput, because the matrix unit is already saturated and the placeholder map
-is shared; idle memory is 1 to 3 MB above 0.7.0's. The data URI row comes from a fourth run of each build, added after the
-other three, and moves by a few ms from run to run.
-
-With `HOLDBACK_DETECTOR=privacy-filter`, the candidate adds 96 ms to a new 900-character request (0.7.0: 102 ms), 85 ms
-to a one-line edit (97 ms), 2.7 s to 48,000 characters (2.8 s) and 57 ms to the data URI (76 ms), and serves
-about 10 requests per second.
+Earlier versions were measured the same way with other inputs. 0.7.0 added 12.8 ms to a message of 900 characters and
+414 ms to 48,000 new characters, and 1.0.0 added 8.4 ms and 417 ms. With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 added
+96 ms and 2.7 s.
 
 ```bash
-python3 bench/latency.py                                   # this build
-python3 bench/latency.py --bin path/to/holdback-0.7.0 --label v0.7.0
+python3 bench/latency.py                              # this build
+python3 bench/latency.py --bin OLD --bin NEW --check  # two programs side by side, with the limits of CI
 ```
 
 ## Real agent sessions

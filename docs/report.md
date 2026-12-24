@@ -162,11 +162,11 @@ non-Rust tasks (`bench/manual/real_eval.py --wide`: Python and TypeScript repos 
 inline base64 previews), Haiku 5.5 passes 4 of 4 with hook mode on and off, with 0 planted secrets sent and 0 of 4
 saved values wrong.
 
-**Cost in 1.0.0.** On an Apple M5, the proxy with the distilled detector was ready in 55 ms and used 54 MB
-at idle. Compared with direct requests to a loopback server, it added a median 8.38 ms to a new 900-character
-request, 10.8 ms after a one-line edit in 13 KB, and 416.5 ms for 48,000 new characters. Four clients handled
-186 requests per second. See the [latency measurements](benchmarks.md#proxy-latency) for memory use, test
-conditions and results from the earlier candidate.
+**Cost in 1.1.6.** On an Apple M5, the proxy with the distilled detector is ready in 39 ms and uses 25 MB after its
+first message. Compared with direct requests to a loopback server, it adds a median of 7.5 ms to a new message of 900
+characters, 10.8 ms after a one-line edit in 13 KB, and 309 ms for 48,000 new characters of code. Four clients get 195
+answers per second. See the [measurements](benchmarks.md#speed-of-the-proxy-and-the-hooks) for hook mode, long
+conversations, memory and the test conditions.
 
 ## 5. Where holdback loses
 

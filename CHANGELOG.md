@@ -163,7 +163,7 @@ failed save. Session review remains a preview.
 - **Concurrent requests.** The distilled detector can classify short messages in parallel. Each request uses the
   current policy and restores only the placeholders it sent. On an Apple M5, four clients handled 186 requests
   per second, up from 119 in the 1.0 candidate. Memory after that workload rose from 60 MB to 103 MB.
-  [Latency and memory](docs/benchmarks.md#proxy-latency)
+  [Latency and memory](docs/benchmarks.md#speed-of-the-proxy-and-the-hooks)
 - **Streaming and hooks.** An upstream error now fails the client stream. If a hook check fails, the denial
   explains what failed and where to look for the cause.
 - **Setup and undo.** `holdback doctor` reports model, proxy, client and traffic readiness with the next step.
