@@ -212,7 +212,8 @@ class Failing(http.server.BaseHTTPRequestHandler):
 
 def below(pid: int) -> list[str]:
     """The processes that `pid` started, each followed by those that it started."""
-    rows = [line.split(None, 3) for line in subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,command="], capture_output=True, text=True).stdout.splitlines()]
+    listed = subprocess.run(["ps", "-ww", "-axo", "pid=,ppid=,etime=,command="], capture_output=True, text=True).stdout
+    rows = [row for row in (line.split(None, 3) for line in listed.splitlines()) if len(row) == 4]
     tree = lambda parent: [line for child, of, age, command in rows if int(of) == parent for line in (f"  {age} {command[:180]}", *("  " + more for more in tree(int(child))))]
     return tree(pid)
 
