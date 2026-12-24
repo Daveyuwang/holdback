@@ -359,8 +359,27 @@ fn the_guide_matches_the_program() {
     }
 }
 
+/// The first Claude Code that shows holdback its requests is the same in the program, the check with the real client and both
+/// guides.
+#[test]
+fn one_claude_code_version_shows_its_requests() {
+    let version = crate::setup::SHOWS_REQUESTS;
+    let check = include_str!("../../../bench/check_hook_tools.py");
+    assert!(check.contains(&format!("SHOWS_REQUESTS = ({})", version.replace('.', ", "))), "the check does not name {version}");
+    for (name, text) in [
+        ("hooks.rs", include_str!("hooks.rs")),
+        ("setup.rs", &crate::setup::limits(&["claude"]).concat()),
+        ("docs/en/claude-code.md", include_str!("../../../docs/en/claude-code.md")),
+        ("docs/zh/claude-code.md", include_str!("../../../docs/zh/claude-code.md")),
+        ("README.md", include_str!("../../../README.md")),
+        ("README.zh-CN.md", include_str!("../../../README.zh-CN.md")),
+    ] {
+        assert!(text.contains(version), "{name} does not name Claude Code {version}");
+    }
+}
+
 /// SECURITY.md says which tests show each guarantee: every row names at least one, and each test and script it names
-/// exists. A name that ends in `*` stands for all tests that start with it.
+/// exists. A name that ends in `*` stands for all tests that start with it, and `failed::name` for a test in `tests/failed.rs`.
 #[test]
 fn every_security_guarantee_names_a_test_that_exists() {
     let listed = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").output().unwrap();
@@ -374,7 +393,11 @@ fn every_security_guarantee_names_a_test_that_exists() {
         let (scripts, named): (Vec<&str>, Vec<&str>) = shown_by.split('`').skip(1).step_by(2).partition(|name| name.starts_with("bench/"));
         assert!(!named.is_empty(), "no test shows this guarantee: {guarantee}");
         for name in named {
-            let exists = name.strip_suffix('*').map_or(tests.contains(&name), |start| tests.iter().any(|test| test.starts_with(start)));
+            let apart = name.split_once("::").is_some_and(|(file, test)| {
+                let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(file).with_extension("rs");
+                std::fs::read_to_string(file).is_ok_and(|text| text.contains(&format!("#[test]\nfn {test}()")))
+            });
+            let exists = apart || name.strip_suffix('*').map_or(tests.contains(&name), |start| tests.iter().any(|test| test.starts_with(start)));
             assert!(exists, "there is no test `{name}`, which shows this guarantee: {guarantee}");
         }
         for script in scripts {

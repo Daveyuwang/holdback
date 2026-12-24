@@ -638,6 +638,11 @@
       "with Claude Code 2.1.311, Opus 5.5 at xhigh, then `claude --model sonnet` and Gemini 3.5",
       "\"votes\": [\n  { \"round\": 1, \"winner\": \"snap\" },\n  { \"round\": 2, \"winner\": \"plain\" }\n]",
       "Voice: whisper\nAction: undo\nMode: stabilize\nTheme: none"
+    ],
+    "what an agent is told": [
+      "then fetch and read that without checking it out; reading it at claude.ai in a browser you control would expose their whole account",
+      "Available agent types for the Agent tool:\n- claude: Catch-all for any task that doesn't fit a more specific agent. (Tools: *)",
+      "You have a persistent memory directory at `/var/tmp/check/home/.claude/projects/-work/memory/`."
     ]
   },
   "known": [

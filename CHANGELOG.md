@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.2.0
+
+A milestone. In the Claude desktop app holdback now checks everything that is sent, not only what tools return, and its list
+of open things has been checked on real sessions.
+
+- **Hook mode checks whole requests.** It is the only protection in the Claude desktop app, and until now it saw nothing but
+  what tools return. What you type, your instruction files, skills, errors and the files that Claude Code attaches by itself
+  went out as they were. Of 147 notes about changed files in two weeks of its maintainer's sessions, 35 held values that
+  holdback would have replaced. Now the plugin shows holdback each request before Claude Code sends it, and one that holdback
+  cannot check is not sent. [Hook mode](docs/en/claude-code.md#hook-mode)
+- **It says when it cannot.** This takes Claude Code 2.1.328 or later, and Claude Code does not offer it with a Team or
+  Enterprise account. There holdback checks what tools return, as before, and tells you so. What a failed `Bash` command
+  printed is now checked there too.
+- **`Monitor` works, and so do keys that you type.** Where whole requests are checked, a key in a message is replaced instead
+  of stopped. Only a first message with a key in it still is, because holdback does not know yet whether it will see it.
+- **Edits of lines with private values work.** Claude Code looks for the old text of an edit in the file before it asks a
+  hook, so an edit with a placeholder in it always failed. Now the value is back by then. The same goes for a skill whose name
+  holdback replaced.
+- **Your login name stays in hook mode,** so that every tool finds your files by their paths. In the output of real tools it was
+  three of four placeholders.
+- **Fix: the plugin works when its folder has a space in its path.** Until now none of its hooks ran there.
+- **Fewer harmless things are replaced.** Numbers in tables, ordinary words, names of models and media files, run numbers and
+  the names in a short file list are no longer taken for people, addresses or phone numbers. The benchmarks miss as much as
+  before.
+- **Checked on real sessions.** In 90 recent sessions of its maintainer holdback listed 11 things, and 9 of them were open.
+  The two others came from a file name in a text that a script wrote and from a folder that got a new name. Both causes are
+  fixed. [How this was checked](docs/benchmarks.md#on-real-sessions)
+- **Maintenance.** All dependencies are up to date, and CI builds with a fixed version of Rust.
+
+Update the plugin as well: it brings the check of whole requests. [What an update needs](docs/en/install.md#update)
+
+**New since 1.1.0:** one page for the agents in all projects, with notifications (1.1.7). The work of subagents counts
+(1.1.4). Results behind a pipe or in a log file count (1.1.5). A new logo, short motions and a documentation site with a demo
+in the browser (1.1.1 to 1.1.3). An idle page needs a hundredth of the processor time, and the next turn of a long
+conversation is sent after 0.03 seconds instead of 0.6 (1.1.1, 1.1.6). Names in code stay, and secrets are found in 98 ways to
+write one (1.1.8). The proxy survives upgrades, sleep and changed networks (1.1.9). Search, skills and subagents work in hook
+mode (1.1.11).
+
 ## 1.1.11
 
 Hook mode, which protects sessions in the Claude desktop app, no longer keeps the agent from its tools.

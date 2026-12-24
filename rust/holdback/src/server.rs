@@ -386,14 +386,15 @@ async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checke
     crate::upgrade::used();
     let (state, t0) = (st.clone(), Instant::now());
     let answered = tokio::task::spawn_blocking(move || {
-        let mut v = informed(&state, |_| crate::hooks::texts(&event))?;
+        let mut v = informed(&state, |v| crate::hooks::texts(&event, v))?;
         if v.refresh().is_err() {
             let answer = crate::hooks::unavailable(&event, crate::hooks::Unanswered::Lists);
             return Ok((answer, String::new(), HashMap::new(), 0));
         }
         v.keep_in(state.store.clone())?;
         let (before, known) = (v.stats.clone(), v.distinct_values());
-        let answer = crate::hooks::answer(&mut v, &event)?;
+        let mut answer = crate::hooks::answer(&mut v, &event)?;
+        crate::hooks::tell_unchecked(&mut v, &event, &mut answer);
         v.save()?;
         let what = format!("{} {}", event["hook_event_name"].as_str().unwrap_or(""), event["tool_name"].as_str().unwrap_or("")).trim().to_string();
         anyhow::Ok((answer, what, replaced_since(&v, &before), v.distinct_values() - known))
@@ -401,7 +402,7 @@ async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checke
     .await;
     match unless_stopped(answered) {
         Ok((answer, what, replaced, new_values)) => {
-            st.hook_events.fetch_add(1, Ordering::Relaxed);
+            if what == "Request" { &st.redacted_requests } else { &st.hook_events }.fetch_add(1, Ordering::Relaxed);
             if !replaced.is_empty() {
                 record(&st, "hook", &what, &replaced, new_values, t0.elapsed().as_millis());
             }
@@ -2231,8 +2232,14 @@ pub(crate) mod tests {
             for (place, request) in places(kind, &said) {
                 let mut vault = Vault::new(first.worker().unwrap());
                 let listed = crate::protocols::new_texts(kind, &request, |_| false);
-                redact_request("up", kind, request, &mut vault).unwrap();
+                redact_request("up", kind, request.clone(), &mut vault).unwrap();
                 check(&format!("{kind:?} {place}"), listed, vault);
+                if kind == Kind::Anthropic {
+                    let (mut vault, event) = (Vault::new(first.worker().unwrap()), json!({"hook_event_name": "Request", "session_id": "s", "body": request}));
+                    let listed = crate::hooks::texts(&event, &vault);
+                    crate::hooks::answer(&mut vault, &event).unwrap();
+                    check(&format!("hook mode {place}"), listed, vault);
+                }
             }
         }
         let failed = ("PostToolUseFailure", "Bash", json!({"error": said}));
@@ -2240,8 +2247,9 @@ pub(crate) mod tests {
             let mut vault = Vault::new(first.worker().unwrap());
             let mut event = json!({"hook_event_name": event, "session_id": "s", "tool_name": tool});
             event.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let listed = crate::hooks::texts(&event, &vault);
             crate::hooks::answer(&mut vault, &event).unwrap();
-            check(&event.to_string(), crate::hooks::texts(&event), vault);
+            check(&event.to_string(), listed, vault);
         }
     }
 
@@ -2255,7 +2263,8 @@ pub(crate) mod tests {
         let image = "iVBORw0KGgoAAAANSUhE".repeat(150_000);
         let said = format!("Write to {EMAIL} about this.");
         let picture = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}});
-        ask(&base, &json!({"model": "m", "messages": [{"role": "user", "content": [picture, {"type": "text", "text": said}]}]})).await;
+        let request = json!({"model": "m", "messages": [{"role": "user", "content": [picture, {"type": "text", "text": said}]}]});
+        ask(&base, &request).await;
         {
             let sent = seen.lock();
             assert!(sent["messages"][0]["content"][0]["source"]["data"] == image);
@@ -2265,6 +2274,11 @@ pub(crate) mod tests {
         let answer = hook_answer(&base, &store, json!({"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash", "tool_response": output})).await;
         let shown = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap();
         assert!(shown.starts_with(&image) && !shown.contains(EMAIL));
+        let answer = hook_answer(&base, &store, json!({"hook_event_name": "Request", "session_id": "s", "body": request})).await;
+        let content = &answer["body"]["messages"][0]["content"];
+        assert!(content[0] == request["messages"][0]["content"][0] && content[1]["text"].as_str().is_some_and(|text| text.starts_with("Write to [") && !text.contains(EMAIL)));
+        let traffic = &status_of(&base, &store).await["traffic"];
+        assert_eq!((&traffic["redacted_requests"], &traffic["hook_events"]), (&json!(2), &json!(1)));
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 

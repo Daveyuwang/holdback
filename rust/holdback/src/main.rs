@@ -494,7 +494,7 @@ fn hook_event(raw: &str) -> Option<Value> {
 /// that holdback's own answer decides the event.
 fn hook_deadline(event: &str) -> Duration {
     Duration::from_secs(match event {
-        "PostToolUse" => 270,
+        "PostToolUse" | "Request" => 270,
         "MessageDisplay" | "UserPromptSubmit" => 25,
         _ => 100,
     })

@@ -81,7 +81,7 @@ Set the client's base URL to `http://127.0.0.1:8787/<upstream>`, followed by the
 
 | Client | Proxy mode | Hook mode | Tested version |
 | --- | --- | --- | --- |
-| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.337 (proxy, 2026-12-07). 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06) |
+| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.337 (proxy, 2026-12-07). 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06). 2.1.355 (hook mode with whole requests, 2026-12-24) |
 | Codex | With an API key, not with ChatGPT sign-in | No: Codex hooks cannot change tool output | 0.174.0 (2026-12-07) |
 | OpenCode | Yes | No | 2.4.5 (2026-12-07) |
 | DeepSeek Harness (`dsh`) | With an API key, not with DeepSeek account sign-in | No | 0.2.2-rc.5 (2026-12-07) |
@@ -90,7 +90,7 @@ On Linux x86-64, build `cca7c19` passed nine proxy setups against a local server
 
 Hook mode passed its checks on Claude Code 2.1.311 with Haiku 5.5 and Sonnet 5.5, and with Sonnet also in the desktop app's mode: local files held the real values, and the resumed request held none of the planted ones. These checks call real models and are not part of every release.
 
-`bench/check_hook_tools.py` needs no model. A stand-in for the provider lets Claude Code call 18 tools, once with a holdback that answers and once with one that fails after each tool. With 2.1.311 and 2.1.355, the version of the desktop app on 2026-12-24, no planted address reached the provider.
+`bench/check_hook_tools.py` needs no model. A stand-in for the provider lets Claude Code call 18 tools. Made-up addresses lie in their results, in the prompt, `CLAUDE.md` and a skill, and in files that Claude Code attaches by itself, also after `/compact`. With 2.1.328 and with 2.1.355, the version of the desktop app on 2026-12-24, none of them reached the provider. With 2.1.311 none reached it from the results of tools, and the user was told about the rest.
 
 ## Platforms
 

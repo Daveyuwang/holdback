@@ -47,7 +47,7 @@ holdback counts a run when it covers the failure: the same command or a larger o
 
 ## Every tool call is refused
 
-Hook mode refuses tool calls when it cannot check them. Run `holdback doctor`. If the `holdback` command is gone, install it again or switch hook mode off in `~/.claude/settings.json`.
+Hook mode lets no tool run and no request leave when it cannot check them. Claude Code shows why. Run `holdback doctor`. If the `holdback` command is gone, install it again or switch hook mode off in `~/.claude/settings.json`.
 
 ## An answer names a bug in holdback
 

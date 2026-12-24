@@ -55,7 +55,7 @@ holdback
 
 | Agent | See what is open | Send the rest back | Keep data private |
 | --- | --- | --- | --- |
-| Claude Code | Yes | With the plugin | Yes, [less in the desktop app](https://daveyuwang.github.io/holdback/en/privacy/#proxy-or-hook-mode) |
+| Claude Code | Yes | With the plugin | Yes, [also in the desktop app](https://daveyuwang.github.io/holdback/en/privacy/#proxy-or-hook-mode) |
 | Codex | Yes | Into its queue | With an API key |
 | OpenCode | Yes | By copying the text | Yes |
 | DeepSeek Harness | No | No | With an API key |
@@ -67,17 +67,17 @@ holdback
 
 The review reads files on your computer and sends nothing. There is no account and no telemetry. The privacy model comes from Hugging Face once, about 115 MB. A request that holdback cannot redact is not sent.
 
-Images and PDFs pass through unchanged. In the Claude Code desktop app, holdback covers the output of tools that succeed, so what you type and the output of failed tools still reach the provider. [All limits](https://daveyuwang.github.io/holdback/en/limits/)
+Images and PDFs pass through unchanged. In the Claude desktop app holdback checks every request too, from Claude Code 2.1.328 on. With a Team or Enterprise account it can check there only what tools return, so your words and your instruction files reach the provider as they are. [All limits](https://daveyuwang.github.io/holdback/en/limits/)
 
 ## Measured results
 
 | Question | Result |
 | --- | --- |
-| Does it find what is open? | On 2,055 generated sessions whose story is known, it listed what was open and nothing else. Version 1.1.0 was wrong on 374 of them. It has not been measured on real sessions. |
+| Does it find what is open? | On 2,055 generated sessions whose story is known, it listed what was open and nothing else. Version 1.1.0 was wrong on 374 of them. In 90 recent sessions of its maintainer it listed 11 things. 9 of them were open, and the causes of the other two are fixed. [How this was checked](docs/benchmarks.md#on-real-sessions) |
 | Does it find private values? | On held-out developer output, it covered all 42 planted values and made 1 false replacement per 100 KB. |
 | Does it find credentials in source code? | Not all of them. On the public CredData sample, it fully covered 674 of 998 and partly covered 35. Of the 289 that it left, 257 are UUIDs, nonces or application IDs, which it keeps on purpose. |
 | Does it leave code alone? | Mostly. Of 706 public lines that give a credential's field a variable, a call or a type, it changed 11. Version 1.1.7 changed 217. |
-| How many saved values are wrong? | Too many. In the last run on real sessions, before 0.7.0, 97 of 115 judged values that nobody planted were saved in error in proxy mode, and 15 of 24 in hook mode. |
+| How often does it replace something harmless? | Still too often. In 2,500 real tool outputs, hook mode now replaces 905 places, 4,169 in 1.1.0. A script that judges by form calls 179 of them right and 173 wrong, and cannot tell for the rest. |
 | What does it cost? | On an Apple M5 that did other work too, the proxy adds 12 ms to a message of 900 characters and uses 25 to 80 MB of memory. The page shows a change within 0.3 seconds, and an idle minute takes 0.15 seconds of processor time. [Every number beside 1.1.0](docs/benchmarks.md#what-is-measured) |
 
 [Benchmarks and how to repeat them](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Review report](docs/report-oversight.md)

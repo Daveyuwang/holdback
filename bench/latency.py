@@ -54,6 +54,7 @@ ROWS = {
     "hook_code": ("Hook: 12 KB of new code", "ms"),
     "hook_chinese": ("Hook: 12 KB of new Chinese text", "ms"),
     "hook_edit": ("Hook: edit with 60 changed lines", "ms"),
+    "hook_request": ("Hook: next request of the 1,100 turns", "ms"),
     "clients": ("Four clients with new messages, requests per second", ""),
     "beside": ("Message while another session reads 48 KB at a time", "ms"),
     "beside_95": ("The same, 95 of 100 within", "ms"),
@@ -67,6 +68,7 @@ ROWS = {
 SHARES = [
     ("hook_edit", 4, "hook_short", "many short texts are looked at together"),
     ("again", 0.015, "history", "a conversation that comes again is not looked at again"),
+    ("hook_request", 0.04, "history", "what a tool returned is looked at once"),
     ("beside_95", 0.3, "reader", "a long text holds up no other session"),
 ]
 MOST = {"idle": 50, "memory": 120, "resent": 10}
@@ -80,9 +82,9 @@ def over(all_got: list[dict]) -> list[str]:
     out = [f"{ROWS[a][0]}: {got[a]:.1f} ms, more than {most:g} of \"{ROWS[b][0]}\" ({got[b]:.1f} ms). {why.capitalize()}."
            for a, most, b, why in SHARES if got[a] > most * got[b]]
     out += [f"{ROWS[k][0]}: {got[k]:.0f} {ROWS[k][1]}, over {most} {ROWS[k][1]}" for k, most in MOST.items() if got[k] and got[k] > most]
-    out += [f"{ROWS[k][0]}: refused" for k in ROWS if got[k] is None and ROWS[k][1] == "ms"]
+    out += [f"{ROWS[k][0]}: refused" for k in ROWS if got.get(k, 0) is None and ROWS[k][1] == "ms"]
     for k, (name, unit) in ROWS.items():
-        if got is first or got[k] is None or first[k] is None:
+        if got is first or got.get(k) is None or first.get(k) is None:
             continue
         slack = SLACK_MS if unit == "ms" else 1
         worse = first[k] > SLOWER * got[k] if k == "clients" else got[k] > SLOWER * first[k] + slack
@@ -313,6 +315,15 @@ class Program:
         return took
 
 
+    def whole(self, body: bytes) -> float | None:
+        """How long Claude Code waits for the plugin's module with a request. None from a program that does not check one."""
+        event = b'{"hook_event_name":"Request","session_id":"s-1","body":' + body + b"}"
+        t0 = time.perf_counter()
+        r = subprocess.run([self.binary, "hook"], input=event, capture_output=True, env=self.env)
+        took = time.perf_counter() - t0
+        return took if "body" in json.loads(r.stdout) else None
+
+
 def bash(text: str) -> dict:
     return {"stdout": text, "stderr": "", "interrupted": False, "isImage": False}
 
@@ -416,6 +427,17 @@ def measure(programs: list[Program], stub_port: int) -> None:
                       "replaceAll": False, "structuredPatch": [{"oldStart": 1, "oldLines": 30, "newStart": 1, "newLines": 30, "lines": patch}]})
     hooks("hook_edit", "Edit", edits)
 
+    # The conversation from above goes on in hook mode, and each request holds what a tool has just returned.
+    for p in programs:
+        p.whole(request(said))
+    for i in range(1112, 1121):
+        output = cut(rng, code, 1500)
+        said += turn(i, output)
+        for p in in_turn(i):
+            p.hook("Bash", bash(output))
+            if took := p.whole(request(said)):
+                note(p, "hook_request", took)
+
     batch = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(128)]
     for p in programs:
         p.got["clients"] = throughput(p, batch, 4)
@@ -470,9 +492,11 @@ def beside(p: Program, code: str, seconds: float = 6) -> None:
     p.got |= {"beside": statistics.median(waits), "beside_95": waits[int(len(waits) * 0.95)], "reader": statistics.median(turns)}
 
 
-def shown(value: float | None, unit: str) -> str:
+def shown(value: float | str | None, unit: str) -> str:
     if value is None:
         return "refused"
+    if value == "–":
+        return value
     return f"{value:,.0f} {unit}".strip() if value >= 100 else f"{value:.1f} {unit}".strip()
 
 
@@ -498,7 +522,7 @@ def main() -> None:
     print("| Measure |" + "".join(f" {p.name} |" for p in programs))
     print("| --- |" + " ---: |" * len(programs))
     for k, (name, unit) in ROWS.items():
-        print(f"| {name} |" + "".join(f" {shown(p.got[k], unit)} |" for p in programs))
+        print(f"| {name} |" + "".join(f" {shown(p.got.get(k, '–'), unit)} |" for p in programs))
     out = REPO / "bench/results/latency"
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps([{"program": p.name, **p.got} for p in programs], indent=1))

@@ -17,7 +17,7 @@ holdback 会漏掉什么，哪些内容仍会离开电脑，审查又看不到�
 - 代理原样转发顶层的 `model`、`tool_choice`、`metadata`、`prompt_cache_key`、`reasoning`、`include`、`thinking`、`service_tier`、`stream_options`、`response_format`、`text` 和 `output_config`。Claude Code 会在 `metadata` 里放账号、设备和会话的 ID。工具参数以外的协议字段，如 `name`、各类 ID 和 `status`，也会原样传递。在工具定义中，代理会脱敏说明文字，保留其余 schema 和服务商工具设置。请求的 `user` 和停止序列也会脱敏。
 - 在 Claude 桌面应用里启动的会话走不了代理。桌面应用会把自己的 API 地址传给 Claude Code，settings 里的`ANTHROPIC_BASE_URL` 随即失效（在 Claude Code 2.1.325 上验证）。在桌面应用里请用[钩子模式](claude-code.md#钩子模式)，或者改从终端启动 Claude Code。
 
-[钩子模式](claude-code.md#钩子模式不覆盖什么)覆盖的范围比代理小。
+钩子模式下[你的登录名](claude-code.md#钩子模式不覆盖什么)也会发出，在某些环境里还会[多得多](claude-code.md#holdback-看不到请求时)。
 
 ## agent 能做到的
 
@@ -37,4 +37,4 @@ holdback 会漏掉什么，哪些内容仍会离开电脑，审查又看不到�
 
 ## 花费的时间
 
-- 在一台同时做着别的工作的 Apple M5 上，首次发送 4.8 万字符的源码时，代理增加约 0.6 秒的延迟；钩子模式处理 1.2 万字符约 0.13 秒。看过的文本不再花时间：1,100 轮的对话，下一轮只要 31 毫秒。检测器跳过大段内联 base64 媒体数据。一个 100 KB 的 data URI 附带一个邮箱时，代理增加 7 毫秒。[测量条件](../benchmarks.zh-CN.md#代理和钩子的速度)
+- 在一台同时做着别的工作的 Apple M5 上，首次发送 4.8 万字符的源码时，代理增加约 0.6 秒的延迟；钩子模式处理 1.2 万字符约 0.13 秒。看过的文本不再花时间：1,100 轮的对话，下一轮只要 31 毫秒。检测器跳过大段内联 base64 媒体数据。一个 100 KB 的 data URI 附带一个邮箱时，代理增加 7 毫秒。[测量条件](../benchmarks.zh-CN.md#代理和钩子的速度)在 1,100 轮的对话里，检查下一个完整请求约需 0.03 秒。

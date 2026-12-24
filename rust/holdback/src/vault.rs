@@ -180,6 +180,7 @@ pub enum Spread {
 pub struct HookDelivery {
     written: HashSet<String>,
     literal: HashSet<String>,
+    lines: Vec<u64>,
 }
 
 pub struct Vault {
@@ -210,6 +211,12 @@ pub struct Vault {
     /// Known placeholders that a hook session's tool output held as text, such as from a file or another
     /// session's transcript, by session. In memory only.
     text_seen: HashMap<String, HashSet<String>>,
+    /// Hook sessions of which holdback has checked a whole request, and those that it told it cannot. In memory only.
+    checked: HashSet<String>,
+    told: HashSet<String>,
+    /// The lines that hook mode gave the model as what a tool returned, each with its session. The request that then holds
+    /// them is not looked at again: a second look at text with placeholders finds little but false alarms.
+    given: HashSet<u64>,
     /// Saved values that today's rules would not replace. Their placeholders still restore; they no longer spread.
     retired: HashSet<String>,
     pub spread: Spread,
@@ -246,6 +253,9 @@ impl Vault {
             dirty: false,
             lists: Lists::default(),
             text_seen: HashMap::new(),
+            checked: HashSet::new(),
+            told: HashSet::new(),
+            given: HashSet::new(),
             retired: HashSet::new(),
             spread: Spread::Twice,
             #[cfg(test)]
@@ -832,9 +842,9 @@ impl Vault {
 
     /// A credential in a structured argument occupies the entire string. Apply normal list and session
     /// policy, but never cache this field-specific classification under the bare text.
-    pub fn redact_credential(&mut self, text: &str, session: &str, wrote: &mut HashSet<String>) -> Result<String> {
+    pub fn redact_credential(&mut self, text: &str, session: &str, hook: bool, wrote: &mut HashSet<String>) -> Result<String> {
         let span = Span { start: 0, end: text.len(), label: "secret".into() };
-        let found = self.replace_spans(text, vec![span], Some(session), false)?;
+        let found = self.replace_spans(text, vec![span], Some(session), hook)?;
         for (.., ph) in &found {
             if let Some(meta) = self.meta.get_mut(ph) {
                 meta.doubtful = false; // the name of its argument says what it is
@@ -847,7 +857,12 @@ impl Vault {
     /// conversation `session`, and add the placeholders written to `wrote`, the request's scope.
     /// When `history_slot` is given for a resent proxy message (or system prompt), returns the exact redacted text
     /// previously sent to this upstream for `(session, history_slot, text)` when available, preserving byte-identical prompt-cache prefixes.
-    pub fn redact_proxy(&mut self, text: &str, session: &str, upstream: &str, history_slot: Option<&str>, allow_cached: bool, wrote: &mut HashSet<String>) -> Result<String> {
+    /// `upstream` is none for a request that Claude Code sends itself, in hook mode.
+    pub fn redact_proxy(&mut self, text: &str, session: &str, upstream: Option<&str>, history_slot: Option<&str>, allow_cached: bool, wrote: &mut HashSet<String>) -> Result<String> {
+        let hook = upstream.is_none();
+        if hook && !self.classified(text) && self.was_given(text, session) {
+            self.remember(text, vec![]);
+        }
         if text.trim().is_empty() {
             return Ok(text.to_string());
         }
@@ -862,7 +877,7 @@ impl Vault {
                     return Ok(Self::substitute(text, &sent.found, wrote));
                 }
             }
-            let found = self.replacements_in(text, Some(session), false)?;
+            let found = self.replacements_in(text, Some(session), hook)?;
             if self.history_cache.len() >= CACHE_LIMIT && !self.history_cache.contains_key(&key) {
                 // the quarter that requests used longest ago goes
                 let mut last_used: Vec<u64> = self.history_cache.values().map(|s| s.used).collect();
@@ -873,13 +888,14 @@ impl Vault {
             self.history_cache.entry(key).or_insert(Sent { found, used });
             return Ok(out);
         }
-        self.rewrite(text, Some(session), false, wrote)
+        self.rewrite(text, Some(session), hook, wrote)
     }
 
     /// Prepare the replacements for one hook result. The caller grants them only after the entire result passes.
     pub fn redact_hook(&mut self, text: &str, session: Option<&str>, delivery: &mut HookDelivery) -> Result<String> {
         let out = self.rewrite(text, session, session.is_some(), &mut delivery.written)?;
-        if session.is_some() {
+        if let Some(session) = session {
+            delivery.lines.extend(out.lines().map(|line| self.line(session, line)));
             delivery
                 .literal
                 .extend(PLACEHOLDER.find_iter(text).flatten().map(|m| bracketed(m.as_str())).filter(|key| self.to_val.contains_key(key)));
@@ -907,7 +923,47 @@ impl Vault {
         if !delivery.literal.is_empty() {
             self.text_seen.entry(sid.to_owned()).or_default().extend(delivery.literal);
         }
+        if self.given.len() >= CACHE_LIMIT {
+            self.given.clear();
+        }
+        self.given.extend(delivery.lines);
         Ok(())
+    }
+
+    fn line(&self, session: &str, line: &str) -> u64 {
+        self.ids[0].hash_one((session, line.trim()))
+    }
+
+    /// Whether every line of `text` is one that a tool returned in the hook session, or one that Claude Code adds: the exit
+    /// code of a command that failed, and the number in front of each line that `Read` returned.
+    pub fn was_given(&self, text: &str, session: &str) -> bool {
+        text.lines().all(|line| {
+            let given = |line: &str| line.trim().is_empty() || self.given.contains(&self.line(session, line));
+            let code = || line.strip_prefix("Exit code ").is_some_and(|code| code.bytes().all(|b| b.is_ascii_digit()));
+            let numbered = || line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(['\t', '→']);
+            given(line) || code() || numbered().is_some_and(given)
+        })
+    }
+
+    /// Hands the placeholders of a request that Claude Code sends itself to its hook session.
+    pub fn grant(&mut self, session: &str, written: HashSet<String>) -> Result<()> {
+        self.checked.insert(session.to_owned());
+        self.deliver(Some(session), HookDelivery { written, ..Default::default() })
+    }
+
+    /// Whether holdback has checked a whole request of the hook session.
+    pub fn checks_requests(&self, session: Option<&str>) -> bool {
+        session.is_some_and(|s| self.checked.contains(s))
+    }
+
+    pub fn forget_checked(&mut self, session: &str) {
+        self.checked.remove(session);
+        self.told.remove(session);
+    }
+
+    /// True once for a hook session whose requests holdback does not see.
+    pub fn first_seen_unchecked(&mut self, session: &str) -> bool {
+        !self.checked.contains(session) && self.told.insert(session.to_owned())
     }
 
     #[cfg(test)]
@@ -1396,7 +1452,7 @@ mod tests {
             assert!(spans.iter().all(|s| s.start < s.end && text.get(s.start..s.end).is_some()) && spans.windows(2).all(|w| w[0].end <= w[1].start), "case {n}");
             vault.remember(&text, spans);
             let (session, mut wrote) = (format!("s{}", n / 40), HashSet::new());
-            let sent = vault.redact_proxy(&text, &session, "test", None, true, &mut wrote).unwrap();
+            let sent = vault.redact_proxy(&text, &session, Some("test"), None, true, &mut wrote).unwrap();
             let scope = Scope::Request(&wrote);
             assert_eq!(vault.restore(&sent, false, &scope).0, text, "case {n}");
             assert_eq!(vault.restore(&json!(sent).to_string(), true, &scope).0, json!(text).to_string(), "case {n}");
@@ -1597,14 +1653,14 @@ mod tests {
         vault.spread = super::Spread::All;
         let turn = "Notes for the cobalt release";
         let mut wrote = HashSet::new();
-        let sent = vault.redact_proxy(turn, "open", "test", Some("m0"), true, &mut wrote).unwrap();
+        let sent = vault.redact_proxy(turn, "open", Some("test"), Some("m0"), true, &mut wrote).unwrap();
         vault.placeholder_in("cobalt", "private_value", Some("open")).unwrap(); // a later turn of the conversation learns it
-        assert_ne!(vault.redact_proxy(turn, "open", "test", None, true, &mut wrote).unwrap(), sent, "a fresh redaction sends the same bytes");
+        assert_ne!(vault.redact_proxy(turn, "open", Some("test"), None, true, &mut wrote).unwrap(), sent, "a fresh redaction sends the same bytes");
         for i in 0..super::CACHE_LIMIT + super::CACHE_LIMIT / 4 {
             let (session, slot) = (format!("other-{}", i / 100), format!("m{}", i % 100));
-            vault.redact_proxy(&format!("Other conversation, turn {}", i % 100), &session, "test", Some(&slot), true, &mut HashSet::new()).unwrap();
+            vault.redact_proxy(&format!("Other conversation, turn {}", i % 100), &session, Some("test"), Some(&slot), true, &mut HashSet::new()).unwrap();
             if i % 100 == 99 {
-                assert_eq!(vault.redact_proxy(turn, "open", "test", Some("m0"), true, &mut wrote).unwrap(), sent, "resent after {} other strings", i + 1);
+                assert_eq!(vault.redact_proxy(turn, "open", Some("test"), Some("m0"), true, &mut wrote).unwrap(), sent, "resent after {} other strings", i + 1);
             }
         }
         assert!(vault.history_cache.len() <= super::CACHE_LIMIT);
@@ -1652,12 +1708,12 @@ mod tests {
         vault.lists.keep.insert("branch7@example.test".into());
         vault.lists.replace.insert("fixture".into());
         let mut wrote = HashSet::new();
-        let out = vault.redact_proxy(text, "test", "up", None, false, &mut wrote).unwrap();
+        let out = vault.redact_proxy(text, "test", Some("up"), None, false, &mut wrote).unwrap();
         assert_eq!(PLACEHOLDER.replace_all(&out, ""), "Send  to branch7@example.test.");
         assert_eq!(restore_all(&vault, &out), text);
         assert_eq!(wrote.len(), 1);
-        assert_eq!(vault.redact_credential("branch7@example.test", "test", &mut wrote).unwrap(), "branch7@example.test");
-        assert!(wrote.contains(&vault.redact_credential("fixture", "test", &mut HashSet::new()).unwrap()));
+        assert_eq!(vault.redact_credential("branch7@example.test", "test", false, &mut wrote).unwrap(), "branch7@example.test");
+        assert!(wrote.contains(&vault.redact_credential("fixture", "test", false, &mut HashSet::new()).unwrap()));
         assert!(!vault.classified("fixture"));
     }
 
@@ -1692,7 +1748,7 @@ mod tests {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         let value = "demo-token-83";
         let text = format!("log {value}.");
-        let ph = vault.redact_credential(value, "one", &mut HashSet::new()).unwrap();
+        let ph = vault.redact_credential(value, "one", false, &mut HashSet::new()).unwrap();
         let part = |start, end| crate::detect::Span { start, end, label: "private_person".into() };
         let fragments = || vec![part(4, 8), part(15, 17)];
         let found = vault.replace_spans(&text, fragments(), Some("one"), false).unwrap();
@@ -1831,7 +1887,7 @@ mod tests {
         for _ in 0..2 {
             let hooked = vault.redact_in(text, Some("a session")).unwrap();
             assert!(hooked.starts_with("cd /Users/mlindqvist/code/app\n") && hooked.ends_with(" /Users/mlindqvist/") && !hooked.contains("hkovacs"), "{hooked}");
-            let sent = vault.redact_proxy(text, "a conversation", "anthropic", None, false, &mut HashSet::new()).unwrap();
+            let sent = vault.redact_proxy(text, "a conversation", Some("anthropic"), None, false, &mut HashSet::new()).unwrap();
             assert!(!sent.contains("mlindqvist") && !sent.contains("hkovacs"), "{sent}");
         }
     }
@@ -1902,7 +1958,7 @@ mod tests {
     /// was not found in this one (`known`). A string resent from history is not searched again and counts nothing.
     fn sources(vault: &mut Vault, text: &str, session: &str, slot: Option<&str>, wrote: &mut HashSet<String>) -> (String, Vec<(String, &'static str)>) {
         let before: HashMap<String, (usize, usize)> = vault.seen.iter().map(|(v, s)| (v.clone(), (s.detected, s.total))).collect();
-        let out = vault.redact_proxy(text, session, "anthropic", slot, true, wrote).unwrap();
+        let out = vault.redact_proxy(text, session, Some("anthropic"), slot, true, wrote).unwrap();
         let mut found = vec![];
         for (value, seen) in &vault.seen {
             let (d0, t0) = before.get(value).copied().unwrap_or_default();

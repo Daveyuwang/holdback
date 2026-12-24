@@ -205,12 +205,14 @@ static BLAME_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// Marks that end a path in prose, in Markdown or in a list, Chinese ones included.
 const PATH_END: &str = r#"\s"'`<>|,;:，。；：、！？（）《》「」“”‘’…"#;
+/// A site and not somebody, though a name can be in it: `claude.ai`.
+static SITE: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[a-z0-9-]+\.)+(?:ai|app|cn|co|com|dev|edu|gov|io|net|org|sh|so|xyz)$"));
 /// The account that a home folder belongs to. A bracket ends its name too, and a full stop after it ends the sentence.
 /// `$USER`, `%USERNAME%`, `<name>` and `{name}` stand for a name, so nothing matches there. A name in Latin letters
 /// ends where Chinese text goes on without a space.
 static PATH_USER: LazyLock<Regex> = LazyLock::new(|| {
     let (end, han) = (format!(r"/\\()\[\]{{}}*?!&=#{PATH_END}"), r"\x{4e00}-\x{9fff}");
-    re(&format!(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)(?![$%])([^{end}{han}]*[^{end}{han}.]|[{han}][^{end}]*)"))
+    re(&format!(r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)(?![$%.])([^{end}{han}]*[^{end}{han}.]|[{han}][^{end}]*)"))
 });
 /// What stands before `/home/` when it is a page of an app or a folder of its source: `GET /home/feed`,
 /// `http://localhost:3000/home/feed`, `href="/home/feed"`, `router.push('/home/feed')`, `src/pages/home/`.
@@ -727,7 +729,7 @@ fn table_numbers(text: &str, start: usize, end: usize) -> bool {
 /// Ordinary words that the detector sometimes takes for a name when they stand alone, as the value of a field or a cell of a
 /// table. None of them is a common first name or surname.
 const PLAIN_WORDS: &str = "add all any app apply archive ask audio back background badge bar bare best better big blank blue body border both \
-    box branch bright broken brush bug build button calm camera cancel canvas caption change channel chart check checked choose clean clear \
+    box branch bright broken brush bug build button calm camera cancel canvas caption catch change channel chart check checked choose clean clear \
     click client clip clock close cloud cold color column command commit common compare content continue copy correct cover create crop current \
     cursor custom daily dashboard data deep default demo desk detail device dialog different disk dock document double download draft drag draw \
     drawer dry each easy edit editor effect enable engine enter error even every everyone everything exact exit explain export extra fade fail \
@@ -750,13 +752,15 @@ const PLAIN_WORDS: &str = "add all any app apply archive ask audio back backgrou
     vector version very video view visible voice volume wait warm watch wave weak website welcome wet whisper whole wide widget window wonderful \
     word work worker workflow workspace wrap write wrong yeah yellow yes yet you your zoom";
 
-/// Whether `value` is an ordinary word that nothing names as somebody's: `undo` alone, not `user: undo` or `@undo`.
+/// Whether `value` is an ordinary word, or several with hyphens, that nothing names as somebody's: `undo` or `catch-all` alone,
+/// not `user: undo` or `@undo`.
 fn plain_word(text: &str, start: usize, value: &str) -> bool {
-    let same_case = value.chars().skip(1).all(char::is_lowercase) || value.chars().all(char::is_uppercase);
+    let plain = |value: &str| {
+        let same_case = value.chars().skip(1).all(char::is_lowercase) || value.chars().all(char::is_uppercase);
+        same_case && value.bytes().all(|b| b.is_ascii_alphabetic()) && PLAIN_WORDS.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case(value))
+    };
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
-    same_case
-        && value.bytes().all(|b| b.is_ascii_alphabetic())
-        && PLAIN_WORDS.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case(value))
+    value.split('-').all(plain)
         && !line.ends_with('@')
         && !PERSON_NAMED.is_match(line).unwrap_or(false)
 }
@@ -973,6 +977,9 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
                 continue;
             }
             if sp.label == "private_person" && word_around(text, at.0, at.1) == stripped && plain_word(text, at.0, stripped) {
+                continue;
+            }
+            if sp.label == "private_person" && SITE.is_match(stripped).unwrap_or(false) {
                 continue;
             }
             // a word and its count name nobody and open nothing

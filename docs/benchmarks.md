@@ -75,6 +75,49 @@ ai4privacy, Nemotron-PII and PrivacyBench, and [CredData](#other-tools-on-the-sa
 
 The time of a message is what holdback adds to it. [What is sent](#speed-of-the-proxy-and-the-hooks)
 
+### On real sessions
+
+Both parts were measured on December 24, 2026 on the computer of holdback's maintainer. The records stay there, so nobody
+else can repeat them.
+
+**What is still open.** Version 1.1.11 read 90 sessions, the last ones to change: 83 of Claude Code in four projects and 7 of
+Codex, the largest over 700 MB. It listed 11 things in 10 of them. A coding agent that works on holdback compared each one with the commands,
+results and changes in the record, through a script that shares no code with holdback:
+
+| Listed | Things | Right |
+| --- | ---: | ---: |
+| A check that failed or is older than the code | 7 | 5 |
+| Code changed and no test ran | 1 | 1 |
+| A question whether a script runs the tests | 3 | 3 |
+
+One of the two mistakes was a file that a script only mentioned in a text it wrote. The other was a check in a folder that
+got a new name later. Both causes are fixed, and version 1.2.0 lists the other 9. The same script looked for test commands
+whose last run failed and for code that changed after the last run. In the 24 sessions with such commands it found one
+thing that the list lacked, a helper script for agents that no test covers.
+
+**What is replaced.** 2,500 outputs of tools were drawn from the sessions of four projects that do not run in hook mode, 6.7
+million characters. The rules of 1.2.0 were made with another 2,500, and nobody had looked at these. A script judges each
+place by its form. An address with an `@`, a login name after `/Users/` and a string after `password=` are right. The name of a file
+or folder, an ordinary word and a commit hash are wrong. For other names and numbers it cannot tell.
+
+| Places replaced in 2,500 outputs | 1.1.0 | 1.1.11 | 1.2.0 |
+| --- | ---: | ---: | ---: |
+| The user's login name | 2,948 | 2,947 | 0 in hook mode, 2,957 in the proxy |
+| Other places | 1,221 | 1,077 | 905 |
+| of these right | 191 | 182 | 179 |
+| of these wrong | 316 | 273 | 173 |
+| of these unclear | 714 | 622 | 553 |
+
+The detection benchmarks below miss as much with 1.2.0 as with 1.1.11, with either detector.
+
+**What Claude Code sends by itself.** In 41 sessions of two weeks, from the folders where the maintainer uses hook mode, Claude
+Code told the model 147 times how a file had changed, and attached 151 files again after it had compacted the session. No hook sees either. 35 of the notes and 47
+of the files held values that holdback would have replaced. Since 1.2.0 holdback checks the request that holds them.
+
+The request also holds what the tools returned, which holdback has checked already. A second look at 5,000 such outputs would
+have replaced 210 more places. By their form 26 are right, 37 wrong and 147 unclear. So holdback does not look again at lines
+that it gave to the model itself, and the requests with these outputs now add none.
+
 ## Reproduce the results
 
 Run the commands from the repository root. The default detector is `student-v3`. Set

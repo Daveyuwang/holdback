@@ -47,7 +47,7 @@ doctor 最后给出一条 `next:`。加 `--json` 时，stdout 仍是可解析的
 
 ## 所有工具调用都被拒绝
 
-钩子模式无法检查时就会拒绝工具调用。先运行 `holdback doctor`。如果 `holdback` 命令已经不在，重新安装它，或在 `~/.claude/settings.json` 里关掉钩子模式。
+钩子模式无法检查时，工具不会执行，请求也不会发出，Claude Code 会显示原因。先运行 `holdback doctor`。如果 `holdback` 命令已经不在，重新安装它，或在 `~/.claude/settings.json` 里关掉钩子模式。
 
 ## 回答里说 holdback 有 bug
 

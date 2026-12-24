@@ -17,7 +17,7 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 - At the top level, the proxy forwards `model`, `tool_choice`, `metadata`, `prompt_cache_key`, `reasoning`, `include`, `thinking`, `service_tier`, `stream_options`, `response_format`, `text` and `output_config` unchanged. Claude Code puts its account, device and session IDs in `metadata`. Outside tool arguments, protocol fields such as `name`, IDs and `status` also pass through. In tool definitions the proxy redacts descriptions and preserves the remaining schema and provider tool settings. It also redacts the request's `user` and stop sequences.
 - Sessions started in the Claude desktop app cannot go through the proxy. The app passes its own API address to Claude Code, which then ignores `ANTHROPIC_BASE_URL` from settings (checked with Claude Code 2.1.325). Use [hook mode](claude-code.md#hook-mode) there, or start Claude Code from a terminal.
 
-[Hook mode](claude-code.md#what-hook-mode-does-not-cover) covers less than the proxy.
+In hook mode [your login name](claude-code.md#what-hook-mode-does-not-cover) leaves too, and in some setups [much more](claude-code.md#when-holdback-cannot-see-the-requests).
 
 ## What an agent can do
 
@@ -37,4 +37,4 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 
 ## What takes time
 
-- On an Apple M5 that did other work too, the proxy adds about 0.6 seconds to the first send of 48,000 characters of source, and hook mode about 0.13 seconds to 12,000 characters. Text it has looked at costs nothing again: the next turn of a conversation with 1,100 turns takes 31 ms. The detector skips large inline base64 media payloads. A 100 KB data URI with an email beside it adds 7 ms. [Measurement conditions](../benchmarks.md#speed-of-the-proxy-and-the-hooks)
+- On an Apple M5 that did other work too, the proxy adds about 0.6 seconds to the first send of 48,000 characters of source, and hook mode about 0.13 seconds to 12,000 characters. Text it has looked at costs nothing again: the next turn of a conversation with 1,100 turns takes 31 ms. The detector skips large inline base64 media payloads. A 100 KB data URI with an email beside it adds 7 ms. [Measurement conditions](../benchmarks.md#speed-of-the-proxy-and-the-hooks) In a conversation of 1,100 turns the check of the next whole request takes about 0.03 seconds.
