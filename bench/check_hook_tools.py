@@ -231,6 +231,14 @@ def environment(d: str, provider: Provider, port: int, shell: str) -> dict:
             "ENABLE_TOOL_SEARCH": "false", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
 
 
+def stop(server: subprocess.Popen, port: int) -> None:
+    """Ends a `holdback serve`, also one that a last hook of the session has started in its place."""
+    server.terminate()
+    server.wait()
+    time.sleep(0.5)
+    subprocess.run(["pkill", "-f", f"holdback serve --port {port}"])
+
+
 def terminal(claude: str) -> list[str]:
     """What went wrong when a person used `claude` at a terminal."""
     wrong, notes = [], f"Customer: {address('file')}\nPlan: basic\n"
@@ -277,11 +285,10 @@ def terminal(claude: str) -> list[str]:
                 leaked = set(ADDRESS.findall(json.dumps(provider.sent))) - {address("typed")}
                 wrong += [f"{line}: {found} reached the provider" for found in sorted(leaked)]
             finally:
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
                 os.close(screen)
                 os.waitpid(pid, 0)
-                server.terminate()
-                server.wait()
+                stop(server, port)
                 provider.shutdown()
     return wrong
 
@@ -337,8 +344,7 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
             provider.kept = "".join(path.read_text() for path in (home / ".claude/projects").rglob("*.jsonl"))
         finally:
             if server:
-                server.terminate()
-                server.wait()
+                stop(server, port)
             else:
                 stand_in.shutdown()
             provider.shutdown()
