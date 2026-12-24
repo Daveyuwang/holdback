@@ -299,6 +299,32 @@ fn words_sent_on_the_page_count_as_typed() {
     drop(proxy);
 }
 
+/// A session that sends its requests through the proxy is not in hook mode, so a message to it leaves nothing in the saved map.
+/// And a holdback that does not answer keeps no message from the agent.
+#[test]
+fn a_message_arrives_without_hook_mode_too() {
+    let port = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (free, silent) = (port().local_addr().unwrap().port(), port()); // `silent` takes calls and never answers
+    let answers = silent.local_addr().unwrap().port();
+    for (name, port, proxied) in [("proxied", free, true), ("silent", answers, false)] {
+        let mut c = Client::new(name);
+        c.settings = vec![("HOLDBACK_HOOKS", "1".into()), ("HOLDBACK_PORT", port.to_string()), ("CLAUDE_CODE_ENTRYPOINT", "cli".into())];
+        if proxied {
+            c.settings.push(("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}/anthropic")));
+        }
+        c.introduction("SessionStart");
+        let bench = Bench::open(&c);
+        bench.act(json!({"do": "send", "session": c.transcript, "text": "Mail omar.haddad@example.org", "items": []}));
+        let start = Instant::now();
+        let told = text(&c.hear("PostToolUse", json!({"tool_name": "Bash"})).remove(0).stdout);
+        assert!(told.contains("Mail omar.haddad@example.org"), "{name}: {told}");
+        assert!(start.elapsed() < Duration::from_secs(10), "{name}: Claude Code gives up after 15 seconds");
+        assert!(!c.dir.join(".local/state/holdback/values.json").exists(), "{name}");
+        // no holdback was started for a session that the proxy checks
+        assert!(!proxied || std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+}
+
 /// The client calls no `Stop` hook for an agent that the user stopped, and yet the user wants to go on talking to it.
 #[test]
 fn a_stopped_agent_still_listens() {

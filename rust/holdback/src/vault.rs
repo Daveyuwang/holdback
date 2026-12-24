@@ -5,7 +5,7 @@
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::credentials::name_like;
 use crate::detect::{Detector, Span};
-use crate::precision::{TextRules, detect_prose, guarded, high_confidence_secrets, refine, refine_with};
+use crate::precision::{Care, TextRules, care, detect_prose, high_confidence_secrets, refine, refine_with};
 use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
 use memchr::memmem;
@@ -73,7 +73,7 @@ struct Lists {
 /// after a restart; the hook sessions that holdback handed the placeholder to, the only sessions where it
 /// restores; and timestamps for pruning. `doubtful` marks a secret that reads as a name in the code, which the detector
 /// alone found, in one text so far: it does not spread. `known_to` says who else has the value, in which hook session: `TYPED`,
-/// `PASTED` or the server of a tool that returned it. `saved` marks an entry that belongs in `values.json`: one that a hook
+/// `PASTED` or the server of a tool that returned it. `GUARDED` marks a value of the user that no tool elsewhere may get. `saved` marks an entry that belongs in `values.json`: one that a hook
 /// answer handed out, or that was in the file already. Values that only proxy requests met stay in memory.
 #[derive(Clone, Default)]
 struct EntryMeta {
@@ -89,6 +89,7 @@ struct EntryMeta {
 /// The user typed the value, or pasted it, in a hook session.
 pub const TYPED: &str = "typed";
 pub const PASTED: &str = "pasted";
+const GUARDED: &str = "guarded";
 
 impl EntryMeta {
     fn to_json(&self) -> Value {
@@ -201,6 +202,11 @@ impl Typed {
         let typed = saved["typed"].as_object().into_iter().flatten();
         typed.map(|(session, t)| (session.clone(), Typed { values: list_items(t, "values").map(str::to_owned).collect(), used: t["used"].as_u64().unwrap_or(0) })).collect()
     }
+
+    /// How many values were typed up to `cutoff`, and how many later.
+    fn count(typed: &HashMap<String, Typed>, cutoff: Option<u64>) -> (usize, usize) {
+        typed.values().fold((0, 0), |(old, recent), t| if cutoff.is_some_and(|cut| t.used <= cut) { (old + t.values.len(), recent) } else { (old, recent + t.values.len()) })
+    }
 }
 
 /// Some lines of a text, and what `Vault::by_user` found out about them.
@@ -263,6 +269,8 @@ pub struct Vault {
     /// What the user typed in each hook session and the session sends as it is, see `hear`. It is saved with the map, because a
     /// resumed session sends it again.
     typed: HashMap<String, Typed>,
+    /// The values that tools elsewhere got in each hook session, see `lend`. In memory only, because the next call lends again.
+    lent: HashSet<(String, String)>,
     /// The lines that the user typed or pasted, each with its session.
     user_lines: HashMap<u64, &'static str>,
     /// The lines that hook mode gave the model as what a tool returned, each with its session. The request that then holds
@@ -307,6 +315,7 @@ impl Vault {
             checked: HashSet::new(),
             told: HashSet::new(),
             typed: HashMap::new(),
+            lent: HashSet::new(),
             user_lines: HashMap::new(),
             given: HashSet::new(),
             retired: HashSet::new(),
@@ -588,6 +597,7 @@ impl Vault {
             .map(|(ph, _, _)| (*ph).clone())
             .collect();
         let (removed, remaining) = (drop_phs.len(), saved.len() - drop_phs.len());
+        let (old, recent) = Typed::count(&self.typed, cutoff);
         if !dry_run && let Some(cut) = cutoff {
             let before = self.typed.len();
             self.typed.retain(|_, typed| typed.used > cut);
@@ -613,13 +623,13 @@ impl Vault {
             self.dirty = true;
         }
         self.save()?;
-        Ok((removed, remaining))
+        Ok((removed + old, remaining + recent))
     }
 
     /// Clear every saved placeholder from memory and disk, keeping the counter monotonic so future placeholders
     /// do not collide with older turns.
     pub fn reset(&mut self) -> Result<usize> {
-        let removed = self.to_val.len();
+        let removed = self.to_val.len() + Typed::count(&self.typed, None).1;
         self.to_val.clear();
         self.to_ph.clear();
         self.meta.clear();
@@ -627,6 +637,7 @@ impl Vault {
         self.retired.clear();
         self.seen.clear();
         self.typed.clear();
+        self.lent.clear();
         self.user_lines.clear();
         self.history_cache.clear();
         self.dirty = true;
@@ -727,6 +738,9 @@ impl Vault {
             return false;
         }
         let chars = value.chars().count();
+        if chars >= if value.is_ascii() { 3 } else { 2 } && self.lent.contains(&(session.to_owned(), value.to_owned())) {
+            return true;
+        }
         if chars < 4 {
             return false;
         }
@@ -828,7 +842,7 @@ impl Vault {
             if WHOLE_PLACEHOLDER.is_match(value.trim()).unwrap_or(false)
                 || self.lists.keep.contains(value)
                 || login.as_deref() == Some(value)
-                || hook && !guarded(text, &sp) && self.sent_as_typed(value, session_key)
+                || hook && self.sent_as_typed(value, session_key) && care(text, &sp) != Care::Guard
                 || self.lists.kinds.contains(&sp.label)
                 || listed.iter().any(|&(s, e)| s <= sp.start && sp.end <= e)
             {
@@ -878,8 +892,8 @@ impl Vault {
             seen.total += 1;
             *self.stats.entry(placeholder_label(ph)).or_default() += 1;
             let sp = Span { start: *start, end: *end, label: placeholder_label(ph) };
-            if hook && let Some(who) = self.by_user(text, &sp, session_key, &mut last) && !guarded(text, &sp) {
-                self.note_known(ph, session_key, who);
+            if hook && let Some(who) = self.by_user(text, &sp, session_key, &mut last) {
+                self.note_known(ph, session_key, if care(text, &sp) == Care::Guard { GUARDED } else { who });
             }
         }
         Ok(out)
@@ -1006,19 +1020,23 @@ impl Vault {
         last.who
     }
 
-    /// Lets the session send as it is what the user typed there, but for keys, passwords and what else `guarded` names. What the
-    /// agent knows by its placeholder already keeps it, so that the user's words match the file that it read. Asked for each
-    /// text, because the detector can find more in the same words when Claude Code sends them with others around them.
+    /// Lets the session send as it is what the user typed there, but for what `care` holds back. What the agent knows by its
+    /// placeholder already keeps it, so that the user's words match the file that it read. Asked for each text, because the
+    /// detector can find more in the same words when Claude Code sends them with others around them.
     fn hear(&mut self, text: &str, spans: &[Span], session: &str) {
         let mut last = LastLines::default();
-        for sp in spans {
-            if self.by_user(text, sp, session, &mut last) != Some(TYPED) || guarded(text, sp) {
-                continue;
-            }
-            let value = &text[sp.start..sp.end];
+        let typed: Vec<(&str, Care)> =
+            spans.iter().filter(|sp| self.by_user(text, sp, session, &mut last) == Some(TYPED)).map(|sp| (&text[sp.start..sp.end], care(text, sp))).collect();
+        // The same number can stand once beside the word that gives it away and once alone.
+        let guarded: HashSet<&str> = typed.iter().filter(|(_, care)| *care == Care::Guard).map(|(value, _)| *value).collect();
+        for &value in &guarded {
+            self.dirty |= self.typed.get_mut(session).is_some_and(|typed| typed.values.remove(value));
+        }
+        for (value, care) in typed.into_iter().filter(|(value, _)| !guarded.contains(value)) {
             match self.to_ph.get(value).filter(|ph| self.in_scope(ph, &Scope::Session(Some(session)))).cloned() {
                 Some(ph) => self.note_known(&ph, session, TYPED),
-                None => self.leave(value, session),
+                None if care == Care::Open => self.leave(value, session),
+                None => {}
             }
         }
     }
@@ -1047,13 +1065,25 @@ impl Vault {
         }
     }
 
+    /// The placeholders in `text` that `scope` allows, with their values.
+    fn held(&self, text: &str, scope: &Scope) -> Vec<String> {
+        PLACEHOLDER.find_iter(text).flatten().map(|m| bracketed(m.as_str())).filter(|ph| self.in_scope(ph, scope)).filter_map(|ph| self.to_val.get(&ph).cloned()).collect()
+    }
+
     /// The agent looks up `query` on the web. The provider runs that search, so the placeholders in it that `scope` allows
     /// give way to their values, there and in what the search finds.
     pub fn look_up(&mut self, query: &str, session: &str, scope: &Scope) {
-        for ph in PLACEHOLDER.find_iter(query).flatten().map(|m| bracketed(m.as_str())) {
-            if self.in_scope(&ph, scope) && let Some(value) = self.to_val.get(&ph).cloned() {
-                self.leave(&value, session);
-            }
+        for value in self.held(query, scope) {
+            self.leave(&value, session);
+        }
+    }
+
+    /// A tool elsewhere gets the values of the placeholders in `text` that `scope` allows. Its server may say them again in words
+    /// in which the detector does not find them, so from now on the session replaces them wherever they stand.
+    pub fn lend(&mut self, text: &str, session: &str, scope: &Scope) {
+        for value in self.held(text, scope) {
+            self.activate(session, &value);
+            self.lent.insert((session.to_owned(), value));
         }
     }
 
@@ -1150,9 +1180,10 @@ impl Vault {
             Scope::Request(wrote) => wrote.contains(ph),
             Scope::Session(Some(sid)) => self.meta.get(ph).is_some_and(|m| m.sessions.iter().any(|s| s == sid)),
             Scope::Session(None) => false,
-            Scope::Known(sid, by) => {
-                self.meta.get(ph).is_some_and(|m| m.sessions.iter().any(|s| s == sid) && m.known_to.iter().any(|(s, who)| s == sid && by.contains(&who.as_str())))
-            }
+            Scope::Known(sid, by) => self.meta.get(ph).is_some_and(|m| {
+                let known = |to: &str| m.known_to.iter().any(|(s, who)| s == sid && who == to);
+                m.sessions.iter().any(|s| s == sid) && by.iter().any(|&who| known(who) && !(matches!(who, TYPED | PASTED) && known(GUARDED)))
+            }),
         }
     }
 
@@ -1549,12 +1580,12 @@ pub fn prune_file(store: &Path, lists: &Path, older_than_days: Option<u64>, incl
     }
     removed += upgrade.removed;
     let mut typed = Typed::read(&saved);
-    let sessions = typed.len();
+    let (sessions, (old, recent)) = (typed.len(), Typed::count(&typed, cutoff));
     typed.retain(|_, t| cutoff.is_none_or(|cut| t.used > cut));
     if !dry_run && (removed > 0 || upgrade.any() || typed.len() < sessions) {
         write_store(store, counter, &kept_vals, &kept_meta, &typed)?;
     }
-    Ok((removed, kept_vals.len()))
+    Ok((removed + old, kept_vals.len() + recent))
 }
 
 /// What `holdback doctor` reports about a saved map, counts only.
@@ -1592,7 +1623,7 @@ pub fn reset_file(store: &Path) -> Result<usize> {
     }
     let saved: Value = serde_json::from_str(&read_private(store)?)?;
     let counter = saved["counter"].as_u64().unwrap_or(0) as usize;
-    let removed = saved["values"].as_object().map_or(0, |m| m.len());
+    let removed = saved["values"].as_object().map_or(0, |m| m.len()) + Typed::count(&Typed::read(&saved), None).1;
     write_store(store, counter, &HashMap::new(), &serde_json::Map::new(), &HashMap::new())?;
     Ok(removed)
 }
@@ -1610,6 +1641,33 @@ mod tests {
     fn restore_all(vault: &Vault, text: &str) -> String {
         let all: HashSet<String> = vault.to_val.keys().cloned().collect();
         vault.restore(text, false, &Scope::Request(&all)).0
+    }
+
+    /// What the user typed is saved for resumed sessions, goes with old entries, and counts as they do.
+    #[test]
+    fn pruning_counts_what_the_user_typed() {
+        let dir = std::env::temp_dir().join(format!("holdback-prune-typed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, lists) = (dir.join("values.json"), dir.join("lists.json"));
+        let now = super::now_secs();
+        let saved = json!({"counter": 5, "values": {}, "typed": {"old": {"used": 1_000, "values": ["maya@example.org", "Maya Okafor"]}, "new": {"used": now, "values": ["omar@example.org"]}}});
+        for live in [false, true] {
+            std::fs::write(&store, saved.to_string()).unwrap();
+            let prune = |dry_run: bool| {
+                if !live {
+                    return super::prune_file(&store, &lists, Some(30), false, dry_run).unwrap();
+                }
+                let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
+                vault.prune(Some(30), false, dry_run).unwrap()
+            };
+            assert_eq!(prune(true), (2, 1), "live: {live}");
+            assert!(std::fs::read_to_string(&store).unwrap().contains("maya@example.org"));
+            assert_eq!(prune(false), (2, 1));
+            let left = std::fs::read_to_string(&store).unwrap();
+            assert!(!left.contains("maya@example.org") && left.contains("omar@example.org"), "{left}");
+        }
+        assert_eq!(super::reset_file(&store).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Whatever the detector says about whatever text, the rules answer, and the text comes back as it was: whole, inside a

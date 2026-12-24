@@ -67,8 +67,9 @@ The second check takes Claude Code 2.1.328 or later. [Where it is not possible](
 What you type is sent as you typed it. You decide what to tell the model, and it can then look up the person you ask about or write to the address you name. holdback still replaces keys, passwords, the numbers of cards, bank accounts and identity documents, and everything on your [replace list](correct.md#keep-or-replace-a-value).
 
 - **It stays readable** in everything that this session reads later, so that a file matches your words. If the agent met the value in a file or a result first, it keeps the placeholder in your words too.
-- **A paste is checked like a file.** The desktop app marks what you paste, and a terminal marks a paste of more than three lines or 800 characters. A shorter one in a terminal counts as typed. If a message has more than 2,000 characters without such a mark, all of it is checked. What an editor adds to your message, such as the lines that you selected, is checked too.
-- **The prompt of a program** is checked as a whole, also that of `claude -p`, because it can hold a file.
+- **A paste is checked like a file.** Claude Code marks longer pastes: in a terminal those of more than three lines or 800 characters, in the desktop app also shorter ones. What it does not mark counts as typed, up to 2,000 characters. A longer message is checked as a whole, and so is what an editor adds to yours, such as the lines that you selected.
+- **The prompt of a program** is checked too, because it can hold a file: that of `claude -p`, and what you pipe into `claude` or put into its command.
+- **Elsewhere your words are checked like a file:** when you refuse a permission, and after `/btw` and `/compact`.
 
 ## What hook mode does not cover
 
@@ -85,7 +86,7 @@ A Claude Code before 2.1.328 keeps its requests to itself. So does one with a Te
 - Every message with a key or a password in it is stopped, if holdback answers within 25 seconds. Claude Code can send the message in a background request before that. Put such values in a file, which holdback checks when a tool reads it.
 - When a tool other than `Bash` fails, its error is sent as it is, and holdback tells you when it held private values. What a failed `Bash` command printed is checked before Claude Code reads it. Some cases are left out: Claude Code's sandbox, where no command can reach holdback, a command in bash that sets its own `trap` for `EXIT`, and a command that replaces its shell with `exec` or kills it.
 - A successful `ToolSearch` result passes unchecked, so that the client keeps its tool references.
-- `Monitor` is refused, because nobody could check what it reports.
+- `Monitor` is refused, because nobody could check what it reports. For the same reason an MCP server gets only what you typed or pasted, and not what it returned: the error of a call that fails could repeat it.
 - Before Claude Code 2.1.286 the agent cannot `Edit` a line with a private value in it. It makes such a change with `Bash`.
 
 ## Tools in hook mode
@@ -95,10 +96,11 @@ All tools work, `Monitor` only where holdback sees the requests. They differ in 
 | Tools | They get |
 | --- | --- |
 | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `AskUserQuestion`, `NotebookEdit`, `SendUserFile`, `EnterWorktree`, `LSP`, `Monitor` | Every value that this session has a placeholder for |
-| MCP tools (`mcp__*`) and `WebFetch` | The values that you typed or pasted in this session, and those that the same server returned in it |
+| MCP tools (`mcp__*`) | The values that you typed or pasted in this session, and those that the same server returned in it |
+| `WebFetch` | The values that you typed or pasted |
 | `WebSearch` and all other built-in tools | The values that you typed. The name by which a tool finds something, such as that of a skill, is always the real one |
 
-For any other value a tool gets the placeholder. So the agent can update a customer that your CRM listed, and an address from a file on your computer reaches no mail server until you type or paste it.
+For any other value a tool gets the placeholder, and only the tools of the first row get a key, a password or an official number that you typed or pasted. So the agent can update a customer that your CRM listed, and an address from a file on your computer reaches no mail server until you type or paste it.
 
 holdback checks the successful output of these tools before the model reads it, except for `ToolSearch`, whose result it sees only in the request. If it cannot inspect a result or keep its data keys apart, the model gets a replacement in the tool's own format. For the most common tools this replacement is fixed, and a check with the real client shows that Claude Code accepts it. For any other tool holdback takes the texts and numbers out of the result, ends the turn and tells you. Fixed words of a format, such as `Read.type` and `Grep.mode`, and the IDs of tasks and agents stay as they are, even if they are on your replace list.
 

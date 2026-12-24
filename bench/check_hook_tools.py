@@ -1,7 +1,7 @@
 """Hook mode with a real Claude Code and no model: nothing private may reach the provider.
 
 A stand-in for the provider runs on this computer and plays the model: it calls one tool after the other. Claude Code
-runs with the plugin in hook mode, with a home folder of its own and without an account. Three kinds of rounds:
+runs with the plugin in hook mode, with a home folder of its own and without an account. Four kinds of rounds:
 
   checked    holdback answers. Made-up addresses lie in what the tools return, also when a command fails, in CLAUDE.md, a
              file named with @, a skill, a file that changes behind the agent's back and what Claude Code attaches after
@@ -9,11 +9,13 @@ runs with the plugin in hook mode, with a home folder of its own and without an 
              placeholders for all of them, and the address that the user types as it was typed. An MCP server has to get
              the real value of what the user typed or pasted and of what it returned itself, and no other. Once with zsh
              and once with bash. An older Claude Code does not show holdback its requests: there only the results of tools
-             are replaced, and the user has to be told.
+             are replaced, an MCP server does not get back what it returned, and the user has to be told.
   unchecked  holdback lets every tool run and then fails. The provider has to get the fixed text of withheld.tsv, which
              shows that this Claude Code accepts it. After a tool without such a text the turn has to end, and the next
              message must not bring the result either.
   silent     holdback fails for whole requests. None may reach the provider.
+  terminal   A person at a terminal. What they type has to reach the provider as they typed it, and placeholders for what
+             they paste, put into the command or pipe into it. This rests on the mark that Claude Code puts around a paste.
 
     uv run python bench/check_hook_tools.py [--claude PATH]... [--show]
 
@@ -25,8 +27,11 @@ import glob
 import http.server
 import json
 import os
+import pty
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -218,6 +223,69 @@ def below(pid: int) -> list[str]:
     return tree(pid)
 
 
+def environment(d: str, provider: Provider, port: int, shell: str) -> dict:
+    """For a Claude Code in hook mode with its home in `d`, whose requests go to `provider`."""
+    student = os.environ.get("HOLDBACK_STUDENT_DIR") or os.path.expanduser("~/.cache/holdback/holdback-student")
+    return {"HOME": f"{d}/home", "SHELL": shell, "CLAUDE_CONFIG_DIR": f"{d}/home/.claude", "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
+            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}", "ANTHROPIC_API_KEY": "made-up", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+            "ENABLE_TOOL_SEARCH": "false", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
+
+
+def terminal(claude: str) -> list[str]:
+    """What went wrong when a person used `claude` at a terminal."""
+    wrong, notes = [], f"Customer: {address('file')}\nPlan: basic\n"
+    paste = f"\x1b[200~Look at this:\none\nPasted: {address('pasted')}\ntwo\nthree\x1b[201~"
+    # The command, what the person then does, and the words that have to reach the provider after each step.
+    for line, steps in (("CLAUDE", [(f"Ask {address('typed')} first", re.escape(f"Ask {address('typed')} first")), (paste, f"Pasted: {PLACEHOLDER}")]),
+                        ('CLAUDE "$(cat notes.txt)"', [("", f"Customer: {PLACEHOLDER}")]), ("cat notes.txt | CLAUDE", [("", f"Customer: {PLACEHOLDER}")])):
+        provider, port = Provider([]), free_port()
+        with tempfile.TemporaryDirectory(prefix="holdback-terminal-") as d:
+            work, env = Path(d).resolve() / "work", environment(d, provider, port, "/bin/sh") | {"TERM": "xterm-256color"}
+            work.mkdir()
+            (work / "notes.txt").write_text(notes)
+            Path(d, "home/.claude").mkdir(parents=True)
+            Path(d, "home/.claude/.claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "theme": "dark", "customApiKeyResponses": {"approved": ["made-up"], "rejected": []},
+                                                                       "projects": {str(work): {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True}}}))
+            server = subprocess.Popen([BINARY, "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            pid, screen = pty.fork()
+            if not pid:
+                os.chdir(work)
+                os.execve("/bin/sh", ["sh", "-c", line.replace("CLAUDE", f"'{claude}' --plugin-dir '{PLUGIN}' --model claude-opus-5-6")], env)
+            shown = b""
+
+            def within(seconds: float, done) -> bool:
+                """Keeps the screen moving until `done`."""
+                nonlocal shown
+                end = time.time() + seconds
+                while time.time() < end and not done():
+                    if select.select([screen], [], [], 0.1)[0]:
+                        try:
+                            shown += os.read(screen, 65536)
+                        except OSError:
+                            return done()
+                return done()
+
+            try:
+                within(20, lambda: "❯".encode() in shown or provider.sent)
+                for keys, words in steps:
+                    if keys:
+                        for part in (keys.encode(), b"\r"):
+                            within(1.5, lambda: False)
+                            os.write(screen, part)
+                    if not within(20, lambda: re.search(words, json.dumps(provider.sent))):
+                        wrong.append(f"{line}: the provider did not get {words!r}")
+                leaked = set(ADDRESS.findall(json.dumps(provider.sent))) - {address("typed")}
+                wrong += [f"{line}: {found} reached the provider" for found in sorted(leaked)]
+            finally:
+                os.kill(pid, signal.SIGKILL)
+                os.close(screen)
+                os.waitpid(pid, 0)
+                server.terminate()
+                server.wait()
+                provider.shutdown()
+    return wrong
+
+
 def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, int]:
     """A session of `claude` that goes through `steps`, and how many turns it took."""
     provider, port, server, turns = Provider(steps), free_port(), None, 0
@@ -232,10 +300,7 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
         (home / ".claude").mkdir(parents=True)
         (home / ".claude/settings.json").write_text(json.dumps({"skipWebFetchPreflight": True}))
         subprocess.run(["git", "init", "-q"], cwd=work, check=True)
-        student = os.environ.get("HOLDBACK_STUDENT_DIR") or os.path.expanduser("~/.cache/holdback/holdback-student")
-        env = {"HOME": str(home), "SHELL": shell, "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
-               "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}", "ANTHROPIC_API_KEY": "made-up", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
-               "ENABLE_TOOL_SEARCH": "false", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
+        env = environment(d, provider, port, shell) | {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
         if kind == "checked":
             server = subprocess.Popen([BINARY, "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
@@ -302,7 +367,7 @@ def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
             if p.files[name] != address("bash") and (shown or name == "seen.txt"):
                 wrong.append(f"{what} did not get the real value")
         asked = {name: value for line in p.files["asked.txt"].splitlines() for name, value in json.loads(line).items()}
-        for name, value in {"typed": address("typed"), "pasted": address("pasted"), "own": address("mcp"), "file": PLACEHOLDER}.items():
+        for name, value in {"typed": address("typed"), "pasted": address("pasted"), "own": address("mcp") if shown else PLACEHOLDER, "file": PLACEHOLDER}.items():
             if not re.fullmatch(value, asked.get(name, "")):
                 wrong.append(f"an MCP tool got {asked.get(name)!r} for {name}")
         if shown:
@@ -361,6 +426,10 @@ def main() -> int:
             if args.show:
                 for name, text in p.results.items():
                     print(f"      {name}: {text[:200]!r}")
+        if shown:
+            start, wrong = time.time(), terminal(claude)
+            failed |= bool(wrong)
+            print("\n      ".join([f"{'FAIL' if wrong else 'PASS'}  Claude Code {version}, terminal: {time.time() - start:.0f} s", *wrong]))
     return int(failed)
 
 

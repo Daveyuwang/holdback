@@ -100,16 +100,23 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Tells hook mode what the user typed in the workbench, as Claude Code tells it what they type in the session itself. `words`
-/// are those of `mail::from_user`, with the user's own after the first empty line.
+/// Tells hook mode what the user typed in the workbench, through the hook that Claude Code runs for what they type in the
+/// session itself. That one also knows whether the session is in hook mode. `words` are those of `mail::from_user`, with the
+/// user's own after the first empty line.
 fn typed_here(event: &serde_json::Value, words: &str) {
-    let (Some((_, text)), true) = (words.split_once("\n\n"), std::env::var("HOLDBACK_HOOKS").is_ok_and(|on| on == "1")) else { return };
-    let said = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": event["session_id"], "prompt": text});
-    let hook = std::env::current_exe().and_then(|me| Command::new(me).arg("hook").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
-    if let Ok(mut hook) = hook {
-        let _ = hook.stdin.take().map(|mut to| to.write_all(said.to_string().as_bytes()));
-        let _ = hook.wait();
+    let (Some((_, text)), Some(plugin)) = (words.split_once("\n\n"), std::env::var_os("CLAUDE_PLUGIN_ROOT")) else { return };
+    let said = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": event["session_id"], "prompt": text, "typed": true});
+    let hook = Command::new(PathBuf::from(plugin).join("hooks/hook.sh")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut hook) = hook else { return };
+    let _ = hook.stdin.take().map(|mut to| to.write_all(said.to_string().as_bytes()));
+    // Claude Code waits 15 seconds for the message, and it has to arrive also when holdback does not answer.
+    for _ in 0..60 {
+        if !matches!(hook.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    let _ = hook.kill();
 }
 
 /// `holdback board`: opens the board of the newest session, or adds a number to it.

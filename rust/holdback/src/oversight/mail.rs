@@ -356,7 +356,9 @@ fn stays_open(command: &str, entry: &str) -> bool {
 /// script after the script, so a shell shows only in the command line.
 fn client() -> Option<(i32, String)> {
     let ask = |pid: i32, what: &str| {
-        let out = std::process::Command::new("ps").args(["-ww", "-o", what, "-p", &pid.to_string()]).output().ok()?;
+        // so that `ps` prints words in every script as they are
+        let locale = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
+        let out = std::process::Command::new("ps").args(["-ww", "-o", what, "-p", &pid.to_string()]).env("LC_ALL", locale).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
     let mut pid = parent();
@@ -369,6 +371,34 @@ fn client() -> Option<(i32, String)> {
         pid = ask(pid, "ppid=")?.parse().ok()?;
     }
     None
+}
+
+/// Whether a person typed `prompt` in the client that runs this hook. With `claude -p` and in programs that use Claude Code it
+/// can hold a whole file, and so can the first prompt in a terminal: `claude "$(cat notes.txt)"` or `cat notes.txt | claude`.
+#[cfg(unix)]
+pub fn typed_by_a_person(prompt: &str) -> bool {
+    let on_terminal = |pid: i32| {
+        let input = if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-p", &pid.to_string(), "-d", "0", "-Fn"]).output();
+            out.ok().and_then(|out| String::from_utf8_lossy(&out.stdout).lines().find_map(|line| line.strip_prefix('n').map(str::to_owned)))
+        } else {
+            std::fs::read_link(format!("/proc/{pid}/fd/0")).ok().map(|file| file.display().to_string())
+        };
+        input.is_some_and(|file| file.starts_with("/dev/tty") || file.starts_with("/dev/pts/"))
+    };
+    match std::env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() {
+        Ok("claude-desktop" | "claude-vscode") => true,
+        Ok("cli") => {
+            let first = prompt.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+            client().is_some_and(|(pid, command)| !command.contains(first) && on_terminal(pid))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn typed_by_a_person(_: &str) -> bool {
+    false
 }
 
 #[cfg(unix)]
