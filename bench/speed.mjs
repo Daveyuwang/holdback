@@ -159,7 +159,9 @@ function world() {
   large.step(files.slice(0, 1), 1);
   large.at = now - 20;
   large.save();
-  // Two more projects, and what scripts left behind in folders that are gone.
+  // Two more projects, and what scripts left behind in folders that are gone. So far the numbers drawn depend on how long
+  // the path of the folder is.
+  seed = 11;
   const others = ["shop", "docs"].flatMap((name, i) => {
     const dir = join(base, "work", name);
     commit(dir, files.slice(0, 40));
@@ -169,6 +171,7 @@ function world() {
       const r = new Record(join(place(dir), `${id}.jsonl`), dir, id, now - s * 9000);
       r.ask(`Tidy the ${pick(WORDS)} (${s})`);
       for (let j = 0; j < 60; j++) r.step(files.slice(0, 40), j);
+      r.step(files.slice(0, 1), 1);
       r.say("It is tidy. All tests pass.", true);
       r.save();
       return r;
@@ -214,9 +217,9 @@ async function measure(bin, chrome) {
   const got = {};
   let t = performance.now();
   const child = spawn(bin, ["watch", "--no-open", "--port", `${port}`, "--repo", w.repo], { env, cwd: w.repo, stdio: ["ignore", "ignore", "pipe"] });
+  const seen = [];
   try {
     const url = await new Promise((done, fail) => {
-      const seen = [];
       createInterface({ input: child.stderr }).on("line", (l) => {
         seen.push(l);
         const link = l.match(/http:\S+/);
@@ -352,6 +355,9 @@ async function measure(bin, chrome) {
     got.memory = memory(child.pid);
     if (p.errors.length) throw new Error(`the page said: ${p.errors[0]}`);
     await p.close();
+  } catch (e) {
+    console.error(`holdback said: ${seen.slice(-5).join("\n")}`);
+    throw e;
   } finally {
     child.kill("SIGKILL");
     rmSync(w.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

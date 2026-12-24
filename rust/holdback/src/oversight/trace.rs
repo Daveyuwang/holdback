@@ -2968,9 +2968,10 @@ struct Walk {
     took: Duration,
     found: Vec<(&'static str, PathBuf)>,
 }
-/// Of the time, one part in this many goes into such walks. In between, a new session goes unnoticed, unless its client
-/// notes it.
+/// Of the time, one part in this many goes into such walks, and the next one is due after `WALK` at the latest. In between,
+/// a new session goes unnoticed, unless its client notes it.
 const WALKS: u32 = 2_000;
+const WALK: Duration = Duration::from_secs(30);
 
 /// What OpenCode's database said to a question, and how the database was then.
 type Rows = (Stamp, Vec<Value>);
@@ -3089,7 +3090,7 @@ impl Finder {
     /// The sessions of all `wanted` folders whose records changed after the second `since`.
     pub fn recent(&self, home: &Path, since: u64, wanted: impl Fn(&str) -> bool) -> Vec<Recent> {
         let mut walk = self.walk.lock();
-        if walk.as_ref().is_none_or(|w| w.at.elapsed() > w.took * WALKS) {
+        if walk.as_ref().is_none_or(|w| w.at.elapsed() > (w.took * WALKS).min(WALK)) {
             let t = Instant::now();
             let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten().flat_map(|dir| records_in(&dir.path())).collect();
             let claude = files.len();
