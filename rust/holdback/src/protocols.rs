@@ -119,39 +119,14 @@ fn payload_key(m: &Map<String, Value>) -> Option<&'static str> {
     matches!(type_of(m), "tool_use" | "server_tool_use" | "mcp_tool_use").then_some("input")
 }
 
-/// A hint for overlapping detection with another request. Only ordinary message text is
-/// eligible. The full walk below still decides which fields to process, including all tools.
-pub(crate) fn newest_text(kind: Kind, body: &Value) -> Option<&str> {
-    let messages = body.get(if kind == Kind::Responses { "input" } else { "messages" })?;
-    if kind == Kind::Responses && messages.is_string() {
-        return messages.as_str();
-    }
-    let message = messages.as_array()?.last()?.as_object()?;
-    if !matches!(type_of(message), "" | "message") {
-        return None;
-    }
-    let content = message.get("content")?;
-    if let Some(s) = content.as_str() {
-        return Some(s);
-    }
-    let block = content.as_array()?.last()?.as_object()?;
-    match type_of(block) {
-        "text" | "input_text" | "output_text" => block.get("text")?.as_str(),
-        _ => None,
-    }
-}
+/// Goes through the texts of a request. `Redaction` replaces what is private in them, and `Texts` only lists them.
+trait Walk {
+    /// `slot` is the text's place in the request, and `resent` says that an earlier request may have held it there.
+    fn text(&mut self, text: &str, slot: Option<&str>, resent: bool) -> Result<String>;
+    /// A tool's argument that is a credential from end to end.
+    fn credential(&mut self, text: &str) -> Result<String>;
 
-/// One request's redaction: the conversation it belongs to and the placeholders written into it so far. The reply
-/// restores those of them that the sent body holds.
-struct Redaction<'a> {
-    vault: &'a mut Vault,
-    upstream: &'a str,
-    session: String,
-    wrote: HashSet<String>,
-}
-
-impl Redaction<'_> {
-    /// Redacts one value of a request. `payload` is true inside a tool's arguments, where `SKIP_KEY` and `SIGNED`
+    /// Goes through one value of a request. `payload` is true inside a tool's arguments, where `SKIP_KEY` and `SIGNED`
     /// do not apply because the keys and types there are the tool's own.
     fn walk(&mut self, v: Value, key: Option<&str>, payload: bool, slot: Option<&str>, allow_cached: bool) -> Result<Value> {
         Ok(match v {
@@ -161,9 +136,9 @@ impl Redaction<'_> {
                     return Ok(Value::String(serde_json::to_string(&self.walk(parsed, None, true, slot, allow_cached)?)?));
                 }
                 if payload && key.is_some_and(|k| crate::precision::credential_argument(k, &s)) {
-                    return Ok(Value::String(self.vault.redact_credential(&s, &self.session, &mut self.wrote)?));
+                    return Ok(Value::String(self.credential(&s)?));
                 }
-                Value::String(self.vault.redact_proxy(&s, &self.session, self.upstream, slot, allow_cached, &mut self.wrote)?)
+                Value::String(self.text(&s, slot, allow_cached)?)
             }
             Value::Array(a) => Value::Array(
                 a.into_iter()
@@ -184,7 +159,7 @@ impl Redaction<'_> {
                 for (k, x) in m {
                     let child = slot.map(|p| format!("{p}.{k}"));
                     let name = if payload {
-                        self.vault.redact_proxy(&k, &self.session, self.upstream, child.as_deref(), allow_cached, &mut self.wrote)?
+                        self.text(&k, child.as_deref(), allow_cached)?
                     } else {
                         k.clone()
                     };
@@ -210,7 +185,7 @@ impl Redaction<'_> {
         })
     }
 
-    /// Redacts a tool list: only the strings under a `description` key, at any depth. Each tool has a history slot
+    /// Goes through a tool list: only the strings under a `description` key, at any depth. Each tool has a history slot
     /// of its own, keyed by its name, so a resent list stays byte-identical and the prompt cache keeps its prefix.
     fn tools(&mut self, v: Value) -> Result<Value> {
         let Value::Array(list) = v else {
@@ -227,10 +202,10 @@ impl Redaction<'_> {
         Ok(Value::Array(list))
     }
 
-    /// Redacts the strings under a `description` key in `v`; `described` is true inside the value of one.
+    /// Goes through the strings under a `description` key in `v`; `described` is true inside the value of one.
     fn descriptions(&mut self, v: Value, described: bool, slot: &str) -> Result<Value> {
         Ok(match v {
-            Value::String(s) if described => Value::String(self.vault.redact_proxy(&s, &self.session, self.upstream, Some(slot), true, &mut self.wrote)?),
+            Value::String(s) if described => Value::String(self.text(&s, Some(slot), true)?),
             Value::Array(a) => Value::Array(a.into_iter().enumerate().map(|(i, x)| self.descriptions(x, described, &format!("{slot}[{i}]"))).collect::<Result<_>>()?),
             Value::Object(m) => {
                 let mut out = Map::new();
@@ -243,6 +218,67 @@ impl Redaction<'_> {
             other => other,
         })
     }
+}
+
+/// One request's redaction: the conversation it belongs to and the placeholders written into it so far. The reply
+/// restores those of them that the sent body holds.
+struct Redaction<'a> {
+    vault: &'a mut Vault,
+    upstream: &'a str,
+    session: String,
+    wrote: HashSet<String>,
+}
+
+impl Walk for Redaction<'_> {
+    fn text(&mut self, text: &str, slot: Option<&str>, resent: bool) -> Result<String> {
+        self.vault.redact_proxy(text, &self.session, self.upstream, slot, resent, &mut self.wrote)
+    }
+
+    fn credential(&mut self, text: &str) -> Result<String> {
+        self.vault.redact_credential(text, &self.session, &mut self.wrote)
+    }
+}
+
+/// The texts of a part of a request.
+struct Texts(Vec<String>);
+
+impl Walk for Texts {
+    fn text(&mut self, text: &str, _: Option<&str>, _: bool) -> Result<String> {
+        self.0.push(text.to_owned());
+        Ok(text.to_owned())
+    }
+
+    fn credential(&mut self, text: &str) -> Result<String> {
+        Ok(text.to_owned())
+    }
+}
+
+/// The texts of a request that are new, so that the detector can look at them all at once and before the vault is
+/// locked: those of the newest messages, back to the first message that `known` holds. When there is none, the
+/// conversation is new, and so are its system prompt and tools. The walk decides what is sent, and it looks at any
+/// text that is missing here.
+pub(crate) fn new_texts(kind: Kind, body: &Value, known: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut texts = Texts(vec![]);
+    let mut old = false;
+    let history = body.get(if kind == Kind::Responses { "input" } else { "messages" });
+    for message in history.and_then(Value::as_array).into_iter().flatten().rev() {
+        let from = texts.0.len();
+        let _ = texts.walk(message.clone(), None, false, None, false);
+        old = texts.0.len() > from && texts.0[from..].iter().all(|text| known(text));
+        if old {
+            texts.0.truncate(from);
+            break;
+        }
+    }
+    if !old {
+        for key in ["input", "system", "instructions"] {
+            if let Some(v) = body.get(key).filter(|v| key != "input" || v.is_string()) {
+                let _ = texts.walk(v.clone(), Some(key), false, None, false);
+            }
+        }
+        let _ = texts.tools(body.get("tools").cloned().unwrap_or_default());
+    }
+    texts.0
 }
 
 fn add_note(kind: Kind, body: &mut Map<String, Value>) {
@@ -708,7 +744,7 @@ impl StreamRewriter {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, NOTE, newest_text, redact_request, restore_obj};
+    use super::{Kind, NOTE, new_texts, redact_request, restore_obj};
     use crate::models::DISTILLED;
     use crate::vault::{Scope, Vault};
     use serde_json::{Map, Value, json};
@@ -734,20 +770,28 @@ mod tests {
         json!({"role": "user", "content": format!("Contact {PERSON} at {EMAIL} about the refund.")})
     }
 
+    /// The texts that are looked at ahead are those of the new messages: what a tool returned and what it was given, but
+    /// no names, ids, images or thoughts, and nothing from before a message that is known.
     #[test]
-    fn only_the_last_plain_text_can_be_classified_ahead() {
-        assert_eq!(newest_text(Kind::Responses, &json!({"input":"last"})), Some("last"));
-        assert_eq!(newest_text(Kind::Chat, &json!({"messages":[first_message(), {"content":"last"}]})), Some("last"));
-        for (kind, field, block) in [(Kind::Anthropic, "messages", "text"), (Kind::Chat, "messages", "text"),
-                                     (Kind::Responses, "input", "input_text")] {
-            let mut body = json!({(field): [{"type":"message","content":[{"type":block,"text":"last"}]}]});
-            assert_eq!(newest_text(kind, &body), Some("last"));
-            for other in ["thinking", "redacted_thinking", "tool_use", "tool_result", "image", "file"] {
-                body[field][0]["content"][0]["type"] = json!(other);
-                assert_eq!(newest_text(kind, &body), None);
-            }
-        }
-        assert_eq!(newest_text(Kind::Responses, &json!({"input":[{"type":"function_call","content":"argument"}]})), None);
+    fn lists_the_texts_of_new_messages() {
+        let tools = json!([{"name": "Read", "description": "Reads a file", "input_schema": {"properties": {"path": {"type": "string", "description": "Where it is"}}}}]);
+        let turn = json!([{"type": "thinking", "thinking": "a thought", "signature": "c2ln"}, {"type": "text", "text": "I will read it."},
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "notes.txt", "password": "abcd1234efgh"}}]);
+        let result = json!([{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "the notes"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}]}]);
+        let body = json!({"model": "m", "system": "Be brief.", "tools": tools,
+            "messages": [{"role": "user", "content": "Read my notes."}, {"role": "assistant", "content": turn}, {"role": "user", "content": result}]});
+        let newest = ["the notes", "I will read it.", "path", "notes.txt", "password"];
+        assert_eq!(new_texts(Kind::Anthropic, &body, |text| text == "Read my notes."), newest);
+        let all = [&newest[..], &["Read my notes.", "Be brief.", "Reads a file", "Where it is"]].concat();
+        assert_eq!(new_texts(Kind::Anthropic, &body, |_| false), all);
+        assert!(new_texts(Kind::Anthropic, &body, |_| true).is_empty());
+
+        let chat = json!({"messages": [{"role": "user", "content": "one"},
+            {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "run", "arguments": "{\"cmd\": \"ls\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.txt"}]});
+        assert_eq!(new_texts(Kind::Chat, &chat, |text| text == "one"), ["a.txt", "cmd", "ls"]);
+        assert_eq!(new_texts(Kind::Responses, &json!({"input": "last", "instructions": "Be brief."}), |_| false), ["last", "Be brief."]);
     }
 
     #[test]

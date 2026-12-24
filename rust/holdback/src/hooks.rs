@@ -187,50 +187,72 @@ Otherwise tell the user that this step needs a value this session does not have.
     out
 }
 
+/// Whether holdback rewrites what the event's tool returned. ToolSearch returns tool definitions that Claude Code loads by
+/// reference; a rewritten result loses them.
+fn rewritten(event: &Value) -> bool {
+    event["hook_event_name"] == "PostToolUse" && event["tool_name"] != "ToolSearch"
+}
+
+/// What a tool returned, with each of its texts as `rewrite` gives it, and whether that changed any.
+fn rewrite_output(event: &Value, mut rewrite: impl FnMut(&str) -> Result<String>) -> Result<(Value, bool)> {
+    let (tool, mut out) = (event["tool_name"].as_str().unwrap_or(""), event["tool_response"].clone());
+    let mcp = mcp_tool(event);
+    // Claude Code also delivers structured MCP output serialized as a string.
+    let serialized =
+        mcp && out.as_str().is_some_and(|s| s.trim_start().starts_with(['{', '[']) && serde_json::from_str::<Value>(s).is_ok());
+    if serialized {
+        out = checked_json(out.as_str().unwrap().as_bytes())?;
+    }
+    let mcp_blocks = mcp && !serialized && out.as_array().is_some_and(|blocks| blocks.iter().all(|block|
+        matches!(block["type"].as_str(), Some("text" | "image" | "audio" | "resource" | "resource_link"))));
+    let changed = map_strings(&mut out, &mut Vec::new(), OUTPUT_SKIP, &mut |path, s, key| {
+        if mcp_blocks && (key && path.is_empty() && matches!(s, "type" | "text" | "data" | "mimeType" | "resource" | "uri" | "name")
+            || !key && matches!(path, [p] if p == "type")) {
+            return Ok(s.to_owned());
+        }
+        if !mcp && (key && fixed_output_key(tool, path, s) || !key && schema_path(tool, path, None)) {
+            return Ok(s.to_owned());
+        }
+        let redacted = rewrite(s)?;
+        if key && redacted != s && !mcp {
+            // A client may discard a replacement with an unknown schema key and send the original.
+            let data_map = tool == "AskUserQuestion" && matches!(path, [p] if p == "answers" || p == "annotations");
+            ensure!(data_map, "unrecognized output schema field");
+        }
+        Ok(redacted)
+    })?;
+    if changed && serialized {
+        out = Value::String(serde_json::to_string(&out)?);
+    }
+    Ok((out, changed))
+}
+
+/// The texts of an event that `answer` looks at, so that the detector can take them all at once and before the vault is
+/// locked.
+pub fn texts(event: &Value) -> Vec<String> {
+    let mut texts = vec![];
+    if rewritten(event) {
+        let _ = rewrite_output(event, |s| {
+            texts.push(s.to_owned());
+            Ok(s.to_owned())
+        });
+    } else if event["hook_event_name"] == "PostToolUseFailure" {
+        texts.extend(event["error"].as_str().map(str::to_owned));
+    }
+    texts
+}
+
 /// The answer to one hook event. An empty object leaves the event as it is.
 pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
     let name = event["hook_event_name"].as_str().unwrap_or("");
     let session = event["session_id"].as_str().filter(|s| !s.is_empty());
     Ok(match name {
-        // ToolSearch returns tool definitions that Claude Code loads by reference; a rewritten result loses them
-        "PostToolUse" if event["tool_name"] != "ToolSearch" => {
-            let (tool, mut out) = (event["tool_name"].as_str().unwrap_or(""), event["tool_response"].clone());
-            let mcp = mcp_tool(event);
+        "PostToolUse" if rewritten(event) => {
             let mut delivery = HookDelivery::default();
-            // Claude Code also delivers structured MCP output serialized as a string.
-            let serialized =
-                mcp && out.as_str().is_some_and(|s| s.trim_start().starts_with(['{', '[']) && serde_json::from_str::<Value>(s).is_ok());
-            if serialized {
-                let Ok(parsed) = checked_json(out.as_str().unwrap().as_bytes()) else {
-                    return Ok(withhold(event, "holdback could not preserve the tool output"));
-                };
-                out = parsed;
-            }
-            let mcp_blocks = mcp && !serialized && out.as_array().is_some_and(|blocks| blocks.iter().all(|block|
-                matches!(block["type"].as_str(), Some("text" | "image" | "audio" | "resource" | "resource_link"))));
-            let mapped = map_strings(&mut out, &mut Vec::new(), OUTPUT_SKIP, &mut |path, s, key| {
-                if mcp_blocks && (key && path.is_empty() && matches!(s, "type" | "text" | "data" | "mimeType" | "resource" | "uri" | "name")
-                    || !key && matches!(path, [p] if p == "type")) {
-                    return Ok(s.to_owned());
-                }
-                if !mcp && (key && fixed_output_key(tool, path, s) || !key && schema_path(tool, path, None)) {
-                    return Ok(s.to_owned());
-                }
-                let redacted = vault.redact_hook(s, session, &mut delivery)?;
-                if key && redacted != s && !mcp {
-                    // A client may discard a replacement with an unknown schema key and send the original.
-                    let data_map = tool == "AskUserQuestion" && matches!(path, [p] if p == "answers" || p == "annotations");
-                    ensure!(data_map, "unrecognized output schema field");
-                }
-                Ok(redacted)
-            });
-            match mapped {
+            match rewrite_output(event, |s| vault.redact_hook(s, session, &mut delivery)) {
                 Err(_) => withhold(event, "holdback could not preserve the tool output"),
-                Ok(changed) => {
+                Ok((out, changed)) => {
                     vault.deliver(session, delivery)?;
-                    if changed && serialized {
-                        out = Value::String(serde_json::to_string(&out)?);
-                    }
                     if changed { specific(name, "updatedToolOutput", out) } else { json!({}) }
                 }
             }

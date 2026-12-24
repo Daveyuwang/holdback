@@ -1,22 +1,19 @@
-"""The proxy's added latency on a successful path, paired against direct sends to the same loopback stub.
+"""What holdback costs an agent in time and memory: the proxy between a client and its provider, and the hooks of the
+Claude Code plugin. All inputs are made up, nothing leaves this computer, and no model answers.
 
-Each measured request goes once straight to a local stub upstream and once through `holdback serve` to the same
-stub, in alternating order, and the script reports the per-pair difference. The stub answers every Anthropic
-Messages request with the same short stream, so a refused or failed request never counts as fast: any non-200
-answer or any reply that differs from the direct one is a failure. Inputs are synthetic and generated from a
-fixed seed; the script prints only sizes, counts and timings.
+  python3 bench/latency.py                        this build
+  python3 bench/latency.py --bin OLD --bin NEW    two programs side by side, on the same inputs in turn
+  python3 bench/latency.py --check                fail when a limit below is passed, or when the last program is slower
+                                                  than the first
 
-Workloads follow docs/internal/implementation-1.0.0.md section 4: process start, new ~900-character requests,
-exact resends, one-line edits in 13 KB, new 48,000-character sources, a 100 KB inline data URI, four concurrent clients,
-memory and proxy CPU.
-
-Usage: python3 bench/latency.py [--bin PATH] [--label NAME] [--seed 7]
-The detector must already be local. Nothing leaves loopback. The proxy gets a temporary HOME, state and settings folders.
+A local server stands in for the provider and answers every request with the same short stream. A request goes straight to
+it and through `holdback serve`, and the difference counts. A hook event goes through the plugin's own script, as it does in
+Claude Code. A refused request or a changed reply is an error, so it never counts as fast. The detector must already be on
+this computer. Each program gets a home, state and lists of its own.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import http.client
 import http.server
 import json
@@ -35,8 +32,64 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+PLUGIN = REPO / "plugins/claude-code"
 DEFAULT_BIN = os.environ.get("HOLDBACK_BIN", str(REPO / "rust/holdback/target/release/holdback"))
 DETECTOR_ENV = ("HOLDBACK_DETECTOR", "HOLDBACK_STUDENT_DIR", "HOLDBACK_MODEL_DIR")
+
+# What is measured, in the order of the table: how it reads, and its unit. Times are medians.
+ROWS = {
+    "start": ("From the command to an answer", "ms"),
+    "idle": ("Memory after the first message", "MB"),
+    "short": ("Message of 900 characters", "ms"),
+    "resent": ("The same message again", "ms"),
+    "line": ("13 KB of code with one line changed", "ms"),
+    "long": ("48 KB of new code", "ms"),
+    "uri": ("Data URI of 100 KB beside an email address", "ms"),
+    "pictures": ("Request with 5 MB of pictures", "ms"),
+    "history": ("Conversation of 1,100 turns, first request", "ms"),
+    "turn": ("Its next turn", "ms"),
+    "again": ("The same request again", "ms"),
+    "hook_known": ("Hook: output seen before", "ms"),
+    "hook_short": ("Hook: 900 characters of new output", "ms"),
+    "hook_code": ("Hook: 12 KB of new code", "ms"),
+    "hook_chinese": ("Hook: 12 KB of new Chinese text", "ms"),
+    "hook_edit": ("Hook: edit with 60 changed lines", "ms"),
+    "clients": ("Four clients with new messages, requests per second", ""),
+    "beside": ("Message while another session reads 48 KB at a time", "ms"),
+    "beside_95": ("The same, 95 of 100 within", "ms"),
+    "reader": ("One turn of that other session", "ms"),
+    "cpu": ("Processor time of all this", "s"),
+    "memory": ("Memory after all this", "MB"),
+}
+
+# What `--check` lets pass. How long something takes depends on the computer, so these compare times of the same run:
+# the first may take at most this many times the second.
+SHARES = [
+    ("hook_edit", 4, "hook_short", "many short texts are looked at together"),
+    ("again", 0.015, "history", "a conversation that comes again is not looked at again"),
+    ("beside_95", 0.3, "reader", "a long text holds up no other session"),
+]
+MOST = {"idle": 50, "memory": 120}
+# The last program against the first: on a busy computer the same program differs by this much.
+SLOWER, SLACK_MS = 1.4, 3
+
+
+def over(all_got: list[dict]) -> list[str]:
+    """What the last program does worse than `--check` allows, one line each."""
+    got, first = all_got[-1], all_got[0]
+    out = [f"{ROWS[a][0]}: {got[a]:.1f} ms, more than {most:g} of \"{ROWS[b][0]}\" ({got[b]:.1f} ms). {why.capitalize()}."
+           for a, most, b, why in SHARES if got[a] > most * got[b]]
+    out += [f"{ROWS[k][0]}: {got[k]:.0f} MB, over {most} MB" for k, most in MOST.items() if got[k] and got[k] > most]
+    out += [f"{ROWS[k][0]}: refused" for k in ROWS if got[k] is None and ROWS[k][1] == "ms"]
+    for k, (name, unit) in ROWS.items():
+        if got is first or got[k] is None or first[k] is None:
+            continue
+        slack = SLACK_MS if unit == "ms" else 1
+        worse = first[k] > SLOWER * got[k] if k == "clients" else got[k] > SLOWER * first[k] + slack
+        if worse:
+            out.append(f"{name}: {got[k]:.1f} {unit}, before {first[k]:.1f} {unit}")
+    return out
+
 
 REPLY = [
     {"type": "message_start", "message": {"id": "msg_stub", "type": "message", "role": "assistant", "model": "stub",
@@ -79,7 +132,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         pass
 
 
-# Synthetic inputs. Names are built from syllables so none belongs to a real person.
+# Names are built from syllables so none belongs to a real person.
 SYL = ["ka", "lo", "mi", "ren", "sa", "to", "vel", "dor", "fi", "nu", "ra", "zen", "bo", "li", "mar", "tes"]
 
 
@@ -160,7 +213,8 @@ def footprint(pid: int) -> float | None:
         if not m:
             return None
         return float(m.group(1)) * {"K": 1 / 1024, "M": 1, "G": 1024}[m.group(2)]
-    m = re.search(r"VmRSS:\s*(\d+)", Path(f"/proc/{pid}/status").read_text())
+    # without the model's file, which macOS does not count either
+    m = re.search(r"RssAnon:\s*(\d+)", Path(f"/proc/{pid}/status").read_text())
     return int(m.group(1)) / 1024 if m else None
 
 
@@ -229,178 +283,227 @@ class Proxy:
             self.proc.wait()
 
 
-def summary(xs: list[float]) -> dict:
-    if not xs:
-        return {"n": 0}
-    s = sorted(xs)
-    out = {"n": len(s), "median_ms": round(statistics.median(s) * 1000, 2)}
-    if len(s) >= 20:
-        out["p95_ms"] = round(s[round(0.95 * (len(s) - 1))] * 1000, 2)
-    if len(s) >= 100:
-        out["p99_ms"] = round(s[round(0.99 * (len(s) - 1))] * 1000, 2)
-    out["max_ms"] = round(s[-1] * 1000, 2)
-    return out
+class Program:
+    """One program with its proxy, its connection and the hook of the plugin."""
+
+    def __init__(self, binary: str, upstream_port: int, work: Path):
+        self.binary = str(Path(binary).resolve())
+        self.name = subprocess.run([self.binary, "--version"], capture_output=True, text=True, check=True).stdout.split()[-1]
+        self.px, self.got, self.times = Proxy(self.binary, upstream_port, work), {}, {}
+        (work / "bin").mkdir()
+        (work / "bin/holdback").symlink_to(self.binary)
+        self.conn = None
+
+    def start(self) -> float:
+        took = self.px.start()
+        self.conn = Conn(self.px.port, "/stub/v1/messages")
+        self.env = {**self.px.env, "PATH": f"{self.px.work / 'bin'}:/usr/bin:/bin", "HOLDBACK_HOOKS": "1",
+                    "HOLDBACK_PORT": str(self.px.port), "CLAUDE_PLUGIN_ROOT": str(PLUGIN)}
+        return took
+
+    def hook(self, tool: str, output: dict) -> float:
+        """How long Claude Code waits for the plugin after a tool has returned `output`."""
+        event = {"hook_event_name": "PostToolUse", "session_id": "s-1", "tool_name": tool, "tool_input": {}, "tool_response": output}
+        t0 = time.perf_counter()
+        r = subprocess.run([PLUGIN / "hooks/hook.sh", "PostToolUse", tool], input=json.dumps(event), capture_output=True, text=True, env=self.env)
+        took = time.perf_counter() - t0
+        if "systemMessage" in json.loads(r.stdout):
+            raise RuntimeError("the hook withheld the output")
+        return took
 
 
-def paired(direct: Conn, proxied: Conn, bodies: list[bytes], failures: list) -> dict:
-    """Alternate direct and proxied sends of each body; return per-pair added time to first content and to done."""
-    first, done = [], []
-    for i, b in enumerate(bodies):
-        try:
-            order = [(direct, "d"), (proxied, "p")] if i % 2 == 0 else [(proxied, "p"), (direct, "d")]
-            got = {}
-            for conn, tag in order:
-                got[tag] = conn.send(b)
-            if events(got["d"][2]) != events(got["p"][2]):
-                failures.append({"input": i, "reason": "reply differs from direct"})
-                continue
-            first.append(got["p"][0] - got["d"][0])
-            done.append(got["p"][1] - got["d"][1])
-        except Exception as e:  # noqa: BLE001
-            failures.append({"input": i, "reason": type(e).__name__ + ": " + str(e)[:80]})
-    return {"added_first_content": summary(first), "added_done": summary(done)}
+def bash(text: str) -> dict:
+    return {"stdout": text, "stderr": "", "interrupted": False, "isImage": False}
 
 
-def throughput(px: Proxy, bodies: list[bytes], clients: int) -> dict:
-    """Each condition gets the identical new inputs, a fresh proxy, warmed connections and a common start."""
-    px.start()
-    conns = [Conn(px.port, "/stub/v1/messages") for _ in range(clients)]
-    warm = body_of(short_request(random.Random(1), 1))
+def chinese_text() -> str:
+    return "".join(f.read_text() for f in sorted((REPO / "docs/zh").glob("*.md")))
+
+
+def cut(rng: random.Random, text: str, size: int) -> str:
+    """`size` characters from a random place."""
+    at = rng.randrange(len(text) - size)
+    return text[at:at + size]
+
+
+def turn(i: int, output: str) -> list[dict]:
+    """A step of an agent: what it says, the command it runs, and the output."""
+    call = {"type": "tool_use", "id": f"toolu_{i:06}", "name": "Bash", "input": {"command": f"sed -n '{i},{i + 40}p' src/part_{i}.rs", "description": f"Read part {i}"}}
+    return [{"role": "assistant", "content": [{"type": "text", "text": f"Step {i}: I will look at part {i} of the import."}, call]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{i:06}", "content": output}]}]
+
+
+def request(messages: list[dict]) -> bytes:
+    return json.dumps({"model": "stub", "max_tokens": 16, "stream": True, "system": "You are a coding agent.", "messages": messages}).encode()
+
+
+def measure(programs: list[Program], stub_port: int) -> None:
+    """Every row of the table for each program. The programs take turns, input by input."""
+    rng = random.Random(7)
+    direct = Conn(stub_port, "/v1/messages")
+    code, chinese = source_text(), chinese_text()
+
+    def note(p: Program, row: str, seconds: float) -> None:
+        p.times.setdefault(row, []).append(seconds * 1000)
+
+    def in_turn(i: int) -> list[Program]:
+        return programs[i % len(programs):] + programs[:i % len(programs)]
+
+    def through(row: str, bodies: list[bytes]) -> None:
+        for i, body in enumerate(bodies):
+            straight = direct.send(body)[1]
+            for p in in_turn(i):
+                note(p, row, p.conn.send(body)[1] - straight)
+
+    def hooks(row: str, tool: str, outputs: list[dict]) -> None:
+        for i, output in enumerate(outputs):
+            for p in in_turn(i):
+                note(p, row, p.hook(tool, output))
+
+    for k in range(3):
+        for p in programs:
+            note(p, "start", p.start())
+            p.conn.send(body_of(short_request(random.Random(1000 + k), 1000 + k)))
+    time.sleep(0.5)
+    for p in programs:
+        p.got["idle"] = footprint(p.px.proc.pid)
+    direct.send(body_of("warm up the connection"))
+
+    short = [body_of(short_request(rng, i)) for i in range(40)]
+    through("short", short)
+    through("resent", short[:1] * 10)
+    file = code[60_000:73_000]
+    for p in programs:
+        p.conn.send(body_of(file))
+    lines = file.split("\n")
+    through("line", [body_of("\n".join([*lines[:j], lines[j] + f" // edit {j}", *lines[j + 1:]])) for j in range(20, 200, 37)])
+    through("long", [body_of(code[at:at + 48_000]) for at in (0, 75_000, 125_000)])
+    # each copy differs, so none is a text that holdback knows
+    blob = "data:image/png;base64," + "Ab3+Cd4/Ef5+Gh6/" * 6250
+    through("uri", [body_of(f"{blob} sent by {fake_name(rng)}, copy {k}") for k in range(5)])
+
+    # Releases before 1.1.6 refuse a request over 2 MB.
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAAN" * 62_500}}
+    for k in range(5):
+        body = request([{"role": "user", "content": [picture] * 5 + [{"type": "text", "text": f"What differs in {k}?"}]}])
+        straight = direct.send(body)[1]
+        for p in in_turn(k):
+            try:
+                note(p, "pictures", p.conn.send(body)[1] - straight)
+            except (RuntimeError, OSError, http.client.HTTPException):
+                p.got["pictures"] = None
+                p.conn = Conn(p.px.port, "/stub/v1/messages")
+
+    # A long conversation has thousands of texts, most of them short.
+    said = [{"role": "user", "content": "Please find out why the import is slow, and fix it."}]
+    for i in range(1100):
+        said += turn(i, cut(rng, code, min(max(int(rng.lognormvariate(4.6, 1)), 20), 8000)))
+    through("history", [request(said)])
+    for i in range(1100, 1112):
+        said += turn(i, cut(rng, code, 1500))
+        through("turn", [request(said)])
+    through("again", [request(said)] * 5)
+
+    hooks("hook_known", "Bash", [bash("make: nothing to be done")] * 16)
+    hooks("hook_short", "Bash", [bash(cut(rng, code, 900)) for _ in range(15)])
+    hooks("hook_code", "Bash", [bash(cut(rng, code, 12_000)) for _ in range(9)])
+    hooks("hook_chinese", "Bash", [bash(cut(rng, chinese, 4_000)) for _ in range(9)])
+    edits = []
+    for _ in range(9):
+        patch = [f"{'+-'[n % 2]}{line}" for n, line in enumerate(cut(rng, code, 6_000).split("\n")[1:61])]
+        edits.append({"filePath": "src/import.rs", "oldString": patch[1][1:], "newString": patch[0][1:], "originalFile": None, "userModified": False,
+                      "replaceAll": False, "structuredPatch": [{"oldStart": 1, "oldLines": 30, "newStart": 1, "newLines": 30, "lines": patch}]})
+    hooks("hook_edit", "Edit", edits)
+
+    batch = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(128)]
+    for p in programs:
+        p.got["clients"] = throughput(p, batch, 4)
+        beside(p, code)
+        p.got["cpu"], p.got["memory"] = cpu_seconds(p.px.proc.pid), footprint(p.px.proc.pid)
+        for row, times in p.times.items():
+            p.got.setdefault(row, statistics.median(times))
+
+
+def throughput(p: Program, bodies: list[bytes], clients: int) -> float:
+    """New requests per second with `clients` at once."""
+    conns = [Conn(p.px.port, "/stub/v1/messages") for _ in range(clients)]
     for conn in conns:
-        conn.send(warm)
+        conn.send(body_of("warm up the connection"))
     start = threading.Barrier(clients + 1, timeout=30)
 
-    def worker(i):
+    def work(i: int) -> None:
         start.wait()
-        return [conns[i].send(body)[1] for body in bodies[i::clients]]
+        for body in bodies[i::clients]:
+            conns[i].send(body)
 
     with ThreadPoolExecutor(clients) as pool:
-        futures = [pool.submit(worker, i) for i in range(clients)]
+        futures = [pool.submit(work, i) for i in range(clients)]
         before = time.perf_counter()
         start.wait()
-        latencies = [elapsed for f in futures for elapsed in f.result()]
-        wall = time.perf_counter() - before
-    for conn in conns:
-        conn.c.close()
-    return {"rps": round(len(latencies) / wall, 2), "done": summary(latencies), "memory_mb": footprint(px.proc.pid)}
+        for f in futures:
+            f.result()
+        return len(bodies) / (time.perf_counter() - before)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=DEFAULT_BIN)
-    ap.add_argument("--label", default=None)
-    ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--out", default=str(REPO / "bench/results/latency"))
-    args = ap.parse_args()
-    binary = str(Path(args.bin).resolve())
-    version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
-    digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
-    label = args.label or version.replace(" ", "-")
-    rng = random.Random(args.seed)
-    t_all = time.perf_counter()
+def beside(p: Program, code: str, seconds: float = 6) -> None:
+    """One session reads long files, and another only goes on talking: how long the second waits."""
+    rng, stop, turns = random.Random(4), threading.Event(), []
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
-    stub_port = srv.server_port
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    work = Path(tempfile.mkdtemp(prefix="hb-latency-"))
-    px = Proxy(binary, stub_port, work)
-    res = {"binary": binary, "version": version, "sha256": digest, "seed": args.seed,
-           "machine": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-           if sys.platform == "darwin" else os.uname().machine}
-    failures: list = []
-    try:
-        # Fresh process: spawn to first ready status response, three launches; first inference separately.
-        starts, firsts = [], []
-        for k in range(3):
-            starts.append(px.start())
-            p = Conn(px.port, "/stub/v1/messages")
-            b = body_of(short_request(random.Random(1000 + k), 1000 + k))
-            t = p.send(b)
-            firsts.append(t[1])
-            p.c.close()
-        res["start_to_ready"] = summary(starts)
-        res["first_request_after_start_done"] = summary(firsts)
+    def reader() -> None:
+        conn = Conn(p.px.port, "/stub/v1/messages")
+        while not stop.is_set():
+            turns.append(conn.send(request([{"role": "user", "content": "Read the files."}, *turn(len(turns), cut(rng, code, 48_000))]))[1] * 1000)
+
+    body, waits = request([{"role": "user", "content": "Hello, please go on with the plan."}]), []
+    p.conn.send(body)
+    with ThreadPoolExecutor(1) as pool:
+        reading = pool.submit(reader)
         time.sleep(0.5)
-        res["memory_idle_mb"] = footprint(px.proc.pid)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            waits.append(p.conn.send(body)[1] * 1000)
+            time.sleep(0.02)
+        stop.set()
+        reading.result()
+    waits.sort()
+    p.got |= {"beside": statistics.median(waits), "beside_95": waits[int(len(waits) * 0.95)], "reader": statistics.median(turns)}
 
-        direct, proxied = Conn(stub_port, "/v1/messages"), Conn(px.port, "/stub/v1/messages")
-        # Even the warmup must return a complete reply.
-        paired(direct, proxied, [body_of("warm up the connection")], failures)
 
-        new_short = [body_of(short_request(rng, i)) for i in range(40)]
-        res["chars_short"] = len(json.loads(new_short[0])["messages"][0]["content"])
-        res["new_900_chars"] = paired(direct, proxied, new_short, failures)
+def shown(value: float | None, unit: str) -> str:
+    if value is None:
+        return "refused"
+    return f"{value:,.0f} {unit}".strip() if value >= 100 else f"{value:.1f} {unit}".strip()
 
-        resend = new_short[0]
-        res["exact_resend"] = paired(direct, proxied, [resend] * 10, failures)
 
-        src = source_text()
-        res["source_sha256"] = hashlib.sha256(src.encode()).hexdigest()
-        file13 = src[60_000:73_000]
-        paired(direct, proxied, [body_of(file13)], failures)
-        lines = file13.split("\n")
-        edits = []
-        for k in range(5):
-            j = 20 + k * 37
-            copy = list(lines)
-            copy[j] = copy[j] + f" // edit {k}"
-            edits.append(body_of("\n".join(copy)))
-        res["one_line_edit_13kb"] = paired(direct, proxied, edits, failures)
-
-        big = [body_of(src[o:o + 48_000]) for o in (0, 75_000, 125_000)]
-        res["new_48000_chars"] = paired(direct, proxied, big, failures)
-
-        # A 100 KB inline base64 data URI beside an email; each copy differs so none is a resend.
-        b64 = "data:image/png;base64," + "Ab3+Cd4/Ef5+Gh6/" * 6250
-        mail = "ada.lovelace" + "@" + "example.org"
-        uris = [body_of(f"{b64} sent by {mail}, copy {k}") for k in range(3)]
-        res["data_uri_100kb"] = paired(direct, proxied, uris, failures)
-
-        res["memory_after_mb"] = footprint(px.proc.pid)
-        res["proxy_cpu_seconds"] = cpu_seconds(px.proc.pid)
-        direct.c.close()
-        proxied.c.close()
-        # Disjoint from both the warmup and the earlier paired workloads. Do not let a cache hit
-        # masquerade as parallelism, or compare the speed of two different sets of input strings.
-        batch = [body_of(short_request(random.Random(5000 + i), 5000 + i)) for i in range(128)]
-        seq, par = throughput(px, batch, 1), throughput(px, batch, 4)
-        res["concurrency"] = {
-            "inputs_each": len(batch),
-            "sequential_throughput_rps": seq["rps"],
-            "four_clients_throughput_rps": par["rps"],
-            "speedup": round(par["rps"] / seq["rps"], 2),
-            "slowest_four_clients_ms": par["done"]["max_ms"],
-            "sequential": seq, "four_clients": par,
-        }
-        res["stub_requests"] = Stub.count
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bin", action="append", help="a program to measure, this build by default")
+    ap.add_argument("--check", action="store_true", help="fail when a limit is passed")
+    args = ap.parse_args()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    programs, folders = [], []
+    try:
+        for binary in args.bin or [DEFAULT_BIN]:
+            folders.append(Path(tempfile.mkdtemp(prefix="hb-latency-")))
+            programs.append(Program(binary, srv.server_port, folders[-1]))
+        measure(programs, srv.server_port)
     finally:
-        px.stop()
+        for p in programs:
+            p.px.stop()
         srv.shutdown()
-        srv.server_close()
-        shutil.rmtree(work, ignore_errors=True)
-    res["failures"] = failures
-    res["wall_seconds"] = round(time.perf_counter() - t_all, 1)
-
-    out = Path(args.out)
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+    print("| Measure |" + "".join(f" {p.name} |" for p in programs))
+    print("| --- |" + " ---: |" * len(programs))
+    for k, (name, unit) in ROWS.items():
+        print(f"| {name} |" + "".join(f" {shown(p.got[k], unit)} |" for p in programs))
+    out = REPO / "bench/results/latency"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(res, indent=1))
-
-    def row(name, d):
-        a, b = d["added_first_content"], d["added_done"]
-        return f"{name:<24} n={a.get('n', 0):<3} first +{a.get('median_ms', '-')} ms (p95 {a.get('p95_ms', '-')})  done +{b.get('median_ms', '-')} ms"
-    print(f"{version}  sha256 {digest[:12]}  {res['machine']}")
-    print(f"start to ready           median {res['start_to_ready'].get('median_ms')} ms of 3; first request {res['first_request_after_start_done'].get('median_ms')} ms")
-    for k in ("new_900_chars", "exact_resend", "one_line_edit_13kb", "new_48000_chars", "data_uri_100kb"):
-        print(row(k, res[k]))
-    c = res["concurrency"]
-    print(f"four clients             {c['four_clients_throughput_rps']} rps vs {c['sequential_throughput_rps']} sequential ({c['speedup']}x), slowest {c['slowest_four_clients_ms']} ms")
-    for k in ("sequential", "four_clients"):
-        d = c[k]["done"]
-        print(f"{k:<24} n={d['n']}  p50/p95/p99 {d['median_ms']}/{d['p95_ms']}/{d['p99_ms']} ms")
-    print(f"memory                   idle {res['memory_idle_mb']} MB, after {res['memory_after_mb']} MB; proxy CPU {res['proxy_cpu_seconds']} s")
-    print(f"failures {len(failures)}; wall {res['wall_seconds']} s -> {path.relative_to(REPO) if path.is_relative_to(REPO) else path}")
-    sys.exit(1 if failures else 0)
+    (out / f"{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps([{"program": p.name, **p.got} for p in programs], indent=1))
+    bad = over([p.got for p in programs]) if args.check else []
+    print(*(f"\nToo much: {line}" for line in bad), sep="")
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":

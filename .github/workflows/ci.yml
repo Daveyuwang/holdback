@@ -47,9 +47,6 @@ jobs:
       - name: Use the workbench as a user does, and look at every state of it
         working-directory: web/oversight
         run: npm test
-      - name: Time the workbench on a made-up project with long sessions
-        working-directory: .
-        run: node bench/speed.mjs --check
       - name: Check setup and undo in a clean home
         working-directory: .
         run: |
@@ -67,6 +64,44 @@ jobs:
           for check in native::tests::matches_onnx_runtime student::tests::matches_pytorch native::tests::sgemm_respects_transposes_and_row_strides; do
             qemu-x86_64 -cpu Haswell,-avx2 "$tests" --exact "$check" | grep -F "1 passed; 0 failed"
           done
+
+  # How fast this commit is beside the last release: the static programs that a release contains, on the same computer and
+  # with the same inputs.
+  speed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      NEW: rust/holdback/target/x86_64-unknown-linux-musl/release/holdback
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/holdback
+          key: models-${{ hashFiles('rust/holdback/src/models.rs') }}
+          restore-keys: models-
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build this commit and get the last release
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl --manifest-path rust/holdback/Cargo.toml
+          HOLDBACK_INSTALL_DIR="$RUNNER_TEMP/last" HOLDBACK_NO_SERVICE_CTL=1 sh install.sh
+          echo '{"texts": ["warm up"]}' > "$RUNNER_TEMP/sample.json"
+          "$NEW" spans "$RUNNER_TEMP/sample.json"  # downloads the detector when the cache has none
+      - name: Time the proxy and the hooks
+        run: python3 bench/latency.py --bin "$RUNNER_TEMP/last/holdback" --bin "$NEW" --check | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Time the workbench on a made-up project with long sessions
+        run: node bench/speed.mjs --bin "$RUNNER_TEMP/last/holdback" --bin "$NEW" --check
 
   workbench:
     runs-on: ubuntu-latest

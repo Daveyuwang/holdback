@@ -9,6 +9,7 @@ from pathlib import Path
 
 import contributions
 import detect_eval
+import latency
 import oversight_eval
 import public_eval
 import review_eval
@@ -40,6 +41,17 @@ class BenchmarkChecks(unittest.TestCase):
         self.assertIn("outside characters replaced 1/1", output.getvalue())
         with self.assertRaises(ValueError):
             public_eval.evaluate(rows, [], "fixture")
+
+    def test_the_speed_gate_sees_what_got_worse(self):
+        good = {k: 20.0 for k in latency.ROWS} | {"again": 5.0, "history": 4000.0, "beside_95": 1.0, "reader": 100.0, "clients": 200.0}
+        self.assertEqual(latency.over([good]), [])
+        self.assertEqual(latency.over([good, good | {"short": 25.0, "clients": 180.0, "memory": 25.0}]), [])
+        for worse in ({"hook_edit": 90.0}, {"again": 80.0}, {"beside_95": 60.0}, {"memory": 130.0}, {"pictures": None}):
+            self.assertEqual(len(latency.over([good | worse])), 1, worse)
+        for slower in ({"short": 40.0}, {"clients": 100.0}, {"cpu": 40.0}, {"idle": 40.0}):
+            self.assertEqual(len(latency.over([good, good | slower])), 1, slower)
+        # an earlier program may refuse what this one takes
+        self.assertEqual(latency.over([good | {"pictures": None}, good]), [])
 
     def test_audit_gate_rejects_regressions_in_every_group(self):
         rows = []

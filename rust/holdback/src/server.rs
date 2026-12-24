@@ -9,7 +9,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{FromRequest, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 const DEFAULT_UPSTREAMS: &[(&str, &str)] = &[
@@ -65,14 +65,13 @@ pub fn upstreams() -> HashMap<String, String> {
     ups
 }
 
-// Bound the number of independent inference buffers. Further clients and larger
-// inputs follow the regular serialized path, which also handles the Privacy Filter.
-const SHORT_WORKERS: usize = 4;
-const SHORT_BYTES: usize = 2048;
+/// Requests and hook events whose texts the detector looks at at the same time. Further ones wait for one of these.
+const WORKERS: usize = 4;
 
 struct AppState {
     vault: Arc<Mutex<Vault>>,
     workers: Vec<Mutex<crate::detect::Detector>>,
+    turn: AtomicUsize, // the worker that the next one waits for when all are busy
     upstreams: HashMap<String, String>,
     client: reqwest::Client,
     usage: Mutex<HashMap<String, usize>>,
@@ -175,7 +174,8 @@ pub fn app(vault: Vault, store: PathBuf, secret: String, port: u16) -> Router {
 fn app_with(vault: Vault, store: PathBuf, upstreams: HashMap<String, String>, secret: String, port: u16) -> Router {
     let detector = vault.detector_name();
     let state = Arc::new(AppState {
-        workers: (0..SHORT_WORKERS).filter_map(|i| vault.worker(i != 0).map(Mutex::new)).collect(),
+        workers: (0..WORKERS).filter_map(|_| vault.worker().map(Mutex::new)).collect(),
+        turn: AtomicUsize::new(0),
         vault: Arc::new(Mutex::new(vault)),
         upstreams,
         client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30)).build().expect("http client"),
@@ -206,6 +206,8 @@ fn app_with(vault: Vault, store: PathBuf, upstreams: HashMap<String, String>, se
         .route("/_holdback/status", get(status))
         .merge(user_data)
         .fallback(any(proxy))
+        // axum stops at 2 MB, and a conversation with a few screenshots is larger. The provider has a limit of its own.
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }
@@ -331,7 +333,7 @@ async fn reset(State(st): State<Arc<AppState>>, Json(_): Json<Value>) -> Respons
 async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checked>) -> Response {
     let (state, t0) = (st.clone(), Instant::now());
     let answered = tokio::task::spawn_blocking(move || {
-        let mut v = state.vault.lock().unwrap();
+        let mut v = informed(&state, |_| crate::hooks::texts(&event))?;
         if v.refresh().is_err() {
             let answer = crate::hooks::unavailable(&event, crate::hooks::Unanswered::Lists);
             return Ok((answer, String::new(), HashMap::new(), 0));
@@ -406,21 +408,30 @@ struct Redacted {
     scope: HashSet<String>,
 }
 
+/// The vault, locked, once it knows what the detector finds in `texts`. The detector looks at the new ones all at once and
+/// while the vault is free, so that a long text holds up no other session: each request and each piece of a reply needs the
+/// vault for a moment. The Privacy Filter has no workers and looks at each text when the vault asks.
+fn informed<'a>(st: &'a AppState, texts: impl FnOnce(&Vault) -> Vec<String>) -> anyhow::Result<MutexGuard<'a, Vault>> {
+    let v = st.vault.lock().unwrap();
+    let texts = texts(&v);
+    let mut seen = HashSet::new();
+    let new: Vec<&str> = texts.iter().map(String::as_str).filter(|text| !text.trim().is_empty() && seen.insert(*text) && !v.classified(text)).collect();
+    if new.is_empty() || st.workers.is_empty() {
+        return Ok(v);
+    }
+    drop(v);
+    let turn = st.turn.fetch_add(1, Ordering::Relaxed) % st.workers.len();
+    let mut worker = st.workers.iter().find_map(|w| w.try_lock().ok()).unwrap_or_else(|| st.workers[turn].lock().unwrap());
+    let found = Vault::classify(&mut worker, &new)?;
+    drop(worker);
+    let mut v = st.vault.lock().unwrap();
+    new.iter().zip(found).for_each(|(text, spans)| v.remember(text, spans));
+    Ok(v)
+}
+
 fn redact_body(st: &AppState, upstream: &str, kind: Kind, raw: &[u8]) -> anyhow::Result<Redacted> {
     let data = checked_json(raw)?;
-    let mut v = st.vault.lock().unwrap();
-    // The newest short message is often the only new text. Do its inference outside
-    // the vault so clients can stream replies and other messages can start detection.
-    if let Some(text) = crate::protocols::newest_text(kind, &data).filter(|s| s.len() <= SHORT_BYTES && !s.trim().is_empty())
-        && !v.classified(text)
-        && let Some(mut worker) = st.workers.iter().find_map(|w| w.try_lock().ok())
-    {
-        drop(v);
-        let spans = Vault::classify(&mut worker, text)?;
-        drop(worker);
-        v = st.vault.lock().unwrap();
-        v.remember(text, spans);
-    }
+    let mut v = informed(st, |v| crate::protocols::new_texts(kind, &data, |text| v.classified(text)))?;
     v.refresh()?;
     let (before, known) = (v.stats.clone(), v.distinct_values());
     let (redacted, scope) = redact_request(upstream, kind, data, &mut v)?;
@@ -849,6 +860,7 @@ mod tests {
                 ([("content-type", "text/event-stream")], events.iter().map(|(e, d)| format!("event: {e}\ndata: {d}\n\n")).collect::<String>())
             }
         });
+        let app = app.layer(DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1152,7 +1164,15 @@ mod tests {
 
         running.abort();
         let _ = running.await;
-        let (listener, second) = listen(port, &state).await.unwrap();
+        // A program that another test starts at this moment has a copy of the socket until it runs.
+        let mut again = listen(port, &state).await;
+        for _ in 0..100 {
+            if again.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                again = listen(port, &state).await;
+            }
+        }
+        let (listener, second) = again.unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), second);
         #[cfg(unix)]
@@ -2017,6 +2037,58 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{} failures:\n{}", failed.len(), failed.join("\n"));
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    /// The detector looks at every text of a request and of a tool's output before the vault is locked: afterwards the
+    /// walk finds none that was not listed.
+    #[test]
+    fn every_text_is_looked_at_before_the_vault_is_locked() {
+        let first = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let check = |name: &str, listed: Vec<String>, vault: Vault| {
+            let listed: HashSet<String> = listed.into_iter().filter(|text| !text.trim().is_empty()).collect();
+            assert!(listed.iter().all(|text| vault.classified(text)), "{name}: a listed text is not used");
+            assert_eq!(vault.texts_known(), listed.len(), "{name}: a text is not listed");
+        };
+        let said = format!("Write to {} about the refund.", crate::hooks::tests::EMAIL);
+        for kind in [Kind::Anthropic, Kind::Chat, Kind::Responses] {
+            for (place, request) in places(kind, &said) {
+                let mut vault = Vault::new(first.worker().unwrap());
+                let listed = crate::protocols::new_texts(kind, &request, |_| false);
+                redact_request("up", kind, request, &mut vault).unwrap();
+                check(&format!("{kind:?} {place}"), listed, vault);
+            }
+        }
+        let failed = ("PostToolUseFailure", "Bash", json!({"error": said}));
+        for (event, tool, fields) in outputs(&said).into_iter().map(|(tool, output)| ("PostToolUse", tool, json!({"tool_response": output}))).chain([failed]) {
+            let mut vault = Vault::new(first.worker().unwrap());
+            let mut event = json!({"hook_event_name": event, "session_id": "s", "tool_name": tool});
+            event.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            crate::hooks::answer(&mut vault, &event).unwrap();
+            check(&event.to_string(), crate::hooks::texts(&event), vault);
+        }
+    }
+
+    /// A conversation with a few screenshots is larger than the 2 MB at which axum stops by itself, and so is the output
+    /// of some tools.
+    #[tokio::test]
+    async fn passes_requests_and_outputs_of_several_megabytes() {
+        use crate::hooks::tests::EMAIL;
+        let (up, seen) = echo_upstream().await;
+        let (base, store) = serve_proxy(&up).await;
+        let image = "iVBORw0KGgoAAAANSUhE".repeat(150_000);
+        let said = format!("Write to {EMAIL} about this.");
+        let picture = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}});
+        ask(&base, &json!({"model": "m", "messages": [{"role": "user", "content": [picture, {"type": "text", "text": said}]}]})).await;
+        {
+            let sent = seen.lock().unwrap();
+            assert!(sent["messages"][0]["content"][0]["source"]["data"] == image);
+            assert!(sent["messages"][0]["content"][1]["text"].as_str().is_some_and(|text| !text.contains(EMAIL)));
+        }
+        let output = json!({"stdout": format!("{image}\n{said}"), "stderr": "", "interrupted": false, "isImage": false});
+        let answer = hook_answer(&base, &store, json!({"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash", "tool_response": output})).await;
+        let shown = answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap();
+        assert!(shown.starts_with(&image) && !shown.contains(EMAIL));
         let _ = std::fs::remove_dir_all(store.parent().unwrap());
     }
 

@@ -262,7 +262,7 @@ fn matmul_q(x: &[f32], q: &[u8], scales: &[f32], zp: Option<&[u8]>, rows: std::o
         for r0 in (0..m).step_by(CHUNK_ROWS) {
             let r1 = (r0 + CHUNK_ROWS).min(m);
             dequant(q, scales, zp, rows.start + r0..rows.start + r1, cols, buf);
-            sgemm(false, true, n, r1 - r0, cols, x, cols, buf, cols, &mut y[r0..], m);
+            sgemm(false, true, n, r1 - r0, cols, x, cols, buf, cols, 0.0, &mut y[r0..], m);
         }
         return;
     }
@@ -340,7 +340,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], t: usize, sinks: &[f32], out: &mut
     let mut scores = vec![0f32; t * t];
     for h in 0..HEADS {
         let kv = h / (HEADS / KV_HEADS);
-        sgemm(false, true, t, t, HEAD_DIM, &q[h * HEAD_DIM..], HEADS * HEAD_DIM, &k[kv * HEAD_DIM..], KV_HEADS * HEAD_DIM, &mut scores, t);
+        sgemm(false, true, t, t, HEAD_DIM, &q[h * HEAD_DIM..], HEADS * HEAD_DIM, &k[kv * HEAD_DIM..], KV_HEADS * HEAD_DIM, 0.0, &mut scores, t);
         for row in scores.chunks_mut(t) {
             let m = row.iter().copied().fold(sinks[h], f32::max);
             let mut sum = (sinks[h] - m).exp();
@@ -350,19 +350,26 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], t: usize, sinks: &[f32], out: &mut
             }
             row.iter_mut().for_each(|s| *s /= sum);
         }
-        sgemm(false, false, t, HEAD_DIM, t, &scores, t, &v[kv * HEAD_DIM..], KV_HEADS * HEAD_DIM, &mut out[h * HEAD_DIM..], HEADS * HEAD_DIM);
+        sgemm(false, false, t, HEAD_DIM, t, &scores, t, &v[kv * HEAD_DIM..], KV_HEADS * HEAD_DIM, 0.0, &mut out[h * HEAD_DIM..], HEADS * HEAD_DIM);
     }
 }
 
 /// y[m, n] = a[m, k] * w[n, k]^T
 fn gemm_bt(a: &[f32], w: &[f32], m: usize, n: usize, k: usize, y: &mut [f32]) {
-    sgemm(false, true, m, n, k, a, k, w, k, y, n);
+    sgemm(false, true, m, n, k, a, k, w, k, 0.0, y, n);
 }
 
-/// C = op(A) * op(B) for row-major matrices, where op transposes when `ta` / `tb` is set. Apple's Accelerate on
-/// macOS; other targets use Rust kernels selected for the host CPU.
+/// C = op(A) * op(B) + keep * C for row-major matrices, where op transposes when `ta` / `tb` is set. Apple's
+/// Accelerate on macOS; other targets use Rust kernels selected for the host CPU.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sgemm(ta: bool, tb: bool, m: usize, n: usize, k: usize, a: &[f32], lda: usize, b: &[f32], ldb: usize, c: &mut [f32], ldc: usize) {
+pub(crate) fn sgemm(ta: bool, tb: bool, m: usize, n: usize, k: usize, a: &[f32], lda: usize, b: &[f32], ldb: usize, keep: f32, c: &mut [f32], ldc: usize) {
+    let fits = |len: usize, rows: usize, cols: usize, ld: usize| {
+        let end = rows.saturating_sub(1).checked_mul(ld).and_then(|offset| offset.checked_add(cols));
+        rows == 0 || cols == 0 || ld >= cols && end.is_some_and(|end| end <= len)
+    };
+    let (a_size, b_size) = (if ta { (k, m) } else { (m, k) }, if tb { (n, k) } else { (k, n) });
+    // The kernels take pointers and trust these sizes. C's mutable borrow excludes both inputs.
+    assert!(fits(a.len(), a_size.0, a_size.1, lda) && fits(b.len(), b_size.0, b_size.1, ldb) && fits(c.len(), m, n, ldc));
     #[cfg(target_os = "macos")]
     {
         #[link(name = "Accelerate", kind = "framework")]
@@ -370,7 +377,7 @@ pub(crate) fn sgemm(ta: bool, tb: bool, m: usize, n: usize, k: usize, a: &[f32],
             fn cblas_sgemm(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, a: *const f32, lda: i32, b: *const f32, ldb: i32, beta: f32, c: *mut f32, ldc: i32);
         }
         let t = |x: bool| if x { 112 } else { 111 };
-        unsafe { cblas_sgemm(101, t(ta), t(tb), m as i32, n as i32, k as i32, 1.0, a.as_ptr(), lda as i32, b.as_ptr(), ldb as i32, 0.0, c.as_mut_ptr(), ldc as i32) }
+        unsafe { cblas_sgemm(101, t(ta), t(tb), m as i32, n as i32, k as i32, 1.0, a.as_ptr(), lda as i32, b.as_ptr(), ldb as i32, keep, c.as_mut_ptr(), ldc as i32) }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -380,22 +387,12 @@ pub(crate) fn sgemm(ta: bool, tb: bool, m: usize, n: usize, k: usize, a: &[f32],
         // gemm 0.19 selects V3 on FMA alone. Use an independently dispatched kernel on partial-V3 CPUs.
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("fma") && gemm_common::simd::V3::try_new().is_none() {
-            let fits = |len: usize, rows: usize, cols: usize, ld: usize, transpose: bool| {
-                let (rows, cols) = if transpose { (cols, rows) } else { (rows, cols) };
-                if rows == 0 || cols == 0 {
-                    return true;
-                }
-                let end = (rows - 1).checked_mul(ld).and_then(|offset| offset.checked_add(cols));
-                ld >= cols && end.is_some_and(|end| end <= len)
-            };
-            assert!(fits(a.len(), m, k, lda, ta) && fits(b.len(), k, n, ldb, tb) && fits(c.len(), m, n, ldc, false));
-            // The views fit their slices, C's rows are disjoint, and its mutable borrow excludes both inputs.
-            unsafe { matrixmultiply::sgemm(m, k, n, 1.0, a.as_ptr(), ars, acs, b.as_ptr(), brs, bcs, 0.0, c.as_mut_ptr(), ldc as isize, 1) }
+            unsafe { matrixmultiply::sgemm(m, k, n, 1.0, a.as_ptr(), ars, acs, b.as_ptr(), brs, bcs, keep, c.as_mut_ptr(), ldc as isize, 1) }
             return;
         }
         // A rayon worker must keep its thread-local scratch until this multiply returns.
         let par = if rayon::current_thread_index().is_some() { gemm::Parallelism::None } else { gemm::Parallelism::Rayon(0) };
-        unsafe { gemm::gemm(m, n, k, c.as_mut_ptr(), 1, ldc as isize, false, a.as_ptr(), acs, ars, b.as_ptr(), bcs, brs, 0.0, 1.0, false, false, false, par) }
+        unsafe { gemm::gemm(m, n, k, c.as_mut_ptr(), 1, ldc as isize, keep != 0.0, a.as_ptr(), acs, ars, b.as_ptr(), bcs, brs, keep, 1.0, false, false, false, par) }
     }
 }
 
@@ -475,8 +472,10 @@ mod tests {
         for (ta, a, lda) in [(false, a.as_slice(), 4), (true, at.as_slice(), 3)] {
             for (tb, b, ldb) in [(false, b.as_slice(), 3), (true, bt.as_slice(), 4)] {
                 let mut out = [-1.; 5];
-                super::sgemm(ta, tb, 2, 2, 3, a, lda, b, ldb, &mut out, 3);
+                super::sgemm(ta, tb, 2, 2, 3, a, lda, b, ldb, 0.0, &mut out, 3);
                 assert_eq!(out, [58., 64., -1., 139., 154.]);
+                super::sgemm(ta, tb, 2, 2, 3, a, lda, b, ldb, 1.0, &mut out, 3);
+                assert_eq!(out, [116., 128., -1., 278., 308.]);
             }
         }
     }

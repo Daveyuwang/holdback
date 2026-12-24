@@ -27,6 +27,8 @@ export async function browser() {
     chrome.kill("SIGKILL");
     rmSync(profile, { recursive: true, force: true });
   });
+  // A signal ends a process without "exit", and Chrome would go on alone.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => process.exit(1));
   const note = join(profile, "DevToolsActivePort");
   // The first start on a fresh computer can take half a minute.
   let port;
