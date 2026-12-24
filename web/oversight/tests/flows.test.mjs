@@ -18,11 +18,12 @@ before(async () => {
 });
 after(() => chrome.close());
 
-const flow = (name, run, { bench: how, ...page } = {}) =>
+/** `from` gives the address that the browser opens first, for a way to the page other than its own link. */
+const flow = (name, run, { bench: how, from = (url) => url, ...page } = {}) =>
   it(name, async () => {
     const bench = await workbench(how);
     try {
-      const p = await visit(chrome, bench, page);
+      const p = await visit(chrome, { url: from(bench.url) }, page);
       await run(p, bench);
       deepEqual(p.errors, []);
       await p.close();
@@ -32,6 +33,10 @@ const flow = (name, run, { bench: how, ...page } = {}) =>
   });
 
 describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
+  flow("a link elsewhere opens it, as in the terminal of an app", async (p) => equal(await p.open(), 3), {
+    from: (url) => `data:text/html,${encodeURIComponent(`<script>location.href = ${JSON.stringify(url)}</script>`)}`,
+  });
+
   flow("what subagents do is on the picture, and only the session's own agent can be stopped", async (p, bench) => {
     await p.go("queue");
     const agents = "[...document.querySelectorAll('[data-agents] .agent')]";

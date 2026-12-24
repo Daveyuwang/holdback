@@ -470,7 +470,7 @@ has been measured on synthetic sessions only.
 | --- | --- |
 | `cargo test --release oversight::` in `rust/holdback` | 189 shell commands, each recognized or asked about. 229 commands with their output and how each check in them ended, and 52 with the files that they change. Series of events with what they leave open, the board's rules and the data that the page receives |
 | `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
-| `npm test` in `web/oversight` | 40 flows in Chrome with real clicks and keys. 840 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
+| `npm test` in `web/oversight` | 41 flows in Chrome with real clicks and keys. 840 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
 
 The page tests take about a minute on an Apple M5. We also broke the page in 20 places and the rules in 14, one at a
 time, and a test failed each time.

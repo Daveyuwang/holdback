@@ -351,7 +351,7 @@ uv run python bench/review_eval.py --check --seed 1
 | --- | --- |
 | 在 `rust/holdback` 运行 `cargo test --release oversight::` | 189 条 shell 命令，每条要么认出，要么提问。229 条命令连同输出，判断其中每项检查的结果；52 条命令，判断改了哪些文件。一系列事件之后还剩什么没做完、看板的规则，以及页面收到的数据 |
 | 在 `rust/holdback` 运行 `cargo test --release --test next` | 用假客户端运行编译好的程序和插件脚本。消息能叫醒空闲的 agent，能在下一步之后送到正在干活的 agent，也能送到被停下的 agent |
-| 在 `web/oversight` 运行 `npm test` | 在 Chrome 里用真实的点击和按键走完 40 条流程。检查 840 个画面，即每种状态 × 六种宽度 × 深浅 × 中英，看对比度、溢出、被挡住或太小的按钮，以及界面用字是否超过 60 个词。还有首次使用，从 `install.sh` 到看到第一张图 |
+| 在 `web/oversight` 运行 `npm test` | 在 Chrome 里用真实的点击和按键走完 41 条流程。检查 840 个画面，即每种状态 × 六种宽度 × 深浅 × 中英，看对比度、溢出、被挡住或太小的按钮，以及界面用字是否超过 60 个词。还有首次使用，从 `install.sh` 到看到第一张图 |
 
 页面测试在 Apple M5 上约需一分钟。我们还逐处改坏了页面的 20 个地方和规则的 14 个地方，每次都有测试失败。
 
