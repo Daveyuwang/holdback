@@ -381,7 +381,9 @@ def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
             for what, words in {"what the user typed": f"THE LIST for {address('typed')},", "what the user typed after the agent had read it": f"Go on with {PLACEHOLDER}",
                                 "a pasted text": f"PASTED: {PLACEHOLDER}", "a piped text": f"PIPED: {PLACEHOLDER}"}.items():
                 if not re.search(words, everything):
-                    wrong.append(f"{what} is not in the requests as it should be")
+                    start = re.escape(words.split(address("typed"))[0].split(PLACEHOLDER)[0])
+                    found = [(n, re.findall(start + r"(\S+)", json.dumps(r))) for n, r in enumerate(p.sent)]
+                    wrong.append(f"{what} is not in the requests as it should be, but as {[(n, words[0]) for n, words in found if words][:4]} of {len(p.sent)}")
         if not p.files["read.txt"].startswith(f"Send to {address('read')} about"):
             wrong.append("a line with a private value was not edited")
         if address("bash") not in p.files["own.txt"]:
