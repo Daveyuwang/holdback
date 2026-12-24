@@ -100,7 +100,9 @@ All tools work, `Monitor` only where holdback sees the requests. They differ in 
 | `WebFetch` | The values that you typed or pasted |
 | `WebSearch` and all other built-in tools | The values that you typed. The name by which a tool finds something, such as that of a skill, is always the real one |
 
-For any other value a tool gets the placeholder, and only the tools of the first row get a key, a password or an official number that you typed or pasted. So the agent can update a customer that your CRM listed, and an address from a file on your computer reaches no mail server until you type or paste it.
+For any other value a tool gets the placeholder. So the agent can update a customer that your CRM listed, and an address from a file on your computer reaches no mail server until you type or paste it.
+
+Keys, passwords, and the numbers of cards, bank accounts and identity documents that you typed or pasted go only to the tools of the first row. An account number that may be that of a customer goes to your MCP tools too.
 
 holdback checks the successful output of these tools before the model reads it, except for `ToolSearch`, whose result it sees only in the request. If it cannot inspect a result or keep its data keys apart, the model gets a replacement in the tool's own format. For the most common tools this replacement is fixed, and a check with the real client shows that Claude Code accepts it. For any other tool holdback takes the texts and numbers out of the result, ends the turn and tells you. Fixed words of a format, such as `Read.type` and `Grep.mode`, and the IDs of tasks and agents stay as they are, even if they are on your replace list.
 

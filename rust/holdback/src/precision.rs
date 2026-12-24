@@ -500,17 +500,19 @@ impl<'a> Prose<'a> {
 pub enum Care {
     /// The model gets it as it was typed.
     Open,
-    /// A long number that may be that of an account. The model gets a placeholder, and the tools that the user asks for get the
-    /// number.
+    /// The number of an account, or a long one that may be. The model gets a placeholder, and the tools that the user asks for
+    /// get the number, because it can be that of a customer.
     Hide,
     /// A key, a password, or the number of a card, a bank account or a person. No tool away from this computer gets it either.
     Guard,
 }
 
-/// Words beside the number of an account, a card or a person.
+/// Words beside the number of a bank account, a card or a person.
 static OFFICIAL: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(?:account|acct|konto|iban|bank|routing|card|ssn|social security|passport|licen[cs]e|national id|identity|tax id|cvv|cvc|pin)\b|银行|账号|账户|信用卡|卡号|身份证|护照|社保|驾驶证")
+    re(r"(?i)\b(?:bank|iban|routing|(?:credit|debit) card|card (?:number|no)|ssn|social security|passport|licen[cs]e|national id|identity (?:card|number)|tax id|cvv|cvc|pin)\b|银行|信用卡|卡号|身份证|护照|社保|驾驶证")
 });
+/// Words that stand beside such a number, and as often beside that of a customer.
+static ACCOUNT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:account|acct|konto|card)\b|账号|账户"));
 /// Words beside a password, and what stands in front of one in a sentence about a login. A user who is named there is no password.
 static PASSWORD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)passw|passcode|passphrase|\bpwd\b|\bpw\b|credential|contraseña|wachtwoord|mot de passe|密码|口令"));
 static LOGIN: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)(?:\b(?:log|sign)[ -]?in\b|\bunlock|登录).*(?:\bwith|\busing|\bmit|[/:,：，])\s*["'`(]*$"#));
@@ -568,7 +570,9 @@ pub fn care(text: &str, sp: &Span) -> Care {
     let password = || !name && sp.label != "private_phone" && (near(&PASSWORD) && !USER.is_match(before).unwrap_or(false) || LOGIN.is_match(before).unwrap_or(true));
     if number && near(&OFFICIAL) || password() {
         Care::Guard
-    } else if sp.label == "account_number" && value.chars().all(in_number) && value.chars().filter(char::is_ascii_digit).count() >= 8 {
+    } else if sp.label == "account_number" && value.chars().all(in_number) && value.chars().filter(char::is_ascii_digit).count() >= 8
+        || matches!(&*sp.label, "account_number" | "private_phone") && near(&ACCOUNT)
+    {
         Care::Hide
     } else {
         Care::Open
@@ -1161,7 +1165,12 @@ mod tests {
         ] {
             assert_eq!(care(text, label), super::Care::Guard, "{text}");
         }
-        for (text, label) in [("Send the rent to «1234567890»", "account_number"), ("Order «4111 1111 1111 1112»", "account_number")] {
+        for (text, label) in [
+            ("Send the rent to «1234567890»", "account_number"),
+            ("Order «4111 1111 1111 1112»", "account_number"),
+            ("Look up account «ACME-4411» in the CRM", "account_number"),
+            ("My account number is «48210397»", "private_phone"),
+        ] {
             assert_eq!(care(text, label), super::Care::Hide, "{text}");
         }
         for (text, label) in [
