@@ -423,20 +423,21 @@ The page tests take about a minute on an Apple M5. We also broke the page in 20 
 time, and a test failed each time.
 
 **Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions and opens it in Chrome.
-In one session an agent is at work. Its record has 24 MB, and those of its 40 subagents have 19 MB together. CI runs it with `--check` and fails when a number passes its limit.
+In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents have 24 MB together. CI runs it with `--check` and fails when a number passes its limit.
 Medians of three runs of each program on an Apple M5, in turn:
 
-| Measure | 1.1.0, without subagents | 1.1.4 |
+| Measure | 1.1.0, without subagents | 1.1.5 |
 | --- | --- | --- |
-| First list of 25 sessions | 609 ms | 227 ms |
-| From opening the page to the picture of the large session | 570 ms | 68 ms |
-| From a step of the agent to the page | 3.4 s | 0.22 s |
-| Processor time per minute with the page open and nothing happening | 30.2 s | 0.20 s |
-| Processor time for one step of the agent | 1,677 ms | 28 ms |
-| Processor time of the page per minute while an agent works through three requests | 1.6 s | 0.24 s |
-| Memory of holdback | 33 MB | 36 MB |
+| First list of 25 sessions | 637 ms | 196 ms |
+| From opening the page to the picture of the large session | 599 ms | 50 ms |
+| At the end of a turn, until the terminal says what is open | 133 ms | 100 ms |
+| From a step of the agent to the page | 3.5 s | 0.25 s |
+| Processor time per minute with the page open and nothing happening | 31.6 s | 0.45 s |
+| Processor time for one step of the agent | 2,300 ms | 52 ms |
+| Processor time of the page per minute while an agent works through three requests | 3.6 s | 0.69 s |
+| Memory of holdback | 38 MB | 36 MB |
 
-1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 29 MB and 17 ms for one step.
+1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 33 MB and 35 ms for one step.
 
 **The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
 it says:

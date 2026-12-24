@@ -16,6 +16,8 @@ holdback now knows how far more checks ended, and it notices what a command chan
 - **Measured on generated sessions.** A new benchmark plays 24 stories with a known outcome in a real shell and writes
   them as sessions of three clients. 1.1.4 judged 1,041 of 6,165 such sessions wrongly, this version none.
   [Conditions and limits](docs/benchmarks.md#session-review)
+- **Still fast, in any language.** At the end of a turn the terminal says what is open after 0.1 seconds, in a session
+  of 29 MB with long outputs in Chinese. `holdback next` reads only the sessions that matter for the answer.
 - **Fix.** A commit during a long turn of OpenCode counted as someone else's, and what was open in the committed files
   left the list.
 - **Fix.** A run of Codex that takes several calls is read once, with all of its output.

@@ -1,5 +1,5 @@
-// How fast and how light the workbench is, on made-up sessions: 25 in one repository, one of them with 24 MB, an agent
-// at work in it, and 40 subagents with 19 MB more. The real program and the real page in Chrome, no model and nothing of the user's.
+// How fast and how light the workbench is, on made-up sessions: 25 in one repository, one of them with 29 MB, an agent
+// at work in it, and 42 subagents with 24 MB more. The real program and the real page in Chrome, no model and nothing of the user's.
 //
 //   node bench/speed.mjs                               this build
 //   node bench/speed.mjs --bin OLD --bin NEW           two programs side by side
@@ -27,6 +27,7 @@ const MEASURES = {
   start: ["From the command to a page that answers", "ms", 1000],
   firstList: ["First list of 25 sessions", "ms", 3000],
   picture: ["From opening the page to the picture of the large session", "ms", 800],
+  turnEnd: ["At the end of a turn: from the hook to the line in the terminal", "ms", 600],
   seen: ["From a step of the agent to the page", "ms", 1200],
   againCpu: ["Asking for list and session again, nothing new: CPU", "ms", 60],
   againGit: ["The same: git processes", "", 0],
@@ -49,6 +50,9 @@ const median = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length 
 const WORDS = "order queue ledger invoice retry window budget region parser cursor batch signal tenant shard replica digest".split(" ");
 const line = (n) => `${" ".repeat(4 * (n % 3))}let ${pick(WORDS)}_${n} = ${pick(WORDS)}.${pick(WORDS)}(${Math.floor(rand() * 900)}, "${pick(WORDS)} ${pick(WORDS)}");`;
 const code = (lines) => Array.from({ length: lines }, (_, i) => line(i)).join("\n");
+// Most of the world does not write its notes in ASCII, and many tools draw with signs beyond it.
+const NOTES = ["订单先进队列，再写账本。", "重试三次之后放弃，把原因记下来。", "窗口按区域划分，预算每小时重算一次。", "✓ 游标落在批次末尾", "│ 副本 │ 分片 │ 摘要 │"];
+const notes = (lines) => Array.from({ length: lines }, (_, i) => `${i % 3 ? pick(NOTES).repeat(2) : `- ${pick(WORDS)} ${pick(WORDS)}: ${pick(NOTES)}`} ${pick(WORDS)}_${i}`).join("\n");
 
 /** Writes the record of a session as Claude Code does, with the copies of file contents that it keeps. */
 class Record {
@@ -87,6 +91,8 @@ class Record {
   step(files, i) {
     const file = join(this.cwd, pick(files));
     if (i % 7 === 6) this.call("Bash", { command: pick(["cargo test", "npm test", "cargo clippy"]), description: "Check" }, `running ${200 + i} tests\n${"test ok\n".repeat(120)}\ntest result: ok. ${200 + i} passed; 0 failed; 0 ignored`, { stdout: "…", stderr: "" });
+    else if (i % 7 === 3) this.call("Bash", { command: `cat docs/${pick(WORDS)}.md`, description: "Read the notes" }, notes(300), { stdout: "…", stderr: "" });
+    else if (i % 21 === 5) this.call("Bash", { command: `sed -i '' 's/${pick(WORDS)}/${pick(WORDS)}/' ${pick(files)}`, description: "Rename" }, "", { stdout: "", stderr: "" });
     else if (i % 3 === 1) this.call("Edit", { file_path: file, old_string: code(4), new_string: code(6) }, `The file ${file} has been updated.`, { filePath: file, originalFile: code(160), structuredPatch: [] });
     else this.call("Read", { file_path: file }, code(110), { type: "text", file: { filePath: file, content: code(110) } });
   }
@@ -138,6 +144,9 @@ function world() {
     if (i % 50 === 25) large.help(files.slice(0, 40), i);
     if (i % 200 === 199) large.save();
   }
+  // What the agent left in the folder, and a last edit that no check has seen.
+  files.slice(0, 40).forEach((f, i) => i % 3 || appendFileSync(join(repo, f), `${code(20)}\n`));
+  large.step(files.slice(0, 1), 1);
   large.at = now - 20;
   large.save();
   /** How often git was called, and the processor time of those calls in ms. */
@@ -208,6 +217,17 @@ async function measure(bin, chrome) {
     for (let i = 0; i < 10; i++) for (const path of both) await ask(path);
     got.againCpu = (cpu() - from) / 10;
     got.againGit = (w.gits()[0] - calls) / 10;
+
+    // The hook that says in the terminal what a turn left open reads the session by itself.
+    const stop = JSON.stringify({ hook_event_name: "Stop", session_id: w.large.id, transcript_path: w.large.path, cwd: w.repo, last_assistant_message: "Done." });
+    const ends = [];
+    for (let i = 0; i < 5; i++) {
+      t = performance.now();
+      const line = execFileSync(bin, ["next", "--hook"], { env, cwd: w.repo, input: stop, encoding: "utf8" });
+      ends.push(performance.now() - t);
+      if (!i && !line.includes("holdback")) throw new Error("the end of a turn says nothing");
+    }
+    got.turnEnd = median(ends);
 
     const link = `${url}&session=${encodeURIComponent(w.large.path)}`;
     const p = await chrome.page(link, { width: 1280, height: 860, lang: "en" });

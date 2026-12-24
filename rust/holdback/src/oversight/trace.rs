@@ -911,7 +911,9 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
         let mut maybe = command.maybe.clone();
         let own = |m: &MaybeCheck| exit.filter(|_| m.exit_reliable && !stopped).map(|e| e != 0);
         // The output says that tests ran, so there is nothing to ask about.
-        if let Some(failed) = outcome::tests_said(seen).filter(|_| !maybe.is_empty() && !outcome::shows_more(cmd))
+        if !maybe.is_empty()
+            && !outcome::shows_more(cmd)
+            && let Some(failed) = outcome::tests_said(seen)
             && let Some(m) = maybe.iter().rposition(|m| m.named).or(maybe.len().checked_sub(1)).map(|i| maybe.swap_remove(i))
         {
             in_order(&mut turn.checks, CheckEvent {
@@ -2169,13 +2171,7 @@ impl Claude {
                             let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                             self.waiting.retain(|w| w != tid);
                             let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            let mut out_s = extract_text_content(b.get("content"));
-                            if out_s.starts_with("<persisted-output>")
-                                && let Some(all) = obj.get("toolUseResult").and_then(|r| r.get("stdout")).and_then(Value::as_str)
-                            {
-                                // The agent saw the beginning of a long output, and the record holds more of it.
-                                out_s = all.to_string();
-                            }
+                            let out_s = extract_text_content(b.get("content"));
                             if self.guarded && let Some(call) = self.tool_by_id.get(tid) {
                                 note_kept(&mut self.marks.kept, &mut self.kept, &out_s, call);
                             }

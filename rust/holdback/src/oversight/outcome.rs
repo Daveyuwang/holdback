@@ -3,7 +3,7 @@
 //! command printed has to tell: an exit status that an `echo` shows, the line that a tool ends with, or the silence of
 //! a tool that only speaks when something is wrong. What cannot be told stays unknown.
 use crate::oversight::checks::{CheckHit, Group, Sep, ShellSegment, after_keyword, classify_checks_in_cmd_with_custom, groups, split_shell, started, strip_heredocs, tests_ran};
-use fancy_regex::Regex;
+use fancy_regex::{BytesMode, Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -47,6 +47,12 @@ impl<'a> Output<'a> {
 
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("oversight regex"))
+}
+
+/// A pattern for long outputs, in which `\b`, `\w`, `\d` and `\s` know ASCII only. With those of Unicode the fast engine
+/// gives up at the first character that is not ASCII, and the one that goes on is a hundred times slower.
+fn ascii(pat: &str) -> Regex {
+    RegexBuilder::new(pat).bytes_mode(BytesMode::Ascii).build().expect("oversight regex")
 }
 
 fn is(re: &Regex, text: &str) -> bool {
@@ -214,7 +220,7 @@ struct Words {
 
 impl Words {
     fn new(good: &str, bad: &str, also: &str) -> Self {
-        let re = |p: &str| (!p.is_empty()).then(|| Regex::new(&format!("(?m){p}")).expect("oversight regex"));
+        let re = |p: &str| (!p.is_empty()).then(|| ascii(&format!("(?m){p}")));
         Self { good: re(good), bad: re(bad), also: re(also) }
     }
 
@@ -224,7 +230,7 @@ impl Words {
 
     /// The last lines of the runs in `text`, in order. `all` counts in what else only a failure prints.
     fn ends(&self, text: &str, all: bool, build: bool) -> Vec<Line> {
-        let find = |re: &Option<Regex>| re.iter().flat_map(|re| re.find_iter(text).flatten().map(|m| (m.start(), m.end()))).collect::<Vec<_>>();
+        let find = |re: &Option<Regex>| re.iter().flat_map(|re| re.find_iter(text.as_bytes()).flatten().map(|m| (m.start(), m.end()))).collect::<Vec<_>>();
         let mut lines: Vec<Line> = Vec::new();
         for (found, bad) in [(find(&self.bad), true), (find(&self.good), false), (if all { find(&self.also) } else { Vec::new() }, true)] {
             for at in found {
@@ -1439,14 +1445,13 @@ pub fn never_started(exit: Option<i64>, output: &str) -> bool {
     exit.is_some_and(|e| e != 0)
         && (matches!(exit, Some(126 | 127))
             || is(
-                re_cached(
-                    &RE,
-                    concat!(
+                RE.get_or_init(|| {
+                    ascii(concat!(
                         r"(?m)^\S*python[\d.]*: No module named \S+$|: command not found$|^(?:zsh|sh|bash): .*(?:not found|no such file or directory)|\bMissing script: ",
                         r"|ERR_PNPM_NO_SCRIPT|^error: no such (?:command|subcommand): |^error: Script not found |could not determine executable to run|executable file not found in|^error Command \x22[^\x22]+\x22 not found",
                         r"|No rule to make target|^error: Justfile does not contain recipe"
-                    ),
-                ),
+                    ))
+                }),
                 output,
             ))
 }
@@ -1456,9 +1461,8 @@ pub fn never_started(exit: Option<i64>, output: &str) -> bool {
 pub fn runner_failure_summary(out: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     is(
-        re_cached(
-            &RE,
-            concat!(
+        RE.get_or_init(|| {
+            ascii(concat!(
                 r"(?m)\btest result:\s*FAILED\b|\berror: \d+ targets? failed\b|\berror: test failed, to rerun\b",
                 r"|^=+[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b|^[^\n]*\b[1-9]\d*\s+(?:failed|errors?)\b[^\n]*\bin\s+[\d.]+m?s\b",
                 r"|\bFAILED\s*\((?:failures|errors)=|^FAILED\s+\S+::\S+",
@@ -1467,8 +1471,8 @@ pub fn runner_failure_summary(out: &str) -> bool {
                 r"|^\s*[1-9]\d* failing\b|^\d+ (?:examples?|tests?|runs),[^\n]*\b[1-9]\d* (?:failures?|errors)\b|^FAILURES!$|^Tests: \d+,[^\n]*(?:Failures|Errors): [1-9]",
                 r"|^BUILD FAILED\b|\bBUILD FAILURE$|^Failed!\s+-\s+Failed:\s+[1-9]|\bExecuted \d+ tests?, with [1-9]\d* failures?\b|\b[1-9]\d* tests? failed out of \d+",
                 r"|^\*\* TEST FAILED \*\*|^\s+[1-9]\d* failed$|^Executed \d+ out of \d+ tests?: [^\n]*\b[1-9]\d* fails?\b",
-            ),
-        ),
+            ))
+        }),
         out,
     )
 }
@@ -1482,11 +1486,10 @@ pub fn looks_like_test_pass_output(out: &str) -> Option<bool> {
     if runner_failure_summary(out) {
         return Some(false);
     }
-    let pass_re = re_cached(
-        &TEST_PASS,
+    let pass_re = TEST_PASS.get_or_init(|| ascii(
         r"(?s)\bRan\s+\d+\s+tests?\s+in\b.*?\bOK\b|\btest result:\s*ok\.\s*\d+\s+passed|\b\d+\s+passed\b[^\n]{0,40}\bin\s+\d|\bALL\s+PASS\b|(?m:^\s*Tests:?\s+(?:\d+ (?:skipped|todo), |\d+ (?:skipped|todo) \| )*\d+ passed\b|^(?:#|ℹ) fail 0$|^\s*\d+ passing\b|^\s+\d+ passed(?: \([\d.]+m?s\))?$|^\d+ (?:examples?|tests?|runs), (?:\d+ assertions, )?0 failures\b|^OK \(\d+ tests?\b|^BUILD SUCCESSFUL\b|\bBUILD SUCCESS$|^Passed!\s+-\s+Failed:\s+0\b|\bExecuted \d+ tests?, with 0 failures\b|^100% tests passed\b|^\*\* TEST SUCCEEDED \*\*|^ok\s+\S+\s+(?:[\d.]+s|\(cached\))|^PASS$)|\b3/3\b[^\n]{0,40}\b(?:pass|ok)",
-    );
-    let weak_fail = re_cached(&WEAK_FAIL, r"\bAssertionError\b|\berror: could not compile\b|\b[1-9]\d*\s+(?:failed|errors?)\b");
+    ));
+    let weak_fail = WEAK_FAIL.get_or_init(|| ascii(r"\bAssertionError\b|\berror: could not compile\b|\b[1-9]\d*\s+(?:failed|errors?)\b"));
     if is(pass_re, out) {
         Some(true)
     } else if is(weak_fail, out) {
