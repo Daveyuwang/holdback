@@ -75,7 +75,7 @@ Images and PDFs pass through unchanged. In the Claude Code desktop app, holdback
 | Does it find private values? | On held-out developer output, it covered all 42 planted values and made 1 false replacement per 100 KB. |
 | Does it find credentials in source code? | Not all of them. On the public CredData sample, it fully covered 641 of 998, partly covered 65 and missed 292. |
 | How many saved values are wrong? | Too many. In a shortened held-out run on real sessions, 97 of 115 judged values that nobody planted were saved in error in proxy mode, and 15 of 24 in hook mode. |
-| What does it cost? | On an Apple M5, the proxy adds 8.4 ms to a request of 900 characters. The page shows a change within 0.3 seconds, and an idle minute takes 0.25 seconds of processor time. |
+| What does it cost? | On an Apple M5, the proxy adds 8.4 ms to a request of 900 characters. The page shows a change within 0.3 seconds, and an idle minute takes half a second of processor time. |
 
 [Benchmarks and how to repeat them](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Review report](docs/report-oversight.md)
 

@@ -8,9 +8,10 @@ use crate::oversight::git::{RepoContext, Row, boundary_kind};
 use crate::oversight::ledger::boundary_mentioned;
 use crate::oversight::open::{self, Item, Lane, Later, Log, Outcome, Sent, Standing, State, Text, Tree, What};
 use crate::oversight::steer;
-use crate::oversight::trace::{Marks, SessionTrace, Subagent};
+use crate::oversight::trace::{EditEvent, Marks, SessionTrace, Subagent};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -567,10 +568,11 @@ fn tree(trace: &SessionTrace, log: &Log, repo: &RepoContext, cfg: &OversightConf
     let known = changes.is_some() && started.is_some();
     let mut rows = changes.map(Arc::unwrap_or_clone).unwrap_or_default();
     let ended = trace.marks.ended.unwrap_or(u64::MAX);
+    let edits = LazyCell::new(|| edits_by_file(trace, repo));
     for rel in &log.files {
         // Once someone has committed the file after the session, the difference holds their work too.
         if (!known && !rows.contains_key(rel)) || later.commits.get(rel).is_some_and(|at| *at > ended.saturating_add(60)) {
-            rows.insert(rel.clone(), recorded(trace, repo, rel));
+            rows.insert(rel.clone(), recorded(edits.get(rel).map_or(&[], Vec::as_slice)));
         }
     }
     let (ran, measured) = coverage::lines_run(repo, cfg, report, &log.files);
@@ -586,10 +588,21 @@ fn tree(trace: &SessionTrace, log: &Log, repo: &RepoContext, cfg: &OversightConf
     (Tree { rows, known, coverage, locked }, measured)
 }
 
+fn edits_by_file<'a>(trace: &'a SessionTrace, repo: &RepoContext) -> HashMap<String, Vec<&'a EditEvent>> {
+    let mut rel_of: HashMap<&str, Option<String>> = HashMap::new();
+    let mut edits: HashMap<String, Vec<&EditEvent>> = HashMap::new();
+    for e in trace.turns.iter().flat_map(|t| &t.edits) {
+        if let Some(rel) = rel_of.entry(&e.path).or_insert_with(|| repo.repo_relative(&e.path)) {
+            edits.entry(rel.clone()).or_default().push(e);
+        }
+    }
+    edits
+}
+
 /// The changes of a file as the session itself recorded them, without line numbers.
-fn recorded(trace: &SessionTrace, repo: &RepoContext, rel: &str) -> Vec<Row> {
+fn recorded(edits: &[&EditEvent]) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
-    for e in trace.turns.iter().flat_map(|t| &t.edits).filter(|e| repo.repo_relative(&e.path).as_deref() == Some(rel)) {
+    for e in edits {
         if !rows.is_empty() {
             rows.push(Row { kind: '…', n: 0, text: String::new() });
         }
@@ -803,7 +816,7 @@ mod tests {
         std::fs::write(dir.join("src/total.rs"), code.replace("items.iter().sum()", "0 // rewritten by hand")).unwrap();
         git(&dir, START + 50_000, &["commit", "-qam", "By hand"]);
         let repo = RepoContext::discover(&dir);
-        let later = Later { commits: repo.commits_since(START + 40).iter().flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
+        let later = Later { commits: repo.commits().iter().filter(|c| c.at >= START + 40).flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
         let v = View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &later, vec![], START, START + 90_000);
         assert!(v.lines("src/total.rs", true)["lines"].as_array().unwrap().iter().any(|l| l[2].as_str().unwrap().contains("min(900)")));
         assert!(v.items.is_empty(), "{:?}", v.items);

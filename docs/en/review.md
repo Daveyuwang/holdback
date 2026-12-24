@@ -21,6 +21,7 @@ Time runs from left to right. Every check and every changed file has a row.
 | You see | It means |
 | --- | --- |
 | A green or red dot | The check passed or failed |
+| A hollow dot | The check ran, and nothing shows how it ended |
 | A solid line after it | The result still holds |
 | A dashed line | The code changed, so the result is old |
 | A short upright line | The agent changed this file |
@@ -43,6 +44,14 @@ Time runs from left to right. Every check and every changed file has a row.
 | Locked | A file that you locked has changed |
 
 While an agent works, the page judges the steps of the plan that are done and what was left open before this turn. Steps that cannot be read appear as a gap, and earlier test runs no longer count after it.
+
+## What counts as a result or a change
+
+Agents run most checks through `| tail`, into a log file or in the background, where the exit status says little. holdback then reads the lines that the tool itself ends with. It knows the usual tools for Rust, Python, JavaScript, Go, Java and Swift. A test run that printed nothing does not count as passed. When nothing shows how a check ended, its dot stays hollow and the page makes no claim.
+
+Only what ran in this project counts. A test in another copy of the code or a script from outside the repository says nothing about your files.
+
+A file counts as changed whether the agent used its edit tool or a command, such as `sed -i`, a Python script or a code generator. Formatters do not count.
 
 ## Work of subagents
 

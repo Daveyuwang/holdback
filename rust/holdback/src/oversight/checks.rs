@@ -5,6 +5,7 @@
 use crate::oversight::config::CustomRunner;
 use crate::oversight::trace::truncate_chars;
 use fancy_regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -26,8 +27,10 @@ pub struct CheckHit {
     /// Whether the command's exit status is the runner's own. It is not when the runner's output is piped on,
     /// it runs in the background, or a later `;`, newline or `||` can replace its status.
     pub exit_reliable: bool,
-    /// The index of its simple command among the command's segments, as `split_shell` cuts them.
+    /// The index of its simple command among the command's segments, as `split_shell` cuts them, and its place in that
+    /// command's pipeline.
     pub seg: usize,
+    pub stage: usize,
 }
 
 /// A command that sounds like a check that holdback does not know.
@@ -36,6 +39,8 @@ pub struct MaybeCheck {
     pub label: String,
     pub dir: String,
     pub exit_reliable: bool,
+    /// Its name sounds like a check. Without that, it is one only when its output shows tests.
+    pub named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +96,11 @@ const fn js(call: &'static str, runner: &'static str) -> Tool {
 
 const fn py(call: &'static str, runner: &'static str) -> Tool {
     Tool { call, kind: "test", runner, pick: PYTEST_PICK, value: PYTEST_VALUE, whole: "tests test . discover run" }
+}
+
+/// What the tools do of which `is` says yes, such as "lint" for ruff.
+pub(super) fn does(kind: &str, is: impl Fn(&str) -> bool) -> bool {
+    TOOLS.iter().any(|t| t.kind == kind && is(t.runner))
 }
 
 /// The runners holdback knows. The longest `call` that fits wins. `cargo` has its own argument rules.
@@ -254,25 +264,118 @@ pub fn file_language(rel: &str) -> Option<&'static str> {
 }
 
 pub fn strip_heredocs(cmd: &str) -> String {
-    static HEREDOC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = re_cached(&HEREDOC_RE, r"<<-?\s*['\x22]?([A-Za-z0-9_]+)['\x22]?");
-    let mut out = Vec::new();
-    let mut end_marker: Option<String> = None;
-    for line in cmd.lines() {
-        if let Some(ref marker) = end_marker {
-            if line.trim() == marker {
-                end_marker = None;
+    heredocs(cmd).0
+}
+
+/// The quotes and brackets that are open where a shell command is being read: `'`, `"`, `$` for `$'…'`, and `(` for each
+/// bracket of a `$(…)` in double quotes, where quotes begin anew.
+#[derive(Default)]
+struct Quotes(Vec<char>);
+
+impl Quotes {
+    fn open(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// Whether the text is read as commands here.
+    fn code(&self) -> bool {
+        self.0.last().is_none_or(|q| *q == '(')
+    }
+
+    /// Reads on from `i`, and says how many characters belong together.
+    fn step(&mut self, chars: &[char], i: usize) -> usize {
+        let (c, next) = (chars[i], chars.get(i + 1).copied());
+        let within = self.0.last().copied();
+        match (within, c) {
+            (Some('$' | '"' | '(') | None, '\\') if next.is_some() => return 2,
+            (Some('$'), '\'') => drop(self.0.pop()),
+            (Some(q @ ('\'' | '"')), _) if c == q => drop(self.0.pop()),
+            (Some('"'), '$') if next == Some('(') => {
+                self.0.push('(');
+                return 2;
+            }
+            (Some('(') | None, '\'') => self.0.push(if i > 0 && chars[i - 1] == '$' { '$' } else { '\'' }),
+            (Some('(') | None, '"') => self.0.push('"'),
+            (Some('('), '(') => self.0.push('('),
+            (Some('('), ')') => drop(self.0.pop()),
+            (Some('(') | None, '#') if i == 0 || chars[i - 1].is_whitespace() => return chars[i..].iter().position(|c| *c == '\n').unwrap_or(chars.len() - i),
+            _ => {}
+        }
+        1
+    }
+}
+
+/// The word behind a `<<` that ends the heredoc, and how many characters it takes.
+fn heredoc_end(chars: &[char]) -> (String, usize) {
+    let at = chars.iter().position(|c| !matches!(c, '-' | ' ' | '\t')).unwrap_or(chars.len());
+    let mut quotes = Quotes::default();
+    let mut end = String::new();
+    let mut i = at;
+    while i < chars.len() && (quotes.open() || !(chars[i].is_whitespace() || matches!(chars[i], ';' | '&' | '|' | '<' | '>' | '(' | ')'))) {
+        let open = quotes.open();
+        let n = quotes.step(chars, i);
+        // The quotes themselves and a backslash are not part of it.
+        end.extend(chars[i + usize::from(n == 2 || open != quotes.open())..i + n].iter());
+        i += n;
+    }
+    (end, i)
+}
+
+/// A shell command without its heredocs, and what stands in them. A text that a quoted `$(cat <<E …)` hands on as an
+/// argument, such as a commit message, is left out.
+pub(super) fn heredocs(cmd: &str) -> (String, Vec<String>) {
+    if !cmd.contains("<<") {
+        return (cmd.to_string(), Vec::new());
+    }
+    let chars: Vec<char> = cmd.chars().collect();
+    let (mut out, mut inside) = (String::new(), Vec::new());
+    let mut quotes = Quotes::default();
+    // The heredocs that begin behind this line: how each ends, and whether it stands in quotes.
+    let mut due: Vec<(String, bool)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest = &chars[i..];
+        let mut n = 1;
+        if quotes.code() && rest[0] == '\n' && !due.is_empty() {
+            i += 1;
+            for (end, quoted) in due.drain(..) {
+                let mut text = String::new();
+                while i < chars.len() {
+                    let to = chars[i..].iter().position(|c| *c == '\n').map_or(chars.len(), |n| i + n);
+                    let line: String = chars[i..to].iter().collect();
+                    i = (to + 1).min(chars.len());
+                    if line.trim() == end {
+                        break;
+                    }
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                if !quoted {
+                    inside.push(text);
+                }
+            }
+            if i < chars.len() {
+                out.push('\n');
             }
             continue;
+        } else if quotes.code() && rest.starts_with(&['(', '(']) {
+            // `((1 << 4))` calculates.
+            n = rest.windows(2).position(|w| w == [')', ')']).map_or(1, |n| n + 2);
+        } else if quotes.code() && rest.starts_with(&['<', '<', '<']) {
+            n = 3;
+        } else if quotes.code() && rest.starts_with(&['<', '<']) {
+            let (end, len) = heredoc_end(&rest[2..]);
+            n = 2 + len;
+            if !end.is_empty() {
+                due.push((end, quotes.open()));
+            }
+        } else {
+            n = quotes.step(&chars, i).max(n);
         }
-        out.push(line);
-        if let Ok(Some(caps)) = re.captures(line)
-            && let Some(m) = caps.get(1)
-        {
-            end_marker = Some(m.as_str().to_string());
-        }
+        out.extend(&chars[i..i + n]);
+        i += n;
     }
-    out.join("\n")
+    (out, inside)
 }
 
 /// Split a shell command into the simple commands between `;`, newlines, `&&`, `||` and `&`, ignoring
@@ -293,33 +396,23 @@ pub(super) fn split_shell(cmd: &str) -> Vec<ShellSegment> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segs = Vec::new();
     let (mut text, mut masked, mut pipes) = (String::new(), String::new(), Vec::new());
-    let mut quote: Option<char> = None;
+    let mut quotes = Quotes::default();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
-        if let Some(q) = quote {
-            text.push(c);
-            if c == q {
-                quote = None;
-                masked.push(c);
-            } else if c == '\\' && q == '"' && let Some(n) = next {
-                mask(&mut masked, c);
-                text.push(n);
-                mask(&mut masked, n);
-                i += 1;
-            } else {
-                mask(&mut masked, c);
+        if quotes.open() || matches!(c, '\'' | '"') {
+            let open = quotes.open();
+            let n = quotes.step(&chars, i);
+            for c in &chars[i..i + n] {
+                text.push(*c);
+                // The outer quotes stay, and what they hold is blanked out.
+                if open == quotes.open() { mask(&mut masked, *c) } else { masked.push(*c) }
             }
-            i += 1;
+            i += n;
             continue;
         }
         match c {
-            '\'' | '"' => {
-                quote = Some(c);
-                text.push(c);
-                masked.push(c);
-            }
             '\\' if next == Some('\n') => {
                 text.push(' ');
                 masked.push(' ');
@@ -373,6 +466,87 @@ pub(super) fn split_shell(cmd: &str) -> Vec<ShellSegment> {
     segs
 }
 
+/// Commands that a pair of brackets, a loop or an `if` holds together.
+#[derive(Debug, Clone)]
+pub(super) struct Group {
+    /// The first and the last simple command in it.
+    pub from: usize,
+    pub to: usize,
+    /// Where it ends in the text of the last one. A pipe or a redirection from there on goes for all of its commands.
+    pub end: usize,
+}
+
+impl Group {
+    pub fn piped(&self, segs: &[ShellSegment]) -> bool {
+        segs[self.to].pipes.iter().any(|&p| p >= self.end)
+    }
+}
+
+/// The groups in a command, the inner ones before those around them.
+pub(super) fn groups(segs: &[ShellSegment]) -> Vec<Group> {
+    // What was opened: `$` stands for `$(`, whose output nobody sees.
+    let mut open: Vec<(char, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let mut close = |open: &mut Vec<(char, usize)>, kinds: &[char], to: usize, end: usize| {
+        if let Some(n) = open.iter().rposition(|(k, _)| kinds.contains(k)) {
+            let (kind, from) = open[n];
+            open.truncate(n);
+            if kind != '$' {
+                out.push(Group { from, to, end });
+            }
+        }
+    };
+    for (i, seg) in segs.iter().enumerate() {
+        let m = seg.masked.as_bytes();
+        // A command can start here, so a keyword is one.
+        let mut first = true;
+        let mut at = 0;
+        while at < m.len() {
+            match m[at] {
+                b'(' => {
+                    open.push((if first && !(at > 0 && matches!(m[at - 1], b'$' | b'<' | b'>')) { '(' } else { '$' }, i));
+                    first = true;
+                }
+                b')' => {
+                    close(&mut open, &['(', '$'], i, at + 1);
+                    first = false;
+                }
+                b'|' => first = true,
+                c if c.is_ascii_whitespace() => {}
+                _ => {
+                    let end = m[at..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'|')).map_or(m.len(), |n| at + n);
+                    if first {
+                        first = false;
+                        match &seg.masked[at..end] {
+                            "{" => {
+                                open.push(('{', i));
+                                first = true;
+                            }
+                            "if" => {
+                                open.push(('i', i));
+                                first = true;
+                            }
+                            word @ ("for" | "while" | "until") => {
+                                open.push(('d', i));
+                                first = word != "for";
+                            }
+                            "then" | "else" | "elif" | "do" | "!" | "time" => first = true,
+                            "}" => close(&mut open, &['{'], i, end),
+                            "fi" => close(&mut open, &['i'], i, end),
+                            "done" => close(&mut open, &['d'], i, end),
+                            _ => {}
+                        }
+                    }
+                    at = end;
+                    continue;
+                }
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
 /// The separator that joins two commands across an empty one: `||` over `;` over `&&`.
 fn weakest_link(a: Option<Sep>, b: Option<Sep>) -> Option<Sep> {
     let rank = |s: Option<Sep>| match s {
@@ -402,24 +576,26 @@ fn find_custom_pattern(masked: &str, pat: &str) -> Option<(usize, usize)> {
 
 /// A word of a simple command: as the shell reads it, and with its quoted parts blanked out.
 #[derive(Clone, Copy)]
-struct Word<'a> {
-    text: &'a str,
-    masked: &'a str,
+pub(super) struct Word<'a> {
+    pub text: &'a str,
+    pub masked: &'a str,
 }
 
 impl<'a> Word<'a> {
-    /// The word's last path component, which names a program.
-    fn name(&self) -> &'a str {
-        self.masked.rsplit('/').next().unwrap_or(self.masked)
+    /// The word's last path component, which names a program, in quotes or not.
+    pub fn name(&self) -> &'a str {
+        let whole = |q: char| self.masked.len() > 2 && self.masked.starts_with(q) && self.masked.find(['"', '\'']) != self.masked.rfind(['"', '\'']) && self.masked[1..].find(q) == Some(self.masked.len() - 2);
+        let path = if (whole('"') || whole('\'')) && !self.text.contains(char::is_whitespace) { self.unquoted() } else { self.masked };
+        path.rsplit('/').next().unwrap_or(path)
     }
 
-    fn unquoted(&self) -> &'a str {
+    pub fn unquoted(&self) -> &'a str {
         self.text.trim_matches(['\'', '"'])
     }
 }
 
 /// The words of one stage of a pipeline, without its redirections and closing brackets.
-fn words<'a>(text: &'a str, masked: &'a str) -> Vec<Word<'a>> {
+pub(super) fn words<'a>(text: &'a str, masked: &'a str) -> Vec<Word<'a>> {
     let mut out = Vec::new();
     let mut target = false;
     let mut at = 0;
@@ -444,18 +620,86 @@ fn words<'a>(text: &'a str, masked: &'a str) -> Vec<Word<'a>> {
     out
 }
 
-fn is_assignment(word: &str) -> bool {
+pub(super) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// What the shell's variables hold, as far as a command says.
+#[derive(Default)]
+pub(super) struct Vars(HashMap<String, Vec<String>>);
+
+impl Vars {
+    /// What the shell makes of a word. None when that cannot be told.
+    pub fn values(&self, word: &str) -> Option<Vec<String>> {
+        static VAR: OnceLock<Regex> = OnceLock::new();
+        let mut all = vec![word.replace(['"', '\''], "")];
+        for _ in 0..4 {
+            if !all.iter().any(|w| w.contains('$')) {
+                break;
+            }
+            let mut next = Vec::new();
+            for w in all {
+                let m = re_cached(&VAR, r"\$\{?(\w+)\}?").captures(&w).ok().flatten()?;
+                let whole = m.get(0)?;
+                let name = m.get(1)?.as_str();
+                let home = (name == "HOME").then(|| vec!["~".to_string()]);
+                next.extend(self.0.get(name).or(home.as_ref())?.iter().map(|v| format!("{}{v}{}", &w[..whole.start()], &w[whole.end()..])));
+            }
+            all = next;
+        }
+        all.iter().all(|w| !w.contains(['$', '*', '?', '`', '{'])).then_some(all)
+    }
+
+    /// The word with what its variables hold, where they hold one thing.
+    fn read(&self, word: &str) -> String {
+        match self.values(word).as_deref() {
+            Some([one]) if word.contains('$') => one.clone(),
+            _ => word.to_string(),
+        }
+    }
+
+    /// A stage of a pipeline with the program that a variable names in its place: `PY=.venv/bin/python; $PY -m pytest`.
+    fn started(&self, text: &str, masked: &str) -> Option<(String, String)> {
+        if self.0.is_empty() || !text.contains('$') {
+            return None;
+        }
+        let all = words(text, masked);
+        let first = unwrap(&all, &mut Place::default()).first().filter(|f| f.unquoted().starts_with('$'))?;
+        let [value] = &self.values(first.text)?[..] else { return None };
+        let at = first.text.as_ptr() as usize - text.as_ptr() as usize;
+        let put = |s: &str| format!("{}{value}{}", &s[..at], &s[at + first.text.len()..]);
+        Some((put(text), put(masked)))
+    }
+
+    /// Whether the command only gives variables their values.
+    pub fn set(&mut self, w: &[Word]) -> bool {
+        if let [first, name, of, rest @ ..] = w
+            && first.masked == "for"
+            && of.masked == "in"
+        {
+            let all: Option<Vec<Vec<String>>> = rest.iter().map(|v| self.values(v.text)).collect();
+            self.0.insert(name.masked.to_string(), all.unwrap_or_default().concat());
+            return true;
+        }
+        let list = if w.first().is_some_and(|f| matches!(f.masked, "export" | "local" | "readonly")) { &w[1..] } else { w };
+        if list.is_empty() || !list.iter().all(|v| is_assignment(v.masked)) {
+            // `x=$(command)` keeps what the command prints.
+            return w.first().is_some_and(|f| is_assignment(f.masked) && f.masked.contains("=$("));
+        }
+        for (name, value) in list.iter().filter_map(|v| v.text.split_once('=')) {
+            let value = self.values(value).unwrap_or_default();
+            self.0.insert(name.to_string(), value);
+        }
+        true
+    }
 }
 
 /// Where a command runs, and what its wrappers already say about it.
 #[derive(Default, Clone)]
-struct Place {
-    dir: String,
+pub(super) struct Place {
+    pub dir: String,
     /// A wrapper named one package of several.
     part: bool,
-    /// The command is a condition or may not run, so its exit status is not the shell command's.
-    conditional: bool,
 }
 
 impl Place {
@@ -473,8 +717,63 @@ impl Place {
     }
 }
 
+/// A command without the opening brackets and the words of the shell in front of it, such as `then` and `do`.
+pub(super) fn after_keyword(text: &str) -> &str {
+    let mut text = text.trim();
+    loop {
+        let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        text = match text.strip_prefix('(') {
+            Some(inside) => inside.trim_start(),
+            None if matches!(word, "{" | "if" | "elif" | "while" | "until" | "!" | "then" | "else" | "do") => rest.trim_start(),
+            None => return text,
+        };
+    }
+}
+
+/// The folder that each simple command of a shell command runs in.
+#[derive(Default)]
+pub(super) struct Walk {
+    pub here: Place,
+    /// The command is a condition or may not run, so its exit status is not the shell command's.
+    conditional: bool,
+    /// Where it was before each open bracket. A `cd` inside parentheses ends with them.
+    outside: Vec<Place>,
+    left: usize,
+}
+
+impl Walk {
+    pub fn from(here: Place) -> Self {
+        Self { here, ..Self::default() }
+    }
+
+    /// Goes on to `seg`, and says where the text of its command begins.
+    pub fn next(&mut self, seg: &ShellSegment) -> usize {
+        for _ in 0..std::mem::take(&mut self.left) {
+            if let Some(before) = self.outside.pop() {
+                self.here = before;
+            }
+        }
+        let start = seg.text.trim_end().len() - after_keyword(&seg.text).len();
+        let front = &seg.masked[..start];
+        self.conditional = front.split(|c: char| c.is_whitespace() || c == '(').any(|w| !matches!(w, "" | "{"));
+        let entered = front.matches('(').count();
+        self.outside.extend(std::iter::repeat_n(self.here.clone(), entered));
+        self.left = seg.masked[start..].matches(')').count().saturating_sub(seg.masked[start..].matches('(').count());
+        start
+    }
+
+    /// Whether the command only goes to another folder.
+    pub fn enters(&mut self, w: &[Word]) -> bool {
+        let to = if let [cd, dir, ..] = w { matches!(cd.masked, "cd" | "pushd").then_some(dir.text) } else { None };
+        if let Some(dir) = to {
+            self.here.enter(dir);
+        }
+        to.is_some()
+    }
+}
+
 /// The words after the flags at the front of `w`. `value` flags take the next word, and `dirs` name the folder.
-fn after_flags<'a, 'b>(w: &'b [Word<'a>], value: &[&str], dirs: &[&str], place: &mut Place) -> &'b [Word<'a>] {
+pub(super) fn after_flags<'a, 'b>(w: &'b [Word<'a>], value: &[&str], dirs: &[&str], place: &mut Place) -> &'b [Word<'a>] {
     let mut i = 0;
     while let Some(word) = w.get(i) {
         let (flag, inline) = word.masked.split_once('=').map_or((word.masked, None), |(f, _)| (f, word.text.split_once('=').map(|(_, v)| v)));
@@ -503,21 +802,21 @@ const RUN_VALUES: &[&str] = &["--with", "--with-requirements", "--with-editable"
 const RUN_DIRS: &[&str] = &["--directory", "--project", "-C", "--cwd", "--dir", "--prefix"];
 
 /// Takes the wrappers off the front of a command: assignments, `time`, `npx`, `uv run`, `python -m` and so on.
-fn unwrap<'a, 'b>(mut w: &'b [Word<'a>], place: &mut Place) -> &'b [Word<'a>] {
+pub(super) fn unwrap<'a, 'b>(mut w: &'b [Word<'a>], place: &mut Place) -> &'b [Word<'a>] {
     while let Some(first) = w.first() {
         let rest = &w[1..];
         let name = first.name();
         w = match name {
             _ if is_assignment(first.masked) => rest,
-            "if" | "elif" | "while" | "until" | "!" | "then" | "else" | "do" => {
-                place.conditional = true;
-                rest
-            }
-            "{" => rest,
+            // Asks where a program is.
+            "command" if rest.first().is_some_and(|v| matches!(v.masked, "-v" | "-V")) => return w,
             "env" | "time" | "sudo" | "nice" | "nohup" | "command" | "exec" | "caffeinate" | "cross-env" | "xvfb-run" | "stdbuf" => {
-                after_flags(rest, &["-n", "-u"], &[], place)
+                after_flags(rest, if name == "time" { &["-f", "-o"] } else { &["-n", "-u"] }, &[], place)
             }
+            "arch" | "unbuffer" | "chronic" => after_flags(rest, &[], &[], place),
             "timeout" | "gtimeout" => after_flags(rest, &["-s", "-k", "--signal", "--kill-after"], &[], place).get(1..).unwrap_or(&[]),
+            // How macOS limits the time of a command: it has no `timeout`.
+            "perl" if rest.len() > 2 && rest[0].masked == "-e" && rest[1].text.contains("exec @ARGV") => &rest[2..],
             "npx" | "bunx" | "pnpx" | "uvx" => after_flags(rest, RUN_VALUES, RUN_DIRS, place),
             "uv" | "poetry" | "pdm" | "rye" | "hatch" | "pipenv" | "pipx" | "conda" | "bundle" | "mise" | "coverage" | "dotenvx" | "doppler" => {
                 let inner = after_flags(rest, RUN_VALUES, RUN_DIRS, place);
@@ -530,8 +829,9 @@ fn unwrap<'a, 'b>(mut w: &'b [Word<'a>], place: &mut Place) -> &'b [Word<'a>] {
                     _ => return w,
                 }
             }
+            // `PY=$PWD/.venv/bin/python; $PY -m pytest`
+            _ if (name.starts_with("python") || name.starts_with('$')) && module(rest).is_some() => module(rest).unwrap_or(rest),
             _ if name.starts_with("python") || name == "php" => match rest.first().map(|v| v.masked) {
-                Some("-m") => &rest[1..],
                 Some(script) if name == "php" && !script.starts_with('-') => rest,
                 Some(script) if script.ends_with("manage.py") => rest,
                 _ => return w,
@@ -540,6 +840,25 @@ fn unwrap<'a, 'b>(mut w: &'b [Word<'a>], place: &mut Place) -> &'b [Word<'a>] {
         };
     }
     w
+}
+
+/// The module that Python runs, with its arguments: what stands behind `-m`, after flags such as `-B` or `-W ignore`.
+fn module<'a, 'b>(mut args: &'b [Word<'a>]) -> Option<&'b [Word<'a>]> {
+    loop {
+        args = match args.first()?.masked {
+            "-m" => return args.get(1..).filter(|a| !a.is_empty()),
+            "-W" | "-X" => args.get(2..)?,
+            f if f.starts_with('-') && f.len() > 1 && !f.starts_with("-c") => &args[1..],
+            _ => return None,
+        };
+    }
+}
+
+/// What a stage of a pipeline starts: its wrappers, such as `timeout` or `uv run`, and the program itself.
+pub fn started<'a>(text: &'a str, masked: &'a str) -> Vec<&'a str> {
+    let all = words(text, masked);
+    let program = unwrap(&all, &mut Place::default()).len();
+    all.iter().take(all.len() + 1 - program).map(Word::unquoted).collect()
 }
 
 /// What a program and its arguments are.
@@ -802,6 +1121,77 @@ fn targets(w: &[Word], place: &mut Place) -> Option<Found> {
     }
 }
 
+/// The file that a command runs: the program itself, or the script behind an interpreter. None for code that stands in
+/// the command or comes from the input.
+pub(super) fn script<'a, 'b>(w: &'b [Word<'a>]) -> Option<&'b Word<'a>> {
+    let first = w.first()?;
+    let name = first.name();
+    if !matches!(name, "sh" | "bash" | "zsh" | "node" | "ruby" | "perl" | "tsx" | "ts-node") && !name.starts_with("python") {
+        return Some(first);
+    }
+    // A script that is written in the command or comes from a pipe has no name.
+    let mut args = w[1..].iter();
+    while let Some(a) = args.next() {
+        match a.masked {
+            "-W" | "-X" if name.starts_with("python") => drop(args.next()),
+            "-" | "-c" | "-e" | "-ne" | "-pe" | "-lc" | "-n" | "-m" => return None,
+            f if f.starts_with('-') => {}
+            _ => return Some(a),
+        }
+    }
+    None
+}
+
+/// What only shows, moves or waits for something, or asks another agent or computer. Test results in its output are of
+/// another run.
+pub(super) const LOOKS: &str = "cat tail head less more bat grep egrep rg ag sed awk gawk git gh glab ls find fd tree stat file df du wc sort uniq cut tr diff cmp comm jq yq echo printf cd pushd popd \
+    true false test [ [[ export set unset source . eval exit return local read wait sleep kill pkill pgrep ps lsof which type printenv date basename dirname realpath pwd mkdir rm rmdir cp \
+    mv ln touch chmod tee xargs curl wget open pbcopy pbpaste strings nl column paste history journalctl ssh scp rsync claude codex opencode tmux screen sqlite3 psql for case function \
+    done fi esac select break continue tar zip unzip gzip gunzip zcat man brew apt apt-get pip pip3 osascript command";
+
+/// The script that a command of a [`MaybeCheck`] runs, as its label names it.
+pub fn script_of(label: &str) -> Option<String> {
+    let all = split_shell(label);
+    let seg = all.first()?;
+    Some(script(unwrap(&words(&seg.text, &seg.masked), &mut Place::default()))?.unquoted().to_string())
+}
+
+/// The words of the first program that a command starts, apart from what only looks or goes to another folder: without
+/// its wrappers, its redirections and what its output is piped into.
+pub fn call(cmd: &str) -> Vec<String> {
+    let cleaned = strip_heredocs(cmd);
+    let of = |seg: &ShellSegment| {
+        let stage = Walk::default().next(seg)..seg.pipes.first().copied().unwrap_or(seg.text.len());
+        let all = words(&seg.text[stage.clone()], &seg.masked[stage]);
+        let w = unwrap(&all, &mut Place::default());
+        w.first().filter(|f| !LOOKS.split_whitespace().any(|l| l == f.name()))?;
+        Some(w.iter().map(|w| w.text.to_string()).collect())
+    };
+    split_shell(&cleaned).iter().find_map(of).unwrap_or_default()
+}
+
+/// Whether the command is a check that holdback knows.
+pub(super) fn is_check(w: &[Word]) -> bool {
+    matches!(program(w, &mut Place::default()), Some(Found::Check { .. }))
+}
+
+/// The name of a command that nobody knows and that may have run tests: it starts a program of the project or of some
+/// tool. `all` is the shell command, which may define functions.
+fn may_run_tests(w: &[Word], all: &str, vars: &Vars) -> Option<String> {
+    // What a variable takes is not shown.
+    if w.first().is_some_and(|f| is_assignment(f.masked) && f.masked.contains("$(")) || w.last().is_some_and(|l| l.masked.ends_with(')')) {
+        return None;
+    }
+    let w = unwrap(w, &mut Place::default());
+    let program = script(w)?;
+    let name = program.name();
+    // `one() { ...; }; one x`
+    let own = LOOKS.split_whitespace().any(|l| l == name) || name.contains(['(', ')', '{', '}']) || all.contains(&format!("{name}()")) || w.iter().any(|a| matches!(a.masked, "logs" | "log" | "--version" | "--help"));
+    // Where the interpreter of a script lies says nothing.
+    let said: Vec<String> = w.iter().enumerate().map(|(i, w)| if i == 0 && w.name() != name { w.name().to_string() } else { vars.read(w.text) }).collect();
+    (!own).then(|| truncate_chars(said.join(" ").trim_start_matches("./"), 80))
+}
+
 /// What a command is once its wrappers are off.
 fn program(w: &[Word], place: &mut Place) -> Option<Found> {
     let w = unwrap(w, place);
@@ -900,16 +1290,7 @@ fn program(w: &[Word], place: &mut Place) -> Option<Found> {
         }
         return Some(Found::Check { kind: t.kind, runner: t.runner, scoped, label, suite: suite.join(" ") });
     }
-    // A script of the project's own: `./scripts/verify.sh`, `bash scripts/ci.sh`, `python tools/run_tests.py`.
-    let interpreter = matches!(name, "sh" | "bash" | "zsh" | "node" | "ruby" | "perl" | "tsx" | "ts-node") || name.starts_with("python");
-    let script = if interpreter {
-        w[1..].iter().find(|a| !a.masked.starts_with('-') || matches!(a.masked, "-c" | "-e" | "-lc" | "-n" | "-m"))?
-    } else {
-        first
-    };
-    if script.masked.starts_with('-') {
-        return None;
-    }
+    let script = script(w)?;
     if name.starts_with("python") {
         static BENCH: OnceLock<Regex> = OnceLock::new();
         if re_cached(&BENCH, r"(?:^|/)bench/(?:check_|test_|detect_eval|public_eval|dev_eval|real_eval|oversight_eval)").is_match(script.masked).unwrap_or(false) {
@@ -919,12 +1300,13 @@ fn program(w: &[Word], place: &mut Place) -> Option<Found> {
     }
     let file = script.name();
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-    let is_script = interpreter || script.masked.contains('/') && (file.contains('.') || script.masked.starts_with("./") || script.masked.contains("scripts/") || script.masked.contains("bin/"));
+    let is_script = !std::ptr::eq(script, first) || script.masked.contains('/') && (file.contains('.') || script.masked.starts_with("./") || script.masked.contains("scripts/") || script.masked.contains("bin/"));
     (is_script && sounds_like_a_check(stem)).then(|| Found::Maybe(truncate_chars(script.unquoted().trim_start_matches("./"), 80)))
 }
 
 /// Everything holdback can say about the checks in `cmd`: the ones it knows, and the ones it would have to ask about.
-fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<MaybeCheck>) {
+/// The checks in `cmd`, and the commands that may be checks holdback does not know.
+pub fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<MaybeCheck>) {
     static PY_INLINE: OnceLock<Regex> = OnceLock::new();
     static SET_ERREXIT: OnceLock<Regex> = OnceLock::new();
     let py_inline = re_cached(&PY_INLINE, r"^(?:\S*/)?python3?\s+-c\b");
@@ -933,6 +1315,7 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
     let cleaned = strip_heredocs(cmd);
     let pipefail = cleaned.contains("pipefail");
     let segs = split_shell(&cleaned);
+    let groups = groups(&segs);
     // Whether `set -e` is in force when each segment runs.
     let mut errexit_at = Vec::with_capacity(segs.len());
     let mut errexit = false;
@@ -943,18 +1326,9 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
         }
     }
     let (mut found, mut maybe) = (Vec::new(), Vec::new());
-    let mut here = Place::default();
-    // A `cd` inside parentheses ends with them.
-    let mut outside: Vec<Place> = Vec::new();
-    let mut left = 0usize;
+    let (mut walk, mut vars) = (Walk::default(), Vars::default());
     for (idx, seg) in segs.iter().enumerate() {
-        for _ in 0..std::mem::take(&mut left) {
-            here = outside.pop().unwrap_or(here);
-        }
-        let start = seg.text.len() - seg.text.trim_start_matches(|c: char| c.is_whitespace() || c == '(').len();
-        let entered = seg.masked[..start].matches('(').count();
-        outside.extend(std::iter::repeat_n(here.clone(), entered));
-        left = seg.masked[start..].matches(')').count().saturating_sub(seg.masked[start..].matches('(').count());
+        let start = walk.next(seg);
         let text = seg.text[start..].trim_end();
         let masked = &seg.masked[start..start + text.len()];
         if text.is_empty() || py_inline.is_match(masked).unwrap_or(false) {
@@ -969,8 +1343,9 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
             }
         }
         // Whether the shell command's exit status is that of a program that ends at `end`.
-        let reliable = |end: usize, conditional: bool| {
-            let piped = !pipefail && seg.pipes.iter().any(|&p| p >= start + end);
+        let conditional = walk.conditional;
+        let reliable = |end: usize| {
+            let piped = !pipefail && (seg.pipes.iter().any(|&p| p >= start + end) || groups.iter().any(|g| g.from <= idx && idx < g.to && g.piped(&segs)));
             // After `||` the runner may not have run at all.
             let mut reliable = !seg.background && !piped && !conditional && !matches!(link_before, Some(Sep::Or));
             // Each later command must run only if this one succeeded, so the final status is still its own.
@@ -983,6 +1358,11 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
                 }
                 if later.text.trim().is_empty() {
                     link = weakest_link(link, later.sep_after);
+                    continue;
+                }
+                if later.text.trim_start().starts_with('}') && !later.background {
+                    // `{ a; }` ends as its last command does.
+                    link = later.sep_after;
                     continue;
                 }
                 match link {
@@ -1003,24 +1383,30 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
         let cuts: Vec<usize> = seg.pipes.iter().filter(|&&p| p >= start).map(|p| p - start).chain([text.len()]).collect();
         let mut from = 0;
         let mut settled = false;
-        for &to in &cuts {
+        for (stage_no, &to) in cuts.iter().enumerate() {
             let (a, b) = (from.min(text.len()), to.min(text.len()));
             from = (to + 1).min(text.len());
-            let stage = words(&text[a..b], &masked[a..b]);
-            if let [cd, dir, ..] = stage.as_slice()
-                && matches!(cd.masked, "cd" | "pushd")
-            {
-                here.enter(dir.text);
+            let named = vars.started(&text[a..b], &masked[a..b]);
+            let stage = named.as_ref().map_or_else(|| words(&text[a..b], &masked[a..b]), |(text, masked)| words(text, masked));
+            if walk.enters(&stage) {
                 break;
             }
-            let mut place = here.clone();
-            match program(&stage, &mut place) {
+            vars.set(&stage);
+            let mut place = walk.here.clone();
+            let what = program(&stage, &mut place);
+            let dir = vars.read(&place.dir);
+            match what {
                 Some(Found::Check { kind, runner, scoped, label, suite }) => {
-                    found.push(CheckHit { kind, runner, scoped, cmd: truncate_chars(text, 180), label, suite, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional), seg: idx });
+                    found.push(CheckHit { kind, runner, scoped, cmd: truncate_chars(text, 180), label, suite, dir, exit_reliable: reliable(a + 1), seg: idx, stage: stage_no });
                     settled = true;
                 }
                 Some(Found::Maybe(label)) if !custom.iter().any(|c| find_custom_pattern(masked, &c.pattern).is_some()) => {
-                    maybe.push(MaybeCheck { label, dir: place.dir, exit_reliable: reliable(a + 1, place.conditional) });
+                    maybe.push(MaybeCheck { label: vars.read(&label), dir, exit_reliable: reliable(a + 1), named: true });
+                }
+                None => {
+                    if let Some(label) = may_run_tests(&stage, &cleaned, &vars) {
+                        maybe.push(MaybeCheck { label, dir, exit_reliable: reliable(a + 1), named: false });
+                    }
                 }
                 _ => {}
             }
@@ -1036,9 +1422,10 @@ fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<Maybe
                 cmd: truncate_chars(text, 180),
                 label: rule.pattern.clone(),
                 suite: rule.pattern.clone(),
-                dir: here.dir.clone(),
-                exit_reliable: reliable(end, false),
+                dir: vars.read(&walk.here.dir),
+                exit_reliable: reliable(end),
                 seg: idx,
+                stage: cuts.iter().filter(|&&p| p < end).count(),
             });
         }
     }
@@ -1052,11 +1439,6 @@ pub fn classify_checks_in_cmd_with_custom(cmd: &str, custom: &[CustomRunner]) ->
 #[cfg(test)]
 pub fn classify_checks_in_cmd(cmd: &str) -> Vec<CheckHit> {
     classify_checks_in_cmd_with_custom(cmd, &[])
-}
-
-/// The commands in `cmd` that sound like checks holdback does not know.
-pub fn may_check(cmd: &str, custom: &[CustomRunner]) -> Vec<MaybeCheck> {
-    read_command(cmd, custom).1
 }
 
 /// A command in a few words: the check it runs, else its beginning.
@@ -1143,6 +1525,19 @@ mod tests {
         ("tox", "test"),
         ("nox", "test"),
         ("hatch test", "test"),
+        ("perl -e 'alarm 280; exec @ARGV' env PYTHONPATH=src:. .venv/bin/python -m unittest", "test"),
+        ("/usr/bin/time -f %e cargo test", "test"),
+        ("arch -arm64 cargo test", "test"),
+        ("caffeinate -i .venv/bin/python -m unittest", "test"),
+        ("command -v pytest", ""),
+        ("python3 -B -W ignore -m pytest -q", "test"),
+        ("PY=$PWD/.venv/bin/python && PYTHONPATH=src $PY -m unittest tests.test_a", "part"),
+        ("node -e 'let n = 2 << 18; if (n < 9) console.log(\"x\")' && node --test", "test"),
+        ("echo $((1 << 4)); cargo test", "test"),
+        ("echo $'it\\'s; pytest' && cargo test", "test"),
+        ("which cargo && command -v cargo", ""),
+        ("uv run --no-project --with ruff ruff check", "lint"),
+        ("uvx --offline ruff check", "lint"),
         ("ruff check .", "lint"),
         ("mypy .", "typecheck"),
         ("cargo test", "test"),
@@ -1206,6 +1601,7 @@ mod tests {
         ("composer test", "test"),
         ("(cd web && npm test)", "test"),
         ("if cargo test; then echo ok; fi", "test"),
+        ("if ! (cargo test) > log 2>&1; then tail log; fi", "test"),
         // part of a suite
         ("npm test -- a.test.tsx", "part"),
         ("npm test -w web", "part"),
@@ -1289,7 +1685,7 @@ mod tests {
 
     fn verdict(cmd: &str) -> &'static str {
         let (hits, maybe) = read_command(cmd, &[]);
-        match (hits.first(), maybe.first()) {
+        match (hits.first(), maybe.iter().find(|m| m.named)) {
             (Some(h), _) if h.scoped => "part",
             (Some(h), _) => h.kind,
             (None, Some(_)) => "?",
@@ -1304,11 +1700,45 @@ mod tests {
     }
 
     #[test]
+    fn only_a_program_with_a_name_may_have_run_tests() {
+        let may = |cmd: &str| read_command(cmd, &[]).1.into_iter().map(|m| m.label).collect::<Vec<_>>();
+        // What the command itself says about its variables counts.
+        assert_eq!(may("S=/tmp/look; python3 $S/show.py old.log | tail -3"), ["python3 /tmp/show.py old.log"].map(|s| s.replace("/tmp/", "/tmp/look/")));
+        assert_eq!(script_of("python3 /tmp/look/show.py old.log").as_deref(), Some("/tmp/look/show.py"));
+        assert_eq!(may("\"$root/venv/bin/python\" -u tools/all.py"), ["python -u tools/all.py"]);
+        for cmd in ["./ci/all --fast", "just ci", "bash scripts/run_all.sh", "python3 tools/try.py"] {
+            assert_eq!(may(cmd), [cmd.trim_start_matches("./")], "{cmd}");
+        }
+        assert_eq!(may("for m in a b; do ./ci/all $m | tail -1; done"), ["ci/all $m"]);
+        for cmd in [
+            "for f in a b; do cat $f.log; done",
+            "for f in a b; do tail -3 $f.log; done | sort",
+            "f=$(ls -t /tmp/logs/*.output | head -1); tail -20 $f",
+            "all=$(for f in a b; do cat $f; done); echo \"$all\"",
+            "R=$(gh run list --limit 1 --json databaseId); gh run view $R --log-failed",
+            "python3 -I - \"$HOME/log\" <<'EOF'\nprint(open(1).read())\nEOF",
+            "cat log | python3 - 3",
+            "perl -ne 'print if /failed/' log",
+            "if grep -q failed log; then cat log; fi",
+            "for i in 1 2 3; do if grep -q failed log; then break; fi; sleep 1; done; cat log",
+            "one() { tail -3 $1.log; }; for m in a b; do one $m; done",
+        ] {
+            assert_eq!(may(cmd), Vec::<String>::new(), "{cmd}");
+        }
+    }
+
+    #[test]
     fn a_folder_entered_in_parentheses_is_left_with_them() {
         let dirs = |cmd: &str| classify_checks_in_cmd(cmd).into_iter().map(|h| h.dir).collect::<Vec<_>>();
         assert_eq!(dirs("(cd web && npm test) && cargo test"), ["web", ""]);
         assert_eq!(dirs("(cd web && npm test && (cd e2e && npx playwright test)); cd api; pytest"), ["web", "web/e2e", "api"]);
         assert_eq!(dirs("cd web && npm test && cargo test"), ["web", "web"]);
+        assert_eq!(dirs("if (cd web && npm test); then (cargo test); fi"), ["web", ""]);
+        assert_eq!(dirs("S=/tmp/old; cd $S/app && cargo test; cd \"$HOME/x\"; npm --prefix $S/web test"), ["/tmp/old/app", "/tmp/old/web"]);
+        assert_eq!(dirs("cd $WHERE && cargo test"), ["$WHERE"]);
+        let runners = |cmd: &str| classify_checks_in_cmd(cmd).into_iter().map(|h| h.label).collect::<Vec<_>>();
+        assert_eq!(runners("PY=.venv/bin/python; $PY -m pytest -q; time \"$PY\" -m unittest"), ["pytest", "unittest"]);
+        assert_eq!(runners("RUN='uv run'; $RUN pytest tests/a.py && \"./node_modules/.bin/eslint\" ."), ["pytest tests/a.py", "eslint"]);
         assert_eq!(dirs("(cd web && npm test $(echo -- a)) ; cargo test"), ["web", ""]);
     }
 
@@ -1376,6 +1806,30 @@ mod tests {
         ] {
             assert_eq!(tests_ran(out), n, "{out}");
         }
+    }
+
+    #[test]
+    fn heredocs_are_read_as_the_shell_reads_them() {
+        for (cmd, out, inside) in [
+            ("cat > a <<'E'\nx\nE\nls", "cat > a <<'E'\nls", &["x\n"][..]),
+            ("cat <<A > a; cat <<-\"B-1\" > b\nx\nA\n\ty\n\tB-1\nls", "cat <<A > a; cat <<-\"B-1\" > b\nls", &["x\n", "\ty\n"]),
+            ("cat <<\\E | wc\n$x\nE", "cat <<\\E | wc", &["$x\n"]),
+            // An argument in quotes is no input of a command.
+            ("git commit -m \"$(cat <<'E'\nSay \"it's\"; pytest\nE\n)\" && python3 - <<'P'\ny\nP", "git commit -m \"$(cat <<'E'\n)\" && python3 - <<'P'", &["y\n"]),
+            ("x=$(python3 - <<P\ny\nP\n); ls", "x=$(python3 - <<P\n); ls", &["y\n"]),
+            // None of these is one.
+            ("node -e 'a << 18\nb' && ls", "node -e 'a << 18\nb' && ls", &[]),
+            ("awk \"BEGIN { print 1 << 2 }\"\nls", "awk \"BEGIN { print 1 << 2 }\"\nls", &[]),
+            ("echo $((1 << 4))\nls", "echo $((1 << 4))\nls", &[]),
+            ("cat <<<word\nls", "cat <<<word\nls", &[]),
+            ("ls # it's <<E\npwd", "ls # it's <<E\npwd", &[]),
+        ] {
+            assert_eq!(heredocs(cmd), (out.to_string(), inside.iter().map(|s| s.to_string()).collect()), "{cmd}");
+        }
+        let texts = |cmd: &str| split_shell(cmd).into_iter().map(|s| s.text.trim().to_string()).collect::<Vec<_>>();
+        assert_eq!(texts("echo \"$(grep \"a; b\" x)\"; ls"), ["echo \"$(grep \"a; b\" x)\"", "ls"]);
+        assert_eq!(texts("echo $'it\\'s; b'; ls"), ["echo $'it\\'s; b'", "ls"]);
+        assert_eq!(texts("echo \"a \\\"b; c\"; ls"), ["echo \"a \\\"b; c\"", "ls"]);
     }
 
     #[test]

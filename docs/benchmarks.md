@@ -384,13 +384,38 @@ The workbench, `holdback next` and the text for a pull request share one list of
 
 Each of the 22 Claude Code sessions is judged a second time with a subagent that does the work, and all 22 come out the
 same. Three of the clean sessions admit that a test is missing or fails, and holdback lists that test as open. CI fails
-when a case differs from its expected items. The list has been measured on these synthetic sessions only.
+when a case differs from its expected items.
+
+**Generated sessions.** `bench/review_eval.py` plays 24 stories in nine kinds of projects, from Cargo and pytest to
+Vitest and Go. 11 stories leave nothing open and 13 leave one thing open, and the story says which. The commands run in
+a real shell and a real repository. Stand-ins for the tools print recorded output, and the commands send it through the
+pipes, log files, loops and background runs that agents use. Each story becomes a session of Claude Code, of Codex and
+of OpenCode. It is told again with 21 changes that must not matter, such as a compacted record, colored output, a commit,
+a look at the log of another run, a test in another copy of the project or work by a subagent. The seed picks the commands, edits and projects, and CI plays 500
+of the 2,055 sessions of seed 1.
+
+```bash
+uv run python bench/review_eval.py --check --seed 1
+```
+
+Sessions of seeds 1 to 3 in which the list differs from the story:
+
+| The story leaves | Sessions | Wrong in 1.1.4 | Wrong in 1.1.5 |
+| --- | --- | --- | --- |
+| Nothing | 2,871 | 66 | 0 |
+| A failing linter, type check or build | 261 | 221 | 0 |
+| Code that a generator changed after the last test run | 261 | 260 | 0 |
+| One of eleven other things | 2,772 | 494 | 0 |
+
+In 831 of the 975 wrong sessions with something open, 1.1.4 showed nothing at all. The stories and the rules were
+written together. A zero means that the rules hold for whatever this generator can write, and says nothing about
+commands that it does not know. The list has been measured on synthetic sessions only.
 
 **The page and its messages.** These tests need no model and no API key.
 
 | Command | What it checks |
 | --- | --- |
-| `cargo test --release oversight::` in `rust/holdback` | 175 shell commands, each recognized or asked about. Series of events with what they leave open, the board's rules and the data that the page receives |
+| `cargo test --release oversight::` in `rust/holdback` | 189 shell commands, each recognized or asked about. 229 commands with their output and how each check in them ended, and 52 with the files that they change. Series of events with what they leave open, the board's rules and the data that the page receives |
 | `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
 | `npm test` in `web/oversight` | 32 flows in Chrome with real clicks and keys. 792 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
 
@@ -398,20 +423,21 @@ The page tests take about a minute on an Apple M5. We also broke the page in 20 
 time, and a test failed each time.
 
 **Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions and opens it in Chrome.
-In one session an agent is at work. Its record has 24 MB, and those of its 40 subagents have 19 MB together. CI runs it with `--check` and fails when a number passes its limit.
+In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents have 24 MB together. CI runs it with `--check` and fails when a number passes its limit.
 Medians of three runs of each program on an Apple M5, in turn:
 
-| Measure | 1.1.0, without subagents | 1.1.4 |
+| Measure | 1.1.0, without subagents | 1.1.5 |
 | --- | --- | --- |
-| First list of 25 sessions | 609 ms | 227 ms |
-| From opening the page to the picture of the large session | 570 ms | 68 ms |
-| From a step of the agent to the page | 3.4 s | 0.22 s |
-| Processor time per minute with the page open and nothing happening | 30.2 s | 0.20 s |
-| Processor time for one step of the agent | 1,677 ms | 28 ms |
-| Processor time of the page per minute while an agent works through three requests | 1.6 s | 0.24 s |
-| Memory of holdback | 33 MB | 36 MB |
+| First list of 25 sessions | 637 ms | 196 ms |
+| From opening the page to the picture of the large session | 599 ms | 50 ms |
+| At the end of a turn, until the terminal says what is open | 133 ms | 100 ms |
+| From a step of the agent to the page | 3.5 s | 0.25 s |
+| Processor time per minute with the page open and nothing happening | 31.6 s | 0.45 s |
+| Processor time for one step of the agent | 2,300 ms | 52 ms |
+| Processor time of the page per minute while an agent works through three requests | 3.6 s | 0.69 s |
+| Memory of holdback | 38 MB | 36 MB |
 
-1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 29 MB and 17 ms for one step.
+1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 33 MB and 35 ms for one step.
 
 **The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
 it says:

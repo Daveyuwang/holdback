@@ -6,7 +6,7 @@ use crate::oversight::git::{
     RepoContext, SemanticUnit, boundary_kind, cluster_semantic_units, extract_symbols_from_lines,
     is_code_rel, is_logic_rel,
 };
-use crate::oversight::trace::{CheckEvent, EditEvent, Evidence, SessionTrace, truncate_chars};
+use crate::oversight::trace::{CheckEvent, EditEvent, Evidence, MAYBE_WRITTEN, SessionTrace, truncate_chars};
 use fancy_regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -261,62 +261,16 @@ fn count_masked_sightings() -> usize {
         .unwrap_or(0)
 }
 
-/// Normalize a check command for resolution matching: drop pipes/redirections, leading KEY=VAL env
-/// assignments, executable directory prefixes, and display-only verbosity flags.
+/// The words of a check that say what it checks, without the folder of its program and the flags that only change what
+/// it prints.
 fn normalize_check_tokens(cmd: &str) -> Vec<String> {
-    let mut base = String::new();
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            base.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            base.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '|' || ch == '>' {
-            break;
-        }
-        if (ch == '1' || ch == '2') && chars.get(i + 1) == Some(&'>') {
-            break;
-        }
-        base.push(ch);
-        i += 1;
+    let mut words = checks::call(cmd);
+    if let Some(program) = words.first_mut() {
+        let name = program.rsplit('/').next().unwrap_or(program);
+        *program = if name.starts_with("python") { "python".to_string() } else { name.to_string() };
     }
-
-    let mut out = Vec::new();
-    let mut saw_cmd = false;
-    for raw in base.split_whitespace() {
-        let tok = raw.trim_matches(|c| c == '(' || c == ')');
-        if tok.is_empty() {
-            continue;
-        }
-        if !saw_cmd && tok.contains('=') && !tok.starts_with('-') {
-            continue;
-        }
-        if !saw_cmd {
-            saw_cmd = true;
-            let bin = tok.rsplit('/').next().unwrap_or(tok);
-            let norm_bin = if bin.starts_with("python") { "python" } else { bin };
-            out.push(norm_bin.to_string());
-            continue;
-        }
-        if matches!(tok, "-v" | "-q" | "--verbose" | "--quiet" | "--nocapture") {
-            continue;
-        }
-        out.push(tok.to_string());
-    }
-    out
+    words.retain(|w| !matches!(w.as_str(), "-v" | "-q" | "--verbose" | "--quiet" | "--nocapture"));
+    words
 }
 
 /// Whether `pass_toks` runs a superset of the test targets in `fail_toks` for the same runner. `any_part`: the runner
@@ -384,7 +338,9 @@ pub fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     if !(pass.step > fail.step && pass.kind == fail.kind && pass.runner == fail.runner) {
         return false;
     }
-    if !pass.scoped && !suite_is_command {
+    // `npm --prefix web run build` and `cd web && npm run build` are one check.
+    let same = !pass.suite.is_empty() && pass.suite == fail.suite && pass.dir == fail.dir;
+    if !pass.scoped && (!suite_is_command || same) {
         return true;
     }
     let norm_pass = normalize_check_tokens(&pass.cmd);
@@ -425,7 +381,7 @@ pub fn build_report_with_options(
 
     for t in &trace.turns {
         let mut code_edits: Vec<(String, &EditEvent)> = Vec::new();
-        for e in &t.edits {
+        for e in t.edits.iter().filter(|e| e.source != MAYBE_WRITTEN) {
             if let Some(rel) = repo.repo_relative(&e.path)
                 && is_code_rel(&rel)
             {
@@ -985,6 +941,11 @@ mod tests {
         let custom_fail = check(1, "custom", "make e2e", false, true);
         assert!(!resolves(&check(2, "custom", "make test", false, false), &custom_fail));
         assert!(resolves(&check(2, "custom", "make e2e", false, false), &custom_fail));
+        let script_fail = check(1, "script", "if make lint > /tmp/lint.log 2>&1", false, true);
+        for cmd in ["make lint", "timeout 300 make lint 2>&1 | tail -40", "(CI=1 make lint)"] {
+            assert!(resolves(&check(2, "script", cmd, false, false), &script_fail), "{cmd}");
+        }
+        assert!(!resolves(&check(2, "script", "make lint-docs", false, false), &script_fail));
         // Pipe/redirection/verbosity differences on the same test target still resolve it.
         let piped_fail = check(1, "unittest", ".venv/bin/python -m unittest tests.test_core -v 2>&1 | tail -40", true, true);
         assert!(resolves(&check(2, "unittest", ".venv/bin/python -m unittest tests.test_core 2>&1 | tail -15", true, false), &piped_fail));

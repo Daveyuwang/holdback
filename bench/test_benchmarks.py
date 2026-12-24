@@ -1,12 +1,17 @@
 """Offline checks for the scores used in the public and session benchmarks."""
 import io
+import json
+import shutil
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import contributions
 import detect_eval
 import oversight_eval
 import public_eval
+import review_eval
 from families import Task
 
 
@@ -79,3 +84,25 @@ class BenchmarkChecks(unittest.TestCase):
                 row["evidence"] = "incomplete"
                 self.assertIn(row["case_id"], check(rows, layouts))
                 row["evidence"] = "complete"
+
+    def test_every_story_reaches_every_client_with_every_twist(self):
+        told = {(c[0], c[3].name, c[4]) for c in review_eval.cases(1, 1)}
+        left_out = {("claude", None), ("codex", "by a subagent"), ("opencode", "by a subagent"), ("opencode", "a slow run")}
+        for story in {**review_eval.CLEAN, **review_eval.LEFT}:
+            for client in ("claude", "codex", "opencode"):
+                for twist in ["", *review_eval.TWISTS]:
+                    self.assertEqual((story, client, twist) in told, (client, twist) not in left_out, (story, client, twist))
+        self.assertEqual([c[5] for c in review_eval.cases(1, 1)], [c[5] for c in review_eval.cases(1, 1)])
+        self.assertNotEqual([c[5] for c in review_eval.cases(1, 1)], [c[5] for c in review_eval.cases(2, 1)])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("perl"), "plays real commands")
+    def test_the_stories_tell_a_program_that_judges_from_one_that_does_not(self):
+        every = {c[0]: c for c in review_eval.cases(1, 1) if not c[4]}
+        with tempfile.TemporaryDirectory() as tmp:
+            for left in ([], [{"kind": "fail", "name": "everything"}]):
+                program = Path(tmp) / f"says{len(left)}"
+                program.write_text(f"#!/bin/sh\necho '{json.dumps({'open': left})}'\n")
+                program.chmod(0o755)
+                with self.subTest(left=left):
+                    right = {r["story"] for r in review_eval.play(list(every.values()), program, 4) if r["right"]}
+                    self.assertEqual(right, set() if left else set(review_eval.CLEAN))

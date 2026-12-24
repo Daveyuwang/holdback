@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.5
+
+holdback now knows how far more checks ended, and it notices what a command changed.
+
+- **Results behind a pipe count.** Agents run most checks through `| tail`, into a log file or in the background, where
+  the exit status says little. holdback now reads the lines that the tool itself ends with, for the usual tools of Rust,
+  Python, JavaScript, Go, Java and Swift. Until now a linter, type check or build that failed there often went unnoticed.
+- **No guesses.** A test run that printed nothing does not count as passed. When nothing shows how a check ended, its
+  dot stays hollow and the page makes no claim.
+- **What a command changes counts.** Code that `sed -i`, a Python script or a code generator changed needs its tests
+  again, as if the agent had used its edit tool. Formatters do not count.
+- **One check, however it is written.** `npm run lint` and `npx eslint .` settle each other when the script runs nothing
+  else. A test run in another copy of the project says nothing about this one.
+- **Measured on generated sessions.** A new benchmark plays 24 stories with a known outcome in a real shell and writes
+  them as sessions of three clients. 1.1.4 judged 1,041 of 6,165 such sessions wrongly, this version none.
+  [Conditions and limits](docs/benchmarks.md#session-review)
+- **Still fast, in any language.** At the end of a turn the terminal says what is open after 0.1 seconds, in a session
+  of 29 MB with long outputs in Chinese. `holdback next` reads only the sessions that matter for the answer.
+- **Fix.** A commit during a long turn of OpenCode counted as someone else's, and what was open in the committed files
+  left the list.
+- **Fix.** A run of Codex that takes several calls is read once, with all of its output.
+
 ## 1.1.4
 
 The work of Claude Code's subagents now counts as part of the session.

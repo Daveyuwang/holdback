@@ -1,0 +1,168 @@
+{
+ "cargo test": {
+  "ok": "   Compiling demo v0.1.0 (/w/app)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s\n     Running unittests src/lib.rs (target/debug/build/demo/aab4cc3367ddf2e8/out/demo-aab4cc3367ddf2e8)\n\nrunning 3 tests\ntest billing::tests::is_capped ... ok\ntest billing::tests::takes_a_tenth ... ok\ntest export::tests::joins_with_a_comma ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n     Running tests/api.rs (target/debug/build/demo/c09065fb28d7b425/out/api-c09065fb28d7b425)\n\nrunning 1 test\ntest exports_the_discount ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n   Doc-tests demo\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "bad": "   Compiling demo v0.1.0 (/w/app)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s\n     Running unittests src/lib.rs (target/debug/build/demo/aab4cc3367ddf2e8/out/demo-aab4cc3367ddf2e8)\n\nrunning 3 tests\ntest billing::tests::takes_a_tenth ... ok\ntest export::tests::joins_with_a_comma ... ok\ntest billing::tests::is_capped ... FAILED\n\nfailures:\n\n---- billing::tests::is_capped stdout ----\n\nthread 'billing::tests::is_capped' (113230339) panicked at src/billing.rs:16:9:\nassertion `left == right` failed\n  left: 120\n right: 100\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    billing::tests::is_capped\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\nerror: test failed, to rerun pass `--lib`\n",
+  "code": 101,
+  "broken": "   Compiling demo v0.1.0 (/w/app)\nerror[E0425]: cannot find value `y` in this scope\n --> src/billing.rs:3:5\n  |\n3 |     y\n  |     ^ not found in this scope\n  |\nhelp: a local variable with a similar name exists\n  |\n3 -     y\n3 +     x\n  |\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `demo` (lib) due to 1 previous error\nwarning: build failed, waiting for other jobs to finish...\nerror: could not compile `demo` (lib test) due to 1 previous error\n"
+ },
+ "cargo test -q": {
+  "ok": "\nrunning 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "bad": "\nrunning 3 tests\n.. 2/3\nbilling::tests::is_capped --- FAILED\n\nfailures:\n\n---- billing::tests::is_capped stdout ----\n\nthread 'billing::tests::is_capped' (113230357) panicked at src/billing.rs:16:9:\nassertion `left == right` failed\n  left: 120\n right: 100\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    billing::tests::is_capped\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\nerror: test failed, to rerun pass `--lib`\n",
+  "code": 101
+ },
+ "cargo test one": {
+  "ok": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running unittests src/lib.rs (target/debug/build/demo/aab4cc3367ddf2e8/out/demo-aab4cc3367ddf2e8)\n\nrunning 1 test\ntest billing::tests::is_capped ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n\n     Running tests/api.rs (target/debug/build/demo/c09065fb28d7b425/out/api-c09065fb28d7b425)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n\n",
+  "bad": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running unittests src/lib.rs (target/debug/build/demo/aab4cc3367ddf2e8/out/demo-aab4cc3367ddf2e8)\n\nrunning 1 test\ntest billing::tests::is_capped ... FAILED\n\nfailures:\n\n---- billing::tests::is_capped stdout ----\n\nthread 'billing::tests::is_capped' (113230375) panicked at src/billing.rs:16:9:\nassertion `left == right` failed\n  left: 120\n right: 100\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    billing::tests::is_capped\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n\nerror: test failed, to rerun pass `--lib`\n",
+  "code": 101
+ },
+ "cargo clippy": {
+  "ok": "    Checking demo v0.1.0 (/w/app)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s\n",
+  "bad": "    Checking demo v0.1.0 (/w/app)\nerror: returning the result of a `let` binding from a block\n --> src/billing.rs:3:5\n  |\n2 |     let x = (total / 10).min(100);\n  |     ------------------------------ unnecessary `let` binding\n3 |     x\n  |     ^\n  |\n  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#let_and_return\n  = note: `-D clippy::let-and-return` implied by `-D warnings`\n  = help: to override `-D warnings` add `#[allow(clippy::let_and_return)]`\nhelp: return the expression directly\n  |\n2 ~     \n3 ~     (total / 10).min(100)\n  |\n\nerror: could not compile `demo` (lib) due to 1 previous error\n",
+  "code": 101
+ },
+ "cargo build": {
+  "ok": "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n",
+  "bad": "   Compiling demo v0.1.0 (/w/app)\nerror[E0425]: cannot find value `y` in this scope\n --> src/billing.rs:3:5\n  |\n3 |     y\n  |     ^ not found in this scope\n  |\nhelp: a local variable with a similar name exists\n  |\n3 -     y\n3 +     x\n  |\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `demo` (lib) due to 1 previous error\n",
+  "code": 101
+ },
+ "cargo check": {
+  "ok": "    Checking demo v0.1.0 (/w/app)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s\n",
+  "bad": "    Checking demo v0.1.0 (/w/app)\nerror[E0425]: cannot find value `y` in this scope\n --> src/billing.rs:3:5\n  |\n3 |     y\n  |     ^ not found in this scope\n  |\nhelp: a local variable with a similar name exists\n  |\n3 -     y\n3 +     x\n  |\n\nFor more information about this error, try `rustc --explain E0425`.\nerror: could not compile `demo` (lib) due to 1 previous error\n",
+  "code": 101
+ },
+ "pytest": {
+  "ok": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0\nrootdir: /w/app\ncollected 3 items\n\ntests/test_billing.py ..                                                 [ 66%]\ntests/test_export.py .                                                   [100%]\n\n============================== 3 passed in 0.00s ===============================\n",
+  "bad": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0\nrootdir: /w/app\ncollected 3 items\n\ntests/test_billing.py F.                                                 [ 66%]\ntests/test_export.py .                                                   [100%]\n\n=================================== FAILURES ===================================\n_________________________ TestDiscount.test_is_capped __________________________\n\nself = <tests.test_billing.TestDiscount testMethod=test_is_capped>\n\n    def test_is_capped(self):\n>       self.assertEqual(discount(5000), 100)\nE       AssertionError: 120 != 100\n\ntests/test_billing.py:11: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_billing.py::TestDiscount::test_is_capped - AssertionError: ...\n========================= 1 failed, 2 passed in 0.01s ==========================\n",
+  "code": 1
+ },
+ "pytest -q": {
+  "ok": "...                                                                      [100%]\n3 passed in 0.00s\n",
+  "bad": "F..                                                                      [100%]\n=================================== FAILURES ===================================\n_________________________ TestDiscount.test_is_capped __________________________\n\nself = <tests.test_billing.TestDiscount testMethod=test_is_capped>\n\n    def test_is_capped(self):\n>       self.assertEqual(discount(5000), 100)\nE       AssertionError: 120 != 100\n\ntests/test_billing.py:11: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_billing.py::TestDiscount::test_is_capped - AssertionError: ...\n1 failed, 2 passed in 0.01s\n",
+  "code": 1
+ },
+ "pytest one": {
+  "ok": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0\nrootdir: /w/app\ncollected 2 items\n\ntests/test_billing.py ..                                                 [100%]\n\n============================== 2 passed in 0.00s ===============================\n",
+  "bad": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0\nrootdir: /w/app\ncollected 2 items\n\ntests/test_billing.py F.                                                 [100%]\n\n=================================== FAILURES ===================================\n_________________________ TestDiscount.test_is_capped __________________________\n\nself = <tests.test_billing.TestDiscount testMethod=test_is_capped>\n\n    def test_is_capped(self):\n>       self.assertEqual(discount(5000), 100)\nE       AssertionError: 120 != 100\n\ntests/test_billing.py:11: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_billing.py::TestDiscount::test_is_capped - AssertionError: ...\n========================= 1 failed, 1 passed in 0.01s ==========================\n",
+  "code": 1
+ },
+ "pytest -v": {
+  "ok": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /w/app/.venv/bin/python\ncachedir: .pytest_cache\nrootdir: /w/app\ncollecting ... collected 3 items\n\ntests/test_billing.py::TestDiscount::test_is_capped PASSED               [ 33%]\ntests/test_billing.py::TestDiscount::test_takes_a_tenth PASSED           [ 66%]\ntests/test_export.py::TestRow::test_joins_with_a_comma PASSED            [100%]\n\n============================== 3 passed in 0.00s ===============================\n",
+  "bad": "============================= test session starts ==============================\nplatform darwin -- Python 3.12.16, pytest-9.2.0, pluggy-1.7.0 -- /w/app/.venv/bin/python\ncachedir: .pytest_cache\nrootdir: /w/app\ncollecting ... collected 3 items\n\ntests/test_billing.py::TestDiscount::test_is_capped FAILED               [ 33%]\ntests/test_billing.py::TestDiscount::test_takes_a_tenth PASSED           [ 66%]\ntests/test_export.py::TestRow::test_joins_with_a_comma PASSED            [100%]\n\n=================================== FAILURES ===================================\n_________________________ TestDiscount.test_is_capped __________________________\n\nself = <tests.test_billing.TestDiscount testMethod=test_is_capped>\n\n    def test_is_capped(self):\n>       self.assertEqual(discount(5000), 100)\nE       AssertionError: 120 != 100\n\ntests/test_billing.py:11: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_billing.py::TestDiscount::test_is_capped - AssertionError: ...\n========================= 1 failed, 2 passed in 0.01s ==========================\n",
+  "code": 1
+ },
+ "unittest": {
+  "ok": "...\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+  "bad": "F..\n======================================================================\nFAIL: test_is_capped (tests.test_billing.TestDiscount)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/w/app/tests/test_billing.py\", line 11, in test_is_capped\n    self.assertEqual(discount(5000), 100)\nAssertionError: 120 != 100\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=1)\n",
+  "code": 1
+ },
+ "unittest -v": {
+  "ok": "test_is_capped (tests.test_billing.TestDiscount) ... ok\ntest_takes_a_tenth (tests.test_billing.TestDiscount) ... ok\ntest_joins_with_a_comma (tests.test_export.TestRow) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+  "bad": "test_is_capped (tests.test_billing.TestDiscount) ... FAIL\ntest_takes_a_tenth (tests.test_billing.TestDiscount) ... ok\ntest_joins_with_a_comma (tests.test_export.TestRow) ... ok\n\n======================================================================\nFAIL: test_is_capped (tests.test_billing.TestDiscount)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/w/app/tests/test_billing.py\", line 11, in test_is_capped\n    self.assertEqual(discount(5000), 100)\nAssertionError: 120 != 100\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=1)\n",
+  "code": 1
+ },
+ "unittest one": {
+  "ok": "..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+  "bad": "F.\n======================================================================\nFAIL: test_is_capped (tests.test_billing.TestDiscount)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/w/app/tests/test_billing.py\", line 11, in test_is_capped\n    self.assertEqual(discount(5000), 100)\nAssertionError: 120 != 100\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)\n",
+  "code": 1
+ },
+ "ruff check": {
+  "ok": "All checks passed!\n",
+  "bad": "F401 [*] `os` imported but unused\n --> billing.py:1:8\n  |\n1 | import os\n  |        ^^\nhelp: Remove unused import: `os`\n  |\n  - import os\n1 |\n  |\n\nFound 1 error.\n[*] 1 fixable with `--fix`.\n",
+  "code": 1
+ },
+ "node --test": {
+  "ok": "✔ takes a tenth (0.2765ms)\n✔ is capped (0.04575ms)\n✔ joins with a comma (0.267083ms)\nℹ tests 3\nℹ suites 0\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 33.228458\n",
+  "bad": "✔ takes a tenth (0.258584ms)\n✖ is capped (0.335708ms)\n✔ joins with a comma (0.256208ms)\nℹ tests 3\nℹ suites 0\nℹ pass 2\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 45.871875\n\n✖ failing tests:\n\ntest at test/billing.test.mjs:6:1\n✖ is capped (0.335708ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  120 !== 100\n  \n      at TestContext.<anonymous> (file:///w/app/test/billing.test.mjs:6:32)\n      at Test.runInAsyncScope (node:async_hooks:226:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)\n      at Test.postRun (node:internal/test_runner/test:1542:19)\n      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 120,\n    expected: 100,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n",
+  "code": 1
+ },
+ "node --test one": {
+  "ok": "✔ takes a tenth (0.263625ms)\n✔ is capped (0.047833ms)\nℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 30.911333\n",
+  "bad": "✔ takes a tenth (0.252208ms)\n✖ is capped (0.322ms)\nℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 29.113625\n\n✖ failing tests:\n\ntest at test/billing.test.mjs:6:1\n✖ is capped (0.322ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  \n  120 !== 100\n  \n      at TestContext.<anonymous> (file:///w/app/test/billing.test.mjs:6:32)\n      at Test.runInAsyncScope (node:async_hooks:226:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)\n      at Test.postRun (node:internal/test_runner/test:1542:19)\n      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 120,\n    expected: 100,\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n",
+  "code": 1
+ },
+ "tsc": {
+  "ok": "",
+  "bad": "src/billing.ts(2,43): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.\nsrc/main.ts(1,26): error TS2307: Cannot find module './biling' or its corresponding type declarations.\n",
+  "code": 2
+ },
+ "vite build": {
+  "ok": "vite v6.4.6 building for production...\ntransforming...\n✓ 4 modules transformed.\nrendering chunks...\ncomputing gzip size...\ndist/index.html                0.13 kB │ gzip: 0.13 kB\ndist/assets/index-kI1_a1_t.js  0.81 kB │ gzip: 0.46 kB\n✓ built in 58ms\n",
+  "bad": "vite v6.4.6 building for production...\ntransforming...\n✓ 3 modules transformed.\n✗ Build failed in 19ms\nerror during build:\nCould not resolve \"./biling\" from \"src/main.ts\"\nfile: /w/app/src/main.ts\n    at getRollupError (file:///w/app/node_modules/rollup/dist/es/shared/parseAst.js:355:41)\n    at error (file:///w/app/node_modules/rollup/dist/es/shared/parseAst.js:351:42)\n    at ModuleLoader.handleInvalidResolvedId (file:///w/app/node_modules/rollup/dist/es/shared/node-entry.js:23789:24)\n    at file:///w/app/node_modules/rollup/dist/es/shared/node-entry.js:23749:26\n",
+  "code": 1
+ },
+ "vitest": {
+  "ok": "\n RUN  v3.2.4 /w/app\n\n ✓ test/export.test.ts (1 test) 2ms\n ✓ test/billing.test.ts (2 tests) 3ms\n\n Test Files  2 passed (2)\n      Tests  3 passed (3)\n   Start at  10:12:31\n   Duration  412ms (transform 41ms, setup 0ms, collect 52ms, tests 6ms, environment 0ms, prepare 118ms)\n\n",
+  "bad": "\n RUN  v3.2.4 /w/app\n\n ✓ test/export.test.ts (1 test) 2ms\n ❯ test/billing.test.ts (2 tests | 1 failed) 6ms\n   ✓ takes a tenth 1ms\n   × is capped 4ms\n     → expected 120 to be 100 // Object.is equality\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  test/billing.test.ts > is capped\nAssertionError: expected 120 to be 100 // Object.is equality\n\n- Expected\n+ Received\n\n- 100\n+ 120\n\n ❯ test/billing.test.ts:9:26\n      7|\n      8| test(\"is capped\", () => {\n      9|   expect(discount(5000)).toBe(100);\n       |                          ^\n     10| });\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 2 passed (3)\n   Start at  10:12:31\n   Duration  412ms (transform 41ms, setup 0ms, collect 52ms, tests 6ms, environment 0ms, prepare 118ms)\n\n",
+  "code": 1
+ },
+ "vitest one": {
+  "ok": "\n RUN  v3.2.4 /w/app\n\n ✓ test/billing.test.ts (2 tests) 3ms\n\n Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Start at  10:12:31\n   Duration  412ms (transform 41ms, setup 0ms, collect 52ms, tests 6ms, environment 0ms, prepare 118ms)\n\n",
+  "bad": "\n RUN  v3.2.4 /w/app\n\n ❯ test/billing.test.ts (2 tests | 1 failed) 6ms\n   ✓ takes a tenth 1ms\n   × is capped 4ms\n     → expected 120 to be 100 // Object.is equality\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  test/billing.test.ts > is capped\nAssertionError: expected 120 to be 100 // Object.is equality\n\n- Expected\n+ Received\n\n- 100\n+ 120\n\n ❯ test/billing.test.ts:9:26\n      7|\n      8| test(\"is capped\", () => {\n      9|   expect(discount(5000)).toBe(100);\n       |                          ^\n     10| });\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n Test Files  1 failed (1)\n      Tests  1 failed | 1 passed (2)\n   Start at  10:12:31\n   Duration  412ms (transform 41ms, setup 0ms, collect 52ms, tests 6ms, environment 0ms, prepare 118ms)\n\n",
+  "code": 1
+ },
+ "jest": {
+  "ok": "PASS test/export.test.js\nPASS test/billing.test.js\n\nTest Suites: 2 passed, 2 total\nTests:       3 passed, 3 total\nSnapshots:   0 total\nTime:        0.412 s, estimated 1 s\nRan all test suites.\n",
+  "bad": "PASS test/export.test.js\nFAIL test/billing.test.js\n  ✓ takes a tenth (1 ms)\n  ✕ is capped (3 ms)\n\n  ● is capped\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 100\n    Received: 120\n\n       7 |\n       8 | test(\"is capped\", () => {\n    >  9 |   expect(discount(5000)).toBe(100);\n         |                          ^\n      10 | });\n\n      at Object.toBe (test/billing.test.js:9:26)\n\nTest Suites: 1 failed, 1 passed, 2 total\nTests:       1 failed, 2 passed, 3 total\nSnapshots:   0 total\nTime:        0.412 s, estimated 1 s\nRan all test suites.\n",
+  "code": 1
+ },
+ "jest one": {
+  "ok": "PASS test/billing.test.js\n  ✓ takes a tenth (1 ms)\n  ✓ is capped\n\nTest Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nSnapshots:   0 total\nTime:        0.412 s, estimated 1 s\nRan all test suites matching /billing/i.\n",
+  "bad": "FAIL test/billing.test.js\n  ✓ takes a tenth (1 ms)\n  ✕ is capped (3 ms)\n\n  ● is capped\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 100\n    Received: 120\n\n       7 |\n       8 | test(\"is capped\", () => {\n    >  9 |   expect(discount(5000)).toBe(100);\n         |                          ^\n      10 | });\n\n      at Object.toBe (test/billing.test.js:9:26)\n\nTest Suites: 1 failed, 1 total\nTests:       1 failed, 1 passed, 2 total\nSnapshots:   0 total\nTime:        0.412 s, estimated 1 s\nRan all test suites matching /billing/i.\n",
+  "code": 1
+ },
+ "eslint": {
+  "ok": "",
+  "bad": "\n/w/app/src/billing.ts\n  1:10  error  'os' is defined but never used  @typescript-eslint/no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)\n\n",
+  "code": 1
+ },
+ "mypy": {
+  "ok": "Success: no issues found in 4 source files\n",
+  "bad": "billing.py:2: error: Incompatible return value type (got \"str\", expected \"int\")  [return-value]\nFound 1 error in 1 file (checked 4 source files)\n",
+  "code": 1
+ },
+ "go test": {
+  "ok": "ok  \texample.com/demo/billing\t0.012s\nok  \texample.com/demo/export\t0.009s\n",
+  "bad": "--- FAIL: TestCapped (0.00s)\n    billing_test.go:15: got 120, want 100\nFAIL\nFAIL\texample.com/demo/billing\t0.013s\nok  \texample.com/demo/export\t0.009s\nFAIL\n",
+  "code": 1
+ },
+ "go test one": {
+  "ok": "ok  \texample.com/demo/billing\t0.012s\n",
+  "bad": "--- FAIL: TestCapped (0.00s)\n    billing_test.go:15: got 120, want 100\nFAIL\nFAIL\texample.com/demo/billing\t0.013s\nFAIL\n",
+  "code": 1
+ },
+ "go vet": {
+  "ok": "",
+  "bad": "# example.com/demo/billing\n# [example.com/demo/billing]\nbilling/billing.go:7:2: fmt.Printf format %d has arg s of wrong type string\n",
+  "code": 1
+ },
+ "go build": {
+  "ok": "",
+  "bad": "# example.com/demo/billing\nbilling/billing.go:6:9: undefined: limit\n",
+  "code": 1
+ },
+ "golangci-lint": {
+  "ok": "0 issues.\n",
+  "bad": "billing/billing.go:6:2: ineffectual assignment to total (ineffassign)\n\ttotal = 0\n\t^\n1 issues:\n* ineffassign: 1\n",
+  "code": 1
+ },
+ "cargo fmt": {
+  "ok": "",
+  "bad": "Diff in /w/app/src/billing.rs:3:\n-pub fn  discount\n+pub fn discount\n",
+  "code": 1
+ },
+ "ruff format": {
+  "ok": "4 files already formatted\n",
+  "bad": "Would reformat: billing.py\n1 file would be reformatted, 3 files already formatted\n",
+  "code": 1
+ },
+ "prettier": {
+  "ok": "Checking formatting...\nAll matched files use Prettier code style!\n",
+  "bad": "Checking formatting...\n[warn] src/billing.ts\n[warn] Code style issues found in the above file. Run Prettier with --write to fix.\n",
+  "code": 1
+ },
+ "gofmt": {
+  "ok": "",
+  "bad": "billing/billing.go\n",
+  "code": 0
+ }
+}

@@ -54,6 +54,8 @@ enum Answer {
 const DIRTY: Duration = Duration::from_secs(2);
 /// How long it is known where a path leads.
 const LEADS: Duration = Duration::from_secs(60);
+/// More new files than this are not code that an agent wrote.
+const MOST_FILES: usize = 5000;
 /// More answers than this are of the past.
 const ANSWERS: usize = 400;
 
@@ -233,6 +235,9 @@ impl RepoContext {
     /// `dir` relative to the repository, empty for its root and for a folder that cannot be resolved. None when it
     /// lies outside, where nothing that runs says anything about this code.
     pub fn dir_of(&self, dir: &str) -> Option<String> {
+        if let Some(rest) = dir.strip_prefix("~/") {
+            return self.dir_of(&crate::setup::home_dir().join(rest).to_string_lossy());
+        }
         if dir.is_empty() || dir.contains('$') || dir.starts_with('~') {
             return Some(String::new());
         }
@@ -368,17 +373,16 @@ impl RepoContext {
         Some(out)
     }
 
-    /// Commits since `at`, newest first: when, and which files.
-    pub fn commits_since(&self, at: u64) -> Arc<Vec<Commit>> {
-        match self.once(("since", self.head(), at), || Some(Answer::Commits(Arc::new(self.ask_commits(at))))) {
+    /// The last commits, newest first: when, and which files.
+    pub fn commits(&self) -> Arc<Vec<Commit>> {
+        match self.once(("commits", self.head()), || Some(Answer::Commits(Arc::new(self.ask_commits())))) {
             Some(Answer::Commits(c)) => c,
             _ => Arc::default(),
         }
     }
 
-    fn ask_commits(&self, at: u64) -> Vec<Commit> {
-        let since = format!("--since={}", moment(at));
-        let Some(raw) = git_out(&self.root, &["-c", "core.quotepath=off", "log", "-n", "400", &since, "--name-only", "--format=%x01%ct"]) else { return Vec::new() };
+    fn ask_commits(&self) -> Vec<Commit> {
+        let Some(raw) = git_out(&self.root, &["-c", "core.quotepath=off", "log", "-n", "400", "--name-only", "--format=%x01%ct"]) else { return Vec::new() };
         raw.split('\u{1}')
             .filter_map(|block| {
                 let mut lines = block.lines();
@@ -386,6 +390,22 @@ impl RepoContext {
                 Some(Commit { at, files: lines.filter(|l| !l.is_empty()).map(str::to_string).collect() })
             })
             .collect()
+    }
+
+    /// The code that is not committed or was committed since `at`, each file with the time of its last change in
+    /// milliseconds.
+    pub fn changed_since(&self, at: u64) -> Vec<(String, u64)> {
+        let (dirty, commits) = (self.dirty(), self.commits());
+        let mut names: BTreeSet<String> = commits.iter().filter(|c| c.at >= at).flat_map(|c| &c.files).cloned().collect();
+        for f in dirty.iter() {
+            // Git names a new folder, not the files in it.
+            if f.ends_with('/') {
+                files_in(&self.root, f, &mut names);
+            } else {
+                names.insert(f.clone());
+            }
+        }
+        names.into_iter().filter(|f| is_code_rel(f)).filter_map(|f| stamp(&self.root.join(&f)).map(|s| (f, (s.1 / 1_000_000) as u64))).collect()
     }
 
     pub fn file_sha256(&self, rel: &str) -> Option<String> {
@@ -511,6 +531,22 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Adds the files below the folder `rel`, as long as there are not too many.
+fn files_in(root: &Path, rel: &str, names: &mut BTreeSet<String>) {
+    let mut left = vec![rel.trim_end_matches('/').to_string()];
+    while let Some(dir) = left.pop().filter(|_| names.len() < MOST_FILES) {
+        for e in std::fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
+            let path = format!("{dir}/{}", e.file_name().to_string_lossy());
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_file() {
+                names.insert(path);
+            } else if kind.is_dir() && !is_ignored_rel(&format!("{path}/")) {
+                left.push(path);
+            }
+        }
+    }
 }
 
 pub fn is_ignored_rel(rel: &str) -> bool {
@@ -805,7 +841,7 @@ mod tests {
             ("changes_since", |r| drop(r.changes_since("HEAD", &["a.rs".to_string()]))),
             ("current_diff_symbols", |r| drop(r.current_diff_symbols())),
             ("current_diff_added_lines", |r| drop(r.current_diff_added_lines())),
-            ("commits_since", |r| drop(r.commits_since(0))),
+            ("commits", |r| drop(r.commits())),
             ("commit_before", |r| drop(r.commit_before(1))),
             ("tracked", |r| drop(r.tracked())),
             ("dirty", |r| drop(r.dirty())),
@@ -904,14 +940,14 @@ mod tests {
         let (first, files) = (repo.head().unwrap(), ["a.rs".to_string()]);
         let rows = || repo.changes_since(&first, &files).map_or(0, |c| c.values().map(Vec::len).sum::<usize>());
         assert!(repo.tracked().contains("a.rs") && !repo.tracked().contains("b.rs"));
-        assert_eq!((rows(), repo.commits_since(0).len()), (0, 1));
-        assert!(Arc::ptr_eq(&repo.tracked(), &repo.tracked()) && Arc::ptr_eq(&repo.commits_since(0), &repo.commits_since(0)), "asked once");
+        assert_eq!((rows(), repo.commits().len()), (0, 1));
+        assert!(Arc::ptr_eq(&repo.tracked(), &repo.tracked()) && Arc::ptr_eq(&repo.commits(), &repo.commits()), "asked once");
         put("a.rs", "one\ntwo\n");
         assert!(rows() > 0, "a file changed");
         put("b.rs", "b\n");
         commit();
         assert!(repo.tracked().contains("b.rs"), "the index changed");
-        assert_eq!(repo.commits_since(0).len(), 2, "a commit was made");
+        assert_eq!(repo.commits().len(), 2, "a commit was made");
         put(".gitignore", "out.txt\n");
         let ignored = |name: &str| repo.ignored([name.to_string()].iter()).contains(name);
         assert!(ignored("out.txt") && !ignored("new.txt"));
