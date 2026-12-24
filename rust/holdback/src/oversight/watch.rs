@@ -387,7 +387,7 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
     };
     // Ctrl-C ends here too, so that the example takes its folder with it.
     tokio::select! {
-        served = async { axum::serve(listener, app).await } => served?,
+        served = async { crate::server::serve(listener, app).await } => served?,
         () = idle => {}
         _ = tokio::signal::ctrl_c() => {}
     }

@@ -36,4 +36,4 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 
 ## What takes time
 
-- On an Apple M5 the proxy added about 0.42 seconds to the first send of 48,000 characters of source. Reusing unchanged text brought a one-line edit in 13 KB down to 10.8 ms. The detector skips large inline base64 media payloads. A 100 KB data URI with an email beside it added about 59 ms. [Measurement conditions](../benchmarks.md#proxy-latency)
+- On an Apple M5 the proxy adds about 0.3 seconds to the first send of 48,000 characters of source, and hook mode about 0.09 seconds to 12,000 characters. Text it has looked at costs nothing again: the next turn of a conversation with 1,100 turns takes 21 ms. The detector skips large inline base64 media payloads. A 100 KB data URI with an email beside it adds about 50 ms. [Measurement conditions](../benchmarks.md#speed-of-the-proxy-and-the-hooks)

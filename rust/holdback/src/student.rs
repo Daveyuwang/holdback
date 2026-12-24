@@ -4,45 +4,46 @@
 //! as file cache, not process memory.
 use crate::detect::{SEPARATORS, Span};
 use crate::native::sgemm;
+use crate::pieces::Tokenizer;
 use anyhow::{Context, Result, anyhow, bail};
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Tokens per window, without the start and end token; the windows the model was trained on.
 const BODY: usize = 254;
-/// Windows run per model call.
-const GROUP: usize = 16;
 /// Windows whose labels are remembered.
 const REMEMBERED: usize = 8192;
-/// Tokens in a call from which the attention heads and the per-row work run on several threads; below it, thread
-/// handoffs cost more than they save.
-const PARALLEL: usize = 64;
-/// Tokens in a call below which it runs on the performance cores only: its heads and rows wait for the slowest
-/// thread, and an efficiency core takes several times as long.
-const SHORT: usize = 2048;
+/// Rows of a window that are worth a thread of their own. Each thread reads all the weights for its rows.
+const ROWS: usize = 32;
+
+type Labelled = HashMap<[u64; 2], Box<[u8]>>;
 
 pub struct Student {
     model: Arc<Bert>,
-    tok: Arc<tokenizers::Tokenizer>,
-    work: Work,
+    tok: Arc<Tokenizer>,
     cls: u32,
     sep: u32,
     /// Label names by id: "O", "B-private_person", "I-private_person", ...
     names: Vec<String>,
-    /// Labels of windows already classified, by their tokens. Each window is labelled on its own, so this changes
-    /// no output.
-    labelled: HashMap<Vec<u32>, Vec<u8>>,
+    /// Labels of windows already classified, by two hashes of their tokens. Each window is labelled on its own, so this
+    /// changes no output. The workers share it, because sessions read the same files again and again.
+    labelled: Arc<Mutex<Labelled>>,
+    hashes: [RandomState; 2],
     /// Windows that `labelled` holds before it is emptied: REMEMBERED, smaller in tests.
     remembered: usize,
 }
 
 impl Student {
     pub fn load(dir: &Path) -> Result<Self> {
-        let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("{e}"))?;
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("{e}"))?;
         let model = Bert::load(dir)?;
         let (pieces, rows) = (tok.get_vocab_size(true), model.f32s("bert.embeddings.word_embeddings.weight")?.len() / model.hidden);
         if pieces != rows {
@@ -52,65 +53,83 @@ impl Student {
         let names = (0..model.classes).map(|i| cfg["id2label"][i.to_string()].as_str().map(String::from)).collect::<Option<Vec<_>>>();
         let names = names.context("config.json has no label names (id2label)")?;
         let id = |t: &str| tok.token_to_id(t).with_context(|| format!("tokenizer has no {t}"));
-        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model: Arc::new(model), tok: Arc::new(tok), work: Work::default(), names, labelled: HashMap::new(), remembered: REMEMBERED })
+        Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model: Arc::new(model), tok: Arc::new(tok), names, labelled: Default::default(), hashes: Default::default(), remembered: REMEMBERED })
     }
 
-    /// Share the read-only model and tokenizer. Concurrent requests need separate scratch buffers,
-    /// but the proxy already remembers the spans, so these workers keep only a small window cache.
-    pub fn worker(&self, concurrent: bool) -> Self {
+    /// Another detector with the same model, tokenizer and window cache, which can work at the same time.
+    pub fn worker(&self) -> Self {
         Self {
             model: self.model.clone(),
             tok: self.tok.clone(),
-            work: Work { concurrent, ..Work::default() },
             cls: self.cls,
             sep: self.sep,
             names: self.names.clone(),
-            labelled: HashMap::new(),
-            remembered: 256,
+            labelled: self.labelled.clone(),
+            hashes: self.hashes.clone(),
+            remembered: self.remembered,
         }
     }
 
     /// Test-only: forget every labelled window, so the next call classifies all of its windows.
     #[cfg(test)]
     pub fn forget_windows(&mut self) -> usize {
-        let n = self.labelled.len();
-        self.labelled.clear();
-        n
+        std::mem::take(&mut *self.labelled.lock().unwrap()).len()
     }
 
     /// Test-only: how many windows the cache holds.
     #[cfg(test)]
     pub fn remembered_windows(&self) -> usize {
-        self.labelled.len()
+        self.labelled.lock().unwrap().len()
     }
 
-    /// Private-value spans with byte offsets into `text`, non-overlapping and sorted.
-    pub fn detect(&mut self, text: &str) -> Result<Vec<Span>> {
-        let enc = self.tok.encode(text, false).map_err(|e| anyhow!("{e}"))?;
-        let (ids, offsets) = (enc.get_ids(), enc.get_offsets());
-        let windows: Vec<&[u32]> = cuts(text, offsets).into_iter().map(|(a, b)| &ids[a..b]).collect();
-        // a window that repeats in the text is classified once
-        let mut seen = HashSet::new();
-        let new: Vec<&[u32]> = windows.iter().copied().filter(|w| !self.labelled.contains_key(*w) && seen.insert(*w)).collect();
-        let mut fresh: HashMap<&[u32], Vec<u8>> = HashMap::new();
-        for group in new.chunks(GROUP) {
-            let logits = self.model.logits(group, self.cls, self.sep, &mut self.work)?;
-            let mut rows = logits.chunks(self.model.classes);
-            for w in group {
-                let labels = rows.by_ref().take(w.len()).map(|r| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8);
-                fresh.insert(w, labels.collect());
-            }
+    /// Private-value spans of each text, with byte offsets into it, non-overlapping and sorted.
+    pub fn detect_all(&mut self, texts: &[&str]) -> Result<Vec<Vec<Span>>> {
+        // the tokens of each text and their places in it
+        let read = |text: &&str| {
+            let enc = self.tok.encode(*text, false).map_err(|e| anyhow!("{e}"))?;
+            anyhow::Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+        };
+        let read = texts.iter().map(read).collect::<Result<Vec<_>>>()?;
+        // a window that repeats is classified once
+        let (mut keys, mut labels, mut new, mut unlabelled, mut seen) = (vec![], Labelled::new(), vec![], vec![], HashSet::new());
+        let labelled = self.labelled.lock().unwrap();
+        for (text, (ids, offsets)) in texts.iter().zip(&read) {
+            let windows = cuts(text, offsets).into_iter().map(|(a, b)| {
+                let window = &ids[a..b];
+                let key = self.hashes.each_ref().map(|h| h.hash_one(window));
+                if seen.insert(key) {
+                    match labelled.get(&key) {
+                        Some(found) => _ = labels.insert(key, found.clone()),
+                        None => {
+                            new.push(key);
+                            unlabelled.push(window);
+                        }
+                    }
+                }
+                key
+            });
+            keys.push(windows.collect::<Vec<_>>());
         }
-        let path: Vec<u8> = windows.iter().flat_map(|w| self.labelled.get(*w).or_else(|| fresh.get(w)).unwrap().iter().copied()).collect();
-        if self.labelled.len() + fresh.len() > self.remembered {
-            self.labelled.clear();
+        drop(labelled);
+        let best = |logits: &[f32]| logits.chunks(self.model.classes).map(|r| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8).collect();
+        let fresh: Labelled = new.into_iter().zip(self.model.each(&unlabelled, (self.cls, self.sep), best)?).collect();
+        let mut labelled = self.labelled.lock().unwrap();
+        if labelled.len() + fresh.len() > self.remembered {
+            *labelled = HashMap::new();
         }
-        self.labelled.extend(fresh.into_iter().map(|(w, l)| (w.to_vec(), l)));
+        labelled.extend(fresh.clone());
+        drop(labelled);
+        labels.extend(fresh);
+        let path = |keys: &[[u64; 2]]| keys.iter().flat_map(|key| labels[key].iter().copied()).collect::<Vec<u8>>();
+        Ok(texts.iter().zip(&read).zip(&keys).map(|((text, (_, offsets)), keys)| self.spans(text, offsets, &path(keys))).collect())
+    }
 
-        // a B- label opens a span; an I- label continues an open span of its category, or opens one
+    /// The spans that the labels of a text's tokens make up: a B- label opens a span; an I- label continues an open span
+    /// of its category, or opens one.
+    fn spans(&self, text: &str, offsets: &[(usize, usize)], labels: &[u8]) -> Vec<Span> {
         let mut spans: Vec<Span> = vec![];
         let mut open = false;
-        for (&(s, e), &l) in offsets.iter().zip(&path) {
+        for (&(s, e), &l) in offsets.iter().zip(labels) {
             let name = &self.names[l as usize];
             let Some((tag, cat)) = name.split_once('-') else {
                 open = false;
@@ -130,7 +149,7 @@ impl Student {
             sp.end -= piece.len() - piece.trim_end().len();
         }
         spans.retain(|sp| sp.end > sp.start);
-        Ok(spans)
+        spans
     }
 }
 
@@ -174,8 +193,15 @@ struct Bert {
     eps: f32,
 }
 
-/// A thread for each performance core, on a CPU that also has efficiency cores.
-static FAST: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(performance_cores()?).build().ok());
+/// The threads that run the model, and how many of them at most share the rows of one window. Apple's cores have one
+/// matrix unit for a whole cluster. A thread for each performance core and one more keep these units busy, and further
+/// ones only wait for them. Elsewhere each core multiplies on its own, and the pool is that of the whole program.
+static CREW: LazyLock<(Option<rayon::ThreadPool>, usize)> = LazyLock::new(|| {
+    match performance_cores().and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n + 1).build().ok()) {
+        Some(pool) => (Some(pool), 2),
+        None => (None, usize::MAX),
+    }
+});
 
 #[cfg(target_os = "macos")]
 fn performance_cores() -> Option<usize> {
@@ -191,21 +217,8 @@ fn performance_cores() -> Option<usize> {
 }
 
 thread_local! {
-    /// One window's attention scores, kept per thread so that windows on several threads do not allocate.
+    /// One head's attention scores, kept per thread.
     static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Buffers kept from one call to the next.
-#[derive(Default)]
-struct Work {
-    concurrent: bool,
-    x: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    ctx: Vec<f32>,
-    tmp: Vec<f32>,
-    ff: Vec<f32>,
 }
 
 impl Bert {
@@ -251,171 +264,219 @@ impl Bert {
         Ok(body)
     }
 
-    /// Class logits for every token of every window, `[tokens, classes]` in window order. Each window is wrapped in
-    /// the start and end tokens and attends only to itself.
-    fn logits(&self, windows: &[&[u32]], cls: u32, sep: u32, work: &mut Work) -> Result<Vec<f32>> {
-        let rows: Vec<Vec<u32>> = windows.iter().map(|w| [&[cls][..], w, &[sep][..]].concat()).collect();
-        let t: usize = rows.iter().map(Vec::len).sum();
-        match &*FAST {
-            // Keep the small pool available to the first request. Extra clients use the shared pool.
-            Some(pool) if t < SHORT && !work.concurrent => pool.install(|| self.encode(&rows, t, work)),
-            _ => self.encode(&rows, t, work),
+    /// What `read` makes of each window's class logits, `[tokens, classes]`, in the order of the windows. A window is
+    /// wrapped in the start and end tokens and attends only to itself.
+    fn each<T: Send>(&self, windows: &[&[u32]], ends: (u32, u32), read: impl Fn(&[f32]) -> T + Sync) -> Result<Vec<T>> {
+        // Short windows go through the model together, up to the size of a full one, because each pass reads all weights.
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        order.sort_by_key(|&i| Reverse(windows[i].len()));
+        let (mut loads, mut free) = (Vec::<Vec<usize>>::new(), 0);
+        for i in order {
+            let rows = windows[i].len() + 2;
+            if rows > free {
+                loads.push(vec![]);
+                free = BODY + 2;
+            }
+            free -= rows;
+            loads.last_mut().unwrap().push(i);
         }
+        if loads.is_empty() {
+            return Ok(vec![]);
+        }
+        let (pool, few) = &*CREW;
+        let threads = pool.as_ref().map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
+        let lanes = threads.min(loads.len());
+        let share = (threads / lanes).min(*few);
+        // Room for the numbers of a load in each lane. It comes from the system and goes back at the end of the call,
+        // while macOS's `malloc` would keep it.
+        let size = (BODY + 2) * (2 * self.hidden + self.wide());
+        let mut room = MmapMut::map_anon(lanes * size * size_of::<f32>())?;
+        let (_, room, _) = unsafe { room.align_to_mut::<f32>() };
+        let next = AtomicUsize::new(0);
+        let mut run = || {
+            let take = |room: &mut [f32]| {
+                let mut mine = vec![];
+                // each lane takes the next load that waits
+                while let Some(load) = loads.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let windows: Vec<&[u32]> = load.iter().map(|&i| windows[i]).collect();
+                    mine.extend(load.iter().copied().zip(self.encode(&windows, ends, room, share, &read)?));
+                }
+                Ok(mine)
+            };
+            room.par_chunks_exact_mut(size).map(take).collect::<Result<Vec<_>>>()
+        };
+        let done = match pool {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }?;
+        let mut done: Vec<_> = done.into_iter().flatten().collect();
+        done.sort_unstable_by_key(|(i, _)| *i);
+        Ok(done.into_iter().map(|(_, t)| t).collect())
     }
 
-    fn encode(&self, rows: &[Vec<u32>], t: usize, work: &mut Work) -> Result<Vec<f32>> {
-        let (h, nh) = (self.hidden, self.heads);
-        let d = h / nh;
-        let Work { x, q, k, v, ctx, tmp, ff, .. } = work;
-        // Sized once for the largest call, so that the buffers never grow: windows vary in length, and growing the
-        // buffers call after call raised peak memory by about 50 MB on an 8,192-token input.
-        let most = GROUP * (BODY + 2);
-        for (buf, width) in [(&mut *x, h), (&mut *q, h), (&mut *k, h), (&mut *v, h), (&mut *ctx, h), (&mut *tmp, h), (&mut *ff, self.inter)] {
-            buf.reserve_exact((most * width).saturating_sub(buf.len()));
-            buf.resize(t * width, 0.0);
-        }
-
+    /// What `read` makes of the class logits of each window in a load, without those of the start and end tokens.
+    fn encode<T>(&self, windows: &[&[u32]], (cls, sep): (u32, u32), room: &mut [f32], share: usize, read: impl Fn(&[f32]) -> T) -> Result<Vec<T>> {
+        // the rows of each window, one window after the other
+        let mut n = 0;
+        let rows: Vec<Range<usize>> = windows.iter().map(|window| (n, n += window.len() + 2).0..n).collect();
+        let (h, d, w) = (self.hidden, self.hidden / self.heads, self.wide());
+        let (x, room) = room.split_at_mut(n * h);
+        let (wide, room) = room.split_at_mut(n * w);
+        // what each head found, one head after the other
+        let found = &mut room[..n * h];
         let word = self.f32s("bert.embeddings.word_embeddings.weight")?;
         let (pos, kind) = (self.f32s("bert.embeddings.position_embeddings.weight")?, self.f32s("bert.embeddings.token_type_embeddings.weight")?);
-        let mut i = 0;
-        for row in rows {
-            for (p, &id) in row.iter().enumerate() {
-                let (w, ps) = (&word[id as usize * h..][..h], &pos[p * h..][..h]);
-                for (j, out) in x[i * h..][..h].iter_mut().enumerate() {
-                    *out = w[j] + ps[j] + kind[j];
+        for (window, rows) in windows.iter().zip(&rows) {
+            let ids = std::iter::once(cls).chain(window.iter().copied()).chain([sep]);
+            for (p, (row, id)) in x[rows.start * h..rows.end * h].chunks_mut(h).zip(ids).enumerate() {
+                let (word, pos) = (&word[id as usize * h..][..h], &pos[p * h..][..h]);
+                for (j, a) in row.iter_mut().enumerate() {
+                    *a = word[j] + pos[j] + kind[j];
                 }
-                i += 1;
             }
         }
-        layer_norm(x, self.f32s("bert.embeddings.LayerNorm.weight")?, self.f32s("bert.embeddings.LayerNorm.bias")?, h, self.eps);
+        self.norm(x, "bert.embeddings.LayerNorm")?;
 
+        let share = (n / ROWS).clamp(1, share);
+        let part = n.div_ceil(share);
         let scale = 1.0 / (d as f32).sqrt();
-        for l in 0..self.layers {
-            let p = format!("bert.encoder.layer.{l}");
-            self.linear(x, &format!("{p}.attention.self.query"), t, h, h, q)?;
-            self.linear(x, &format!("{p}.attention.self.key"), t, h, h, k)?;
-            self.linear(x, &format!("{p}.attention.self.value"), t, h, h, v)?;
-            // each window attends only to itself and each head to its own columns, so every (window, head) pair
-            // runs on its own: it writes its rows to a block of tmp, [window][head][row][column], copied into ctx after
-            let mut parts = vec![];
-            let (mut rest, mut at) = (&mut tmp[..], 0);
-            for row in rows {
-                for head in 0..nh {
-                    let (mine, tail) = rest.split_at_mut(row.len() * d);
-                    parts.push((at * h + head * d, row.len(), mine));
-                    rest = tail;
+        for l in 0..=self.layers {
+            // What concerns each token alone: the rest of the layer before, then the queries, keys and values of this one.
+            let heads = &found[..];
+            x.par_chunks_mut(part * h).zip(wide.par_chunks_mut(part * w)).enumerate().try_for_each(|(at, (x, wide))| {
+                if let Some(l) = l.checked_sub(1) {
+                    let p = format!("bert.encoder.layer.{l}");
+                    for (i, row) in wide.chunks_mut(w).enumerate() {
+                        for (head, out) in row[..h].chunks_mut(d).enumerate() {
+                            out.copy_from_slice(&heads[(head * n + at * part + i) * d..][..d]);
+                        }
+                    }
+                    self.linear(wide, w, &format!("{p}.attention.output.dense"), 1.0, x, h)?;
+                    self.norm(x, &format!("{p}.attention.output.LayerNorm"))?;
+                    self.linear(x, h, &format!("{p}.intermediate.dense"), 0.0, wide, w)?;
+                    wide.iter_mut().for_each(|a| *a = gelu(*a));
+                    self.linear(wide, w, &format!("{p}.output.dense"), 1.0, x, h)?;
+                    self.norm(x, &format!("{p}.output.LayerNorm"))?;
                 }
-                at += row.len();
+                if l < self.layers {
+                    for (i, name) in ["query", "key", "value"].iter().enumerate() {
+                        self.linear(x, h, &format!("bert.encoder.layer.{l}.attention.self.{name}"), 0.0, &mut wide[i * h..], w)?;
+                    }
+                }
+                anyhow::Ok(())
+            })?;
+            if l == self.layers {
+                break;
             }
-            let (q, k, v) = (&q[..], &k[..], &v[..]);
-            let attend = |(off, n, out): (usize, usize, &mut [f32])| {
+            // What concerns each head alone: its columns of all rows, window by window.
+            found.par_chunks_mut(n * d).with_min_len(self.heads.div_ceil(share)).enumerate().for_each(|(head, out)| {
                 SCORES.with_borrow_mut(|scores| {
-                    scores.resize(n * n, 0.0);
-                    sgemm(false, true, n, n, d, &q[off..], h, &k[off..], h, scores, n);
-                    scores.chunks_mut(n).for_each(|r| softmax(r, scale));
-                    sgemm(false, false, n, d, n, scores, n, &v[off..], h, out, d);
+                    for rows in &rows {
+                        let n = rows.len();
+                        scores.resize(n * n, 0.0);
+                        let [q, k, v] = [0, 1, 2].map(|i| &wide[rows.start * w + i * h + head * d..]);
+                        sgemm(false, true, n, n, d, q, w, k, w, 0.0, scores, n);
+                        scores.chunks_mut(n).for_each(|r| softmax(r, scale));
+                        sgemm(false, false, n, d, n, scores, n, v, w, 0.0, &mut out[rows.start * d..], d);
+                    }
                 })
-            };
-            if t < PARALLEL {
-                parts.into_iter().for_each(attend);
-            } else {
-                parts.into_par_iter().for_each(attend);
-            }
-            let mut windows = vec![];
-            let (mut rest, mut from) = (&mut ctx[..], &tmp[..]);
-            for row in rows {
-                let (mine, tail) = rest.split_at_mut(row.len() * h);
-                windows.push((mine, &from[..row.len() * h], row.len()));
-                (rest, from) = (tail, &from[row.len() * h..]);
-            }
-            let gather = |(out, blocks, n): (&mut [f32], &[f32], usize)| {
-                for (i, block) in blocks.chunks(d).enumerate() {
-                    out[(i % n) * h + (i / n) * d..][..d].copy_from_slice(block);
-                }
-            };
-            if t < PARALLEL {
-                windows.into_iter().for_each(gather);
-            } else {
-                windows.into_par_iter().for_each(gather);
-            }
-            self.linear(ctx, &format!("{p}.attention.output.dense"), t, h, h, tmp)?;
-            x.iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a += b);
-            layer_norm(x, self.f32s(&format!("{p}.attention.output.LayerNorm.weight"))?, self.f32s(&format!("{p}.attention.output.LayerNorm.bias"))?, h, self.eps);
-            self.linear(x, &format!("{p}.intermediate.dense"), t, h, self.inter, ff)?;
-            rows_of(ff, self.inter, |row| row.iter_mut().for_each(|a| *a = 0.5 * *a * (1.0 + erf(*a * std::f32::consts::FRAC_1_SQRT_2))));
-            self.linear(ff, &format!("{p}.output.dense"), t, self.inter, h, tmp)?;
-            x.iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a += b);
-            layer_norm(x, self.f32s(&format!("{p}.output.LayerNorm.weight"))?, self.f32s(&format!("{p}.output.LayerNorm.bias"))?, h, self.eps);
+            });
         }
-        let mut all = vec![0f32; t * self.classes];
-        self.linear(x, "classifier", t, h, self.classes, &mut all)?;
-        let mut out = Vec::with_capacity((t - 2 * rows.len()) * self.classes);
-        let mut at = 0;
-        for row in rows {
-            out.extend_from_slice(&all[(at + 1) * self.classes..(at + row.len() - 1) * self.classes]);
-            at += row.len();
-        }
-        Ok(out)
+        let mut out = vec![0.0; n * self.classes];
+        self.linear(x, h, "classifier", 0.0, &mut out, self.classes)?;
+        Ok(rows.iter().map(|rows| read(&out[(rows.start + 1) * self.classes..(rows.end - 1) * self.classes])).collect())
     }
 
-    /// y[t, out] = x[t, inp] * W[out, inp]^T + b
-    fn linear(&self, x: &[f32], name: &str, t: usize, inp: usize, out: usize, y: &mut [f32]) -> Result<()> {
+    /// Numbers of a token in the widest place: its query, key and value, and after the attention the middle of the layer.
+    fn wide(&self) -> usize {
+        self.inter.max(3 * self.hidden)
+    }
+
+    /// y = x * W^T + b + keep * y, where the rows of x and y begin `xs` and `ys` numbers apart.
+    fn linear(&self, x: &[f32], xs: usize, name: &str, keep: f32, y: &mut [f32], ys: usize) -> Result<()> {
         let (w, b) = (self.f32s(&format!("{name}.weight"))?, self.f32s(&format!("{name}.bias"))?);
-        sgemm(false, true, t, out, inp, x, inp, w, inp, y, out);
-        for row in y[..t * out].chunks_mut(out) {
+        let (out, inp) = (b.len(), w.len() / b.len());
+        sgemm(false, true, x.len().div_ceil(xs), out, inp, x, xs, w, inp, keep, y, ys);
+        for row in y.chunks_mut(ys) {
             row.iter_mut().zip(b).for_each(|(a, c)| *a += c);
         }
         Ok(())
     }
-}
 
-/// `f` on every row of `x`, in parallel when there are enough rows to pay for it.
-fn rows_of(x: &mut [f32], width: usize, f: impl Fn(&mut [f32]) + Sync + Send) {
-    if x.len() / width < PARALLEL {
-        x.chunks_mut(width).for_each(f);
-    } else {
-        x.par_chunks_mut(width).for_each(f);
+    fn norm(&self, x: &mut [f32], name: &str) -> Result<()> {
+        let (w, b) = (self.f32s(&format!("{name}.weight"))?, self.f32s(&format!("{name}.bias"))?);
+        x.chunks_mut(self.hidden).for_each(|row| layer_norm(row, w, b, self.eps));
+        Ok(())
     }
 }
 
-fn layer_norm(x: &mut [f32], w: &[f32], b: &[f32], h: usize, eps: f32) {
-    rows_of(x, h, |row| {
-        let mean = row.iter().sum::<f32>() / h as f32;
-        let var = row.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / h as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        for (j, a) in row.iter_mut().enumerate() {
-            *a = (*a - mean) * inv * w[j] + b[j];
-        }
-    });
+fn layer_norm(row: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    let h = row.len() as f32;
+    let mean = sum(row, |a| a) / h;
+    let var = sum(row, |a| (a - mean) * (a - mean)) / h;
+    let inv = 1.0 / (var + eps).sqrt();
+    for ((a, w), b) in row.iter_mut().zip(w).zip(b) {
+        *a = fma((*a - mean) * inv, *w, *b);
+    }
 }
 
 /// In place: softmax(row * scale).
 fn softmax(row: &mut [f32], scale: f32) {
-    let m = row.iter().fold(f32::MIN, |a, &b| a.max(b)) * scale;
-    row.iter_mut().for_each(|s| *s = exp(*s * scale - m));
-    let sum: f32 = row.chunks(8).map(|c| c.iter().sum::<f32>()).sum();
-    let inv = 1.0 / sum;
+    let top = row.iter().fold(f32::MIN, |a, &b| a.max(b)) * scale;
+    row.iter_mut().for_each(|s| *s = exp(fma(*s, scale, -top)));
+    let inv = 1.0 / sum(row, |s| s);
     row.iter_mut().for_each(|s| *s *= inv);
 }
 
-/// e^x in f32 without a libm call, so loops over it vectorize: x = n ln2 + r with |r| <= ln2/2, e^r by its Taylor
-/// series to the 7th power (relative error below 2e-8 on that range), times 2^n from the exponent bits.
+/// The exact GELU, which BERT uses.
 #[inline(always)]
-fn exp(x: f32) -> f32 {
-    let x = x.clamp(-87.0, 88.0);
-    let n = (x * std::f32::consts::LOG2_E).round();
-    let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
-    p * f32::from_bits(((n as i32 + 127) << 23) as u32)
+fn gelu(x: f32) -> f32 {
+    let half = 0.5 * x;
+    fma(half, erf(x * std::f32::consts::FRAC_1_SQRT_2), half)
 }
 
-/// The error function for the exact GELU BERT uses: Abramowitz and Stegun 7.1.26, largest error 1.5e-7.
+/// The sum of `f` over `row`, in sixteen sums side by side: in a single one each addition waits for the one before.
+#[inline(always)]
+fn sum(row: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let (blocks, rest) = row.as_chunks::<16>();
+    let mut sums = [0.0; 16];
+    for block in blocks {
+        sums.iter_mut().zip(block).for_each(|(s, a)| *s += f(*a));
+    }
+    sums.iter().sum::<f32>() + rest.iter().map(|a| f(*a)).sum::<f32>()
+}
+
+/// a * b + c, in one step where every processor of the target has it. Elsewhere `mul_add` would call a function.
+#[inline(always)]
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) { a.mul_add(b, c) } else { a * b + c }
+}
+
+/// e^x for x up to 0 without a libm call, so loops over it vectorize: x = n ln2 + r with |r| <= ln2/2, e^r by its Taylor
+/// series to the 7th power, times 2^n from the exponent bits. The terms are added up in pairs, so that few steps wait
+/// for each other. The relative error stays below 2e-7.
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    // Adding 1.5 * 2^23 rounds to a whole number and leaves it in the low bits. For `round`, SSE2 has no instruction.
+    const WHOLE: f32 = 12_582_912.0;
+    let x = x.max(-87.0);
+    let z = fma(x, std::f32::consts::LOG2_E, WHOLE);
+    let n = z - WHOLE;
+    let r = fma(n, -1.428_606_8e-6, fma(n, -0.693_145_75, x));
+    let r2 = r * r;
+    let low = fma(fma(r, 1.0 / 6.0, 0.5), r2, 1.0 + r);
+    let high = fma(fma(r, 1.0 / 5040.0, 1.0 / 720.0), r2, fma(r, 1.0 / 120.0, 1.0 / 24.0));
+    fma(high, r2 * r2, low) * f32::from_bits(z.to_bits().wrapping_add(127) << 23)
+}
+
+/// The error function: Abramowitz and Stegun 7.1.26, largest error 1.5e-7.
 #[inline(always)]
 fn erf(x: f32) -> f32 {
     let a = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * a);
-    let y = 1.0 - ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * exp(-a * a);
-    y.copysign(x)
+    let t = 1.0 / fma(a, 0.327_591_1, 1.0);
+    let t2 = t * t;
+    let p = fma(fma(fma(t, 1.061_405_4, -1.453_152), t2, fma(t, 1.421_413_7, -0.284_496_74)), t2, 0.254_829_6 * t);
+    (1.0 - p * exp(-a * a)).copysign(x)
 }
 
 #[cfg(test)]
@@ -430,10 +491,13 @@ mod tests {
         assert!(crate::models::DISTILLED.cached(), "the cache does not hold the pinned model; run `holdback serve` once to download it");
         let student = super::Student::load(&crate::models::DISTILLED.cache_dir()).unwrap();
         let refs: Vec<&[u32]> = windows.iter().map(Vec::as_slice).collect();
-        let got = student.model.logits(&refs, student.cls, student.sep, &mut super::Work::default()).unwrap();
-        assert_eq!(got.len(), want.len());
-        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(worst < 5e-3, "largest logit difference from PyTorch: {worst}");
+        let logits = |windows: &[&[u32]]| student.model.each(windows, (student.cls, student.sep), <[f32]>::to_vec).unwrap().concat();
+        // short windows go through the model together, and that changes nothing
+        for got in [logits(&refs), refs.iter().flat_map(|window| logits(&[window])).collect()] {
+            assert_eq!(got.len(), want.len());
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(worst < 5e-3, "largest logit difference from PyTorch: {worst}");
+        }
     }
 
     /// Labels do not depend on the window cache: a cache that holds fewer windows than one text and is emptied on
@@ -442,15 +506,14 @@ mod tests {
     fn spans_do_not_depend_on_the_window_cache() {
         let dir = crate::models::DISTILLED.cache_dir();
         let mut full = super::Student::load(&dir).unwrap();
-        let mut small = full.worker(true);
+        let mut small = super::Student { labelled: Default::default(), remembered: 3, ..full.worker() };
         assert!(std::sync::Arc::ptr_eq(&small.model, &full.model));
-        small.remembered = 3;
         let line = "Kalo Mitesvel (kalo.mitesvel@example.test) restarted billing-7 on port 5432 after the 03:10 alert.\n";
         let texts = [line.repeat(60), format!("{}Ask Lomi Varnes before the deploy.\n{}", line.repeat(25), line.repeat(30)), line.repeat(60), line.to_string()];
         let mut found = 0;
         for text in &texts {
-            let spans = small.detect(text).unwrap();
-            assert_eq!(spans, full.detect(text).unwrap());
+            let spans = small.detect_all(&[text]).unwrap().remove(0);
+            assert_eq!(spans, full.detect_all(&[text]).unwrap().remove(0));
             found += spans.len();
         }
         assert!(found > 100, "the texts hold private values: {found}");

@@ -6,7 +6,8 @@
 //   node bench/speed.mjs --check                       fail when a limit below is passed
 //
 // Times depend on the computer, so their limits are wide. The counts do not: what is asked of git and how much the
-// page moves are the same everywhere.
+// page moves are the same everywhere. With two programs the last one must also keep up with the first, and on a slow
+// computer a limit gives way to what the first one needs.
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -305,11 +306,15 @@ await chrome.close();
 const show = (v, unit) => `${v >= 100 ? Math.round(v).toLocaleString("en-US") : v.toFixed(1)}${unit && ` ${unit}`}`;
 const wide = Math.max(...Object.values(MEASURES).map(([name]) => name.length));
 console.log(`${"".padEnd(wide)}  ${all.map((a) => a.version.padStart(16)).join("")}`);
+/** The same program differs by this much from one run to the next. */
+const NOISE = { ms: 30, MB: 5, KB: 3, "": 0 };
 let bad = 0;
-for (const [k, [name, unit, most]] of Object.entries(MEASURES)) {
-  const over = args.includes("--check") && all.at(-1).got[k] > most;
+for (const [k, [name, unit, limit]] of Object.entries(MEASURES)) {
+  const [first, last] = [all[0].got[k], all.at(-1).got[k]];
+  const most = all.length > 1 ? Math.min(1.4 * first + NOISE[unit], Math.max(limit, first * 1.4)) : limit;
+  const over = args.includes("--check") && last > most;
   bad += over;
-  console.log(`${name.padEnd(wide)}  ${all.map((a) => show(a.got[k], unit).padStart(16)).join("")}${over ? `   over ${most} ${unit}` : ""}`);
+  console.log(`${name.padEnd(wide)}  ${all.map((a) => show(a.got[k], unit).padStart(16)).join("")}${over ? `   over ${show(most, unit)}` : ""}`);
 }
 const out = join(ROOT, "bench/results/speed");
 mkdirSync(out, { recursive: true });

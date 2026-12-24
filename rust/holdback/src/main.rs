@@ -7,6 +7,7 @@ mod hooks;
 mod models;
 mod native;
 mod oversight;
+mod pieces;
 mod precision;
 mod protocols;
 mod server;
@@ -146,7 +147,7 @@ async fn serve(port: u16, startup_log: bool) -> Result<()> {
     };
     let port = listener.local_addr()?.port();
     eprintln!("Ready on http://127.0.0.1:{port} in {:.1}s (status page: http://127.0.0.1:{port}/_holdback)", t0.elapsed().as_secs_f32());
-    axum::serve(listener, server::app(vault, store, secret, port)).await?;
+    server::serve(listener, server::app(vault, store, secret, port)).await?;
     Ok(())
 }
 
@@ -624,13 +625,11 @@ async fn spans(path: &str) -> Result<()> {
         println!("{}", serde_json::to_string(&out)?);
         return Ok(());
     }
-    let mut detector = models::load().await?;
+    let texts: Vec<&str> = v["texts"].as_array().context("texts")?.iter().map(|t| t.as_str().context("text")).collect::<Result<_>>()?;
     let mut out = vec![];
-    for t in v["texts"].as_array().context("texts")? {
-        let text = t.as_str().context("text")?;
+    for (text, detected) in texts.iter().zip(models::load().await?.detect_all(&texts)?) {
         let chars = |b: usize| text[..b].chars().count();
         let as_json = |spans: &[detect::Span]| spans.iter().map(|s| json!([chars(s.start), chars(s.end), s.label])).collect::<Vec<_>>();
-        let detected = detector.detect(text)?;
         out.push(json!({"detected": as_json(&detected), "refined": as_json(&precision::refine(text, &detected))}));
     }
     println!("{}", serde_json::to_string(&out)?);

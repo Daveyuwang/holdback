@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.6
+
+Finding private data takes less time and memory, and a long conversation no longer slows down.
+
+- **Fix: requests over 2 MB pass.** The proxy refused them, so a conversation with a few screenshots could stop working.
+  Hook mode had the same limit for the output of a tool.
+- **Fix: very long conversations stay fast.** When a conversation had more than 4,096 texts, holdback looked at all of it
+  again for every request. In one of 1,100 turns, the next turn now costs 21 ms instead of 365 ms.
+- **Fix: short replies arrive at once on Linux.** Their last part used to wait there for up to 40 ms.
+- **Sessions do not hold each other up.** While one session read long files, a message of another waited 0.2 to 0.3
+  seconds. Now it waits less than a millisecond.
+- **Many short texts at once.** An edit with 60 changed lines takes 35 ms in hook mode instead of 101 ms. After a restart,
+  the first request of a long conversation takes 1.9 seconds instead of 7.8.
+- **Less memory.** 25 MB after the first message instead of 54 MB, and 70 MB after heavy use instead of 213 MB.
+- **The same replacements.** On 4,720 texts of the benchmarks, holdback replaces exactly what 1.1.5 replaced.
+- **Every change is timed.** CI runs this version and the last release on the same computer and fails when one of 22
+  measures gets worse. [Table and conditions](docs/benchmarks.md#speed-of-the-proxy-and-the-hooks)
+
 ## 1.1.5
 
 holdback now knows how far more checks ended, and it notices what a command changed.
@@ -146,7 +164,7 @@ failed save. Session review remains a preview.
 - **Concurrent requests.** The distilled detector can classify short messages in parallel. Each request uses the
   current policy and restores only the placeholders it sent. On an Apple M5, four clients handled 186 requests
   per second, up from 119 in the 1.0 candidate. Memory after that workload rose from 60 MB to 103 MB.
-  [Latency and memory](docs/benchmarks.md#proxy-latency)
+  [Latency and memory](docs/benchmarks.md#speed-of-the-proxy-and-the-hooks)
 - **Streaming and hooks.** An upstream error now fails the client stream. If a hook check fails, the denial
   explains what failed and where to look for the cause.
 - **Setup and undo.** `holdback doctor` reports model, proxy, client and traffic readiness with the next step.

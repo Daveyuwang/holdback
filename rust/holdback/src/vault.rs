@@ -5,12 +5,13 @@
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::detect::{Detector, Span};
 use crate::precision::{TextRules, detect_prose, high_confidence_secrets, refine, refine_with};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
+use memchr::memmem;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -21,7 +22,13 @@ static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[[A-Z][A-Z_]*_\d+\]|(?<![\w\[])[A-Z][A-Z_]*_\d+(?![\w\]])").unwrap());
 static WHOLE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[[A-Z][A-Z_]*_\d+\]$").unwrap());
 static TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Z0-9_]{0,48}$|(?<![\w\[])[A-Z][A-Z0-9_]{0,47}$").unwrap());
-const CACHE_LIMIT: usize = 4096;
+/// Texts whose spans are remembered, and history strings whose replacements are. A long conversation has 7,000 strings, all
+/// sent with each request, and several conversations may be open. An entry takes about 100 bytes, because the vault keeps
+/// a `TextId` in place of the text.
+const CACHE_LIMIT: usize = 65_536;
+
+/// A text by two hashes, with keys that each process draws at random.
+type TextId = [u64; 2];
 /// The labels that `keep_kinds` in `lists.json` may name. Keys, passwords and account numbers are always replaced.
 pub const KINDS: [&str; 6] = ["private_email", "private_phone", "private_person", "private_address", "private_url", "private_date"];
 
@@ -145,11 +152,10 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// A history string as holdback sent it, the placeholders written into it, and the `history_clock` of the last
-/// request that sent it.
+/// What holdback replaced in a history string when it first sent it, and the `history_clock` of the last request that
+/// sent it.
 struct Sent {
-    text: String,
-    wrote: Vec<String>,
+    found: Vec<(usize, usize, String)>,
     used: u64,
 }
 
@@ -178,13 +184,14 @@ pub struct Vault {
     /// Legacy v1 entries loaded from disk without a session stay in `to_val`/`to_ph` for restoration only.
     active: HashMap<String, Vec<String>>,
     counter: usize,
-    cache: HashMap<String, Vec<Span>>,
-    /// Redacted strings previously sent in proxy history, keyed by `(upstream, session, slot, raw)`, each with the
-    /// placeholders written into it. Reusing the exact string previously sent for an earlier turn keeps resent
-    /// prefixes byte-identical for provider prompt caching even when a later turn learns a new value. When it is
-    /// full, the quarter that requests used longest ago goes: a conversation in progress resends its history with
-    /// each request, so it keeps its strings. Cleared when keep/replace lists change and when entries are removed.
-    history_cache: HashMap<(String, String, String, String), Sent>,
+    ids: [RandomState; 2],
+    cache: HashMap<TextId, Vec<Span>>,
+    /// The replacements in strings previously sent in proxy history, keyed by `(upstream, session, slot, raw)`. Making
+    /// the same ones again for an earlier turn keeps resent prefixes byte-identical for provider prompt caching even
+    /// when a later turn learns a new value. When it is full, the quarter that requests used longest ago goes: a
+    /// conversation in progress resends its history with each request, so it keeps its strings. Cleared when
+    /// keep/replace lists change and when entries are removed.
+    history_cache: HashMap<TextId, Sent>,
     history_clock: u64, // counts the history strings that requests sent, to tell how recently each one was used
     seen: HashMap<String, Seen>,
     store: Option<PathBuf>, // where the map is saved, once hook mode has been used
@@ -219,6 +226,7 @@ impl Vault {
             meta: HashMap::new(),
             active: HashMap::new(),
             counter,
+            ids: Default::default(),
             cache: HashMap::new(),
             history_cache: HashMap::new(),
             history_clock: 0,
@@ -270,46 +278,56 @@ impl Vault {
         rows.iter().map(|(v, s)| json!({"value": v, "placeholder": self.to_ph[*v], "detected": s.detected, "matched": s.total - s.detected, "context": s.context, "sessions": s.evidence.keys().collect::<Vec<_>>()})).collect()
     }
 
-    /// A cache hit says only that text classification can be reused, never that a policy decision can.
-    pub(crate) fn classified(&self, text: &str) -> bool {
-        self.cache.contains_key(text)
+    fn id(&self, text: impl Hash) -> TextId {
+        self.ids.each_ref().map(|keys| keys.hash_one(&text))
     }
 
-    pub(crate) fn worker(&self, concurrent: bool) -> Option<Detector> {
+    /// A cache hit says only that text classification can be reused, never that a policy decision can.
+    pub(crate) fn classified(&self, text: &str) -> bool {
+        self.cache.contains_key(&self.id(text))
+    }
+
+    /// Test-only: how many texts it knows.
+    #[cfg(test)]
+    pub(crate) fn texts_known(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub(crate) fn worker(&self) -> Option<Detector> {
         match &self.detector {
-            Detector::Student(s) => Some(Detector::Student(Box::new(s.worker(concurrent)))),
+            Detector::Student(s) => Some(Detector::Student(Box::new(s.worker()))),
             Detector::Filter(_) => None,
         }
     }
 
     /// Pure text analysis only. Lists, session propagation, allocation and restore scope are
     /// decided by the ordinary request walk, with the vault locked and the current policy.
-    pub(crate) fn classify(detector: &mut Detector, text: &str) -> Result<Vec<Span>> {
-        // the rules that need only the text run beside the detector, which stays on this thread: on a rayon worker,
-        // `native::sgemm` gives up its own threads off macOS
-        let mut rules = None;
-        let detected = rayon::in_place_scope(|s| {
-            s.spawn(|_| rules = Some(TextRules::of(text)));
-            detect_prose(detector, text)
-        });
-        Ok(refine_with(text, &detected?, rules.context("text rules did not run")?))
+    pub(crate) fn classify(detector: &mut Detector, texts: &[&str]) -> Result<Vec<Vec<Span>>> {
+        // The rules that need only the text run beside the detector, always on the same thread: each further thread that
+        // uses the patterns costs 7 MB for their tables. The detector stays on this one: on a rayon worker,
+        // `native::sgemm` gives up its own threads off macOS.
+        static RULES: LazyLock<rayon::ThreadPool> = LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a thread for the rules"));
+        let mut rules = vec![];
+        let detected = RULES.in_place_scope(|s| {
+            s.spawn(|_| rules = texts.iter().map(|text| TextRules::of(text)).collect());
+            detect_prose(detector, texts)
+        })?;
+        ensure!(rules.len() == texts.len() && detected.len() == texts.len(), "a text was not looked at");
+        Ok(texts.iter().zip(detected).zip(rules).map(|((text, spans), rules)| refine_with(text, &spans, rules)).collect())
     }
 
     pub(crate) fn remember(&mut self, text: &str, spans: Vec<Span>) {
-        if self.cache.contains_key(text) {
-            return;
-        }
         if self.cache.len() >= CACHE_LIMIT {
             self.cache.clear();
         }
-        self.cache.insert(text.to_string(), spans);
+        self.cache.insert(self.id(text), spans);
     }
 
     fn spans(&mut self, text: &str) -> Result<Vec<Span>> {
-        if let Some(hit) = self.cache.get(text) {
+        if let Some(hit) = self.cache.get(&self.id(text)) {
             return Ok(hit.clone());
         }
-        let spans = Self::classify(&mut self.detector, text)?;
+        let spans = Self::classify(&mut self.detector, &[text])?.remove(0);
         self.remember(text, spans.clone());
         Ok(spans)
     }
@@ -706,7 +724,7 @@ impl Vault {
 
     fn replace_spans(&mut self, text: &str, mut spans: Vec<Span>, session: Option<&str>, log: bool) -> Result<Vec<(usize, usize, String)>> {
         let session_key = session.unwrap_or("");
-        let text_id = self.cache.hasher().hash_one(text);
+        let [text_id, _] = self.id(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
         let mut logged = HashSet::new();
@@ -743,7 +761,7 @@ impl Vault {
             && let Some(known) = self.active.get(session_key)
         {
             for value in known {
-                if !text.contains(value.as_str()) || !self.spreads(value, session_key) {
+                if memmem::find(text.as_bytes(), value.as_bytes()).is_none() || !self.spreads(value, session_key) {
                     continue;
                 }
                 for at in whole_matches(text, value) {
@@ -777,16 +795,16 @@ impl Vault {
             return Ok(text.to_string());
         }
         let found = self.replacements_in(text, session, log)?;
-        Ok(Self::substitute(text, found, wrote))
+        Ok(Self::substitute(text, &found, wrote))
     }
 
-    fn substitute(text: &str, found: Vec<(usize, usize, String)>, wrote: &mut HashSet<String>) -> String {
+    fn substitute(text: &str, found: &[(usize, usize, String)], wrote: &mut HashSet<String>) -> String {
         let (mut out, mut last) = (String::with_capacity(text.len()), 0);
         for (start, end, ph) in found {
-            out.push_str(&text[last..start]);
-            out.push_str(&ph);
-            wrote.insert(ph);
-            last = end;
+            out.push_str(&text[last..*start]);
+            out.push_str(ph);
+            wrote.insert(ph.clone());
+            last = *end;
         }
         out.push_str(&text[last..]);
         out
@@ -797,7 +815,7 @@ impl Vault {
     pub fn redact_credential(&mut self, text: &str, session: &str, wrote: &mut HashSet<String>) -> Result<String> {
         let span = Span { start: 0, end: text.len(), label: "secret".into() };
         let found = self.replace_spans(text, vec![span], Some(session), false)?;
-        Ok(Self::substitute(text, found, wrote))
+        Ok(Self::substitute(text, &found, wrote))
     }
 
     /// Proxy mode: replace private values in one string of a request, scoping known-value spread to the
@@ -811,25 +829,23 @@ impl Vault {
         if let Some(slot) = history_slot {
             self.history_clock += 1;
             let used = self.history_clock;
-            let key = (upstream.to_string(), session.to_string(), slot.to_string(), text.to_string());
+            let key = self.id((upstream, session, slot, text));
             let reuse = allow_cached && self.history_reuse_enabled();
             if let Some(sent) = self.history_cache.get_mut(&key) {
                 sent.used = used;
                 if reuse {
-                    wrote.extend(sent.wrote.iter().cloned());
-                    return Ok(sent.text.clone());
+                    return Ok(Self::substitute(text, &sent.found, wrote));
                 }
             }
-            let mut written = HashSet::new();
-            let out = self.rewrite(text, Some(session), false, &mut written)?;
+            let found = self.replacements_in(text, Some(session), false)?;
             if self.history_cache.len() >= CACHE_LIMIT && !self.history_cache.contains_key(&key) {
                 // the quarter that requests used longest ago goes
                 let mut last_used: Vec<u64> = self.history_cache.values().map(|s| s.used).collect();
                 let cutoff = *last_used.select_nth_unstable(CACHE_LIMIT / 4).1;
                 self.history_cache.retain(|_, s| s.used > cutoff);
             }
-            self.history_cache.entry(key).or_insert_with(|| Sent { text: out.clone(), wrote: written.iter().cloned().collect(), used });
-            wrote.extend(written);
+            let out = Self::substitute(text, &found, wrote);
+            self.history_cache.entry(key).or_insert(Sent { found, used });
             return Ok(out);
         }
         self.rewrite(text, Some(session), false, wrote)
@@ -973,7 +989,7 @@ fn whole_matches(text: &str, value: &str) -> Vec<usize> {
     let inside_word = |i: usize| {
         word(value.chars().next()) && word(text[..i].chars().next_back()) || word(value.chars().next_back()) && word(text[i + value.len()..].chars().next())
     };
-    text.match_indices(value).map(|(i, _)| i).filter(|&i| !inside_word(i)).collect()
+    memmem::find_iter(text.as_bytes(), value.as_bytes()).filter(|&i| !inside_word(i)).collect()
 }
 
 /// Restores placeholders in text that arrives in pieces, holding back a tail that may be an unfinished placeholder.
@@ -1564,8 +1580,8 @@ mod tests {
     fn preclassified_text_and_tool_values_follow_the_current_lists() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         let text = "Send fixture to branch7@example.test.";
-        let mut worker = vault.worker(true).unwrap();
-        let spans = Vault::classify(&mut worker, text).unwrap();
+        let mut worker = vault.worker().unwrap();
+        let spans = Vault::classify(&mut worker, &[text]).unwrap().remove(0);
         assert!(spans.iter().any(|span| &text[span.start..span.end] == "branch7@example.test"));
         vault.remember(text, spans);
         assert!(vault.classified(text));
@@ -1870,7 +1886,7 @@ mod tests {
 
         // a new context where the detector finds nothing: both known values are replaced, the port is not
         let second = format!("psql: password {pw} rejected on port 5432; ask {email}.");
-        vault.cache.insert(second.clone(), vec![]);
+        vault.remember(&second, vec![]);
         let mut wrote2 = HashSet::new();
         let (sent2, found) = sources(&mut vault, &second, "s1", Some("m1"), &mut wrote2);
         assert_eq!(found, owned(&[(pw, "known"), (email, "known")]));
@@ -1909,7 +1925,7 @@ mod tests {
         assert_eq!(found, owned(&[(pw, "detected")]));
         assert!(sent5.contains(&pw_ph));
         let bare = format!("retry with {pw} later");
-        vault.cache.insert(bare.clone(), vec![]);
+        vault.remember(&bare, vec![]);
         assert_eq!(sources(&mut vault, &bare, "s3", None, &mut HashSet::new()), (bare.clone(), vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1924,9 +1940,9 @@ mod tests {
         let (name, mail, key) = ("Mina Okafor", "mina.okafor@northwind.example", "fixture-key-4471-aa");
         let text = format!("{name} <{mail}> uses {key}");
         let span = |value: &str, label: &str| Span { start: text.find(value).unwrap(), end: text.find(value).unwrap() + value.len(), label: label.into() };
-        vault.cache.insert(text.clone(), vec![span(name, "private_person"), span(mail, "private_email"), span(key, "secret")]);
+        vault.remember(&text, vec![span(name, "private_person"), span(mail, "private_email"), span(key, "secret")]);
         let again = format!("Ask {name} about {key}");
-        vault.cache.insert(again.clone(), vec![]);
+        vault.remember(&again, vec![]);
         let kept = |vault: &mut Vault, text: &str| {
             let out = vault.redact_in(text, Some("s1")).unwrap();
             [name, mail, key].map(|v| text.contains(v) && !out.contains(v))
@@ -1980,7 +1996,7 @@ mod tests {
             assert_eq!(found, owned(&[(secret, "detected")]), "{text}");
         }
         let bare = format!("echo {secret} | ./login");
-        vault.cache.insert(bare.clone(), vec![]);
+        vault.remember(&bare, vec![]);
         let (sent, found) = sources(&mut vault, &bare, "code", None, &mut HashSet::new());
         assert_eq!(found, owned(&[(secret, "known")]));
         assert!(!sent.contains(secret));

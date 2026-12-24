@@ -171,12 +171,17 @@ pub enum Detector {
 }
 
 impl Detector {
-    /// Private-value spans with byte offsets into `text`, non-overlapping and sorted.
-    pub fn detect(&mut self, text: &str) -> Result<Vec<Span>> {
+    /// Private-value spans of each text, with byte offsets into it, non-overlapping and sorted. The distilled model
+    /// takes much less time for many short texts at once than for one after the other.
+    pub fn detect_all(&mut self, texts: &[&str]) -> Result<Vec<Vec<Span>>> {
         match self {
-            Detector::Filter(f) => f.detect(text),
-            Detector::Student(s) => s.detect(text),
+            Detector::Filter(f) => texts.iter().map(|text| f.detect(text)).collect(),
+            Detector::Student(s) => s.detect_all(texts),
         }
+    }
+
+    pub fn detect(&mut self, text: &str) -> Result<Vec<Span>> {
+        Ok(self.detect_all(&[text])?.remove(0))
     }
 
     /// Test-only: forget the window cache of either detector.

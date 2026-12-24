@@ -6,6 +6,7 @@
 //! secret part of a URL, connection string, config line or path. All offsets are byte offsets.
 use crate::detect::Span;
 use fancy_regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 fn re(p: &str) -> Regex {
@@ -198,7 +199,7 @@ static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
         | (?:input|getpass(?:\.getpass)?)\(\s*["'](?:[Pp]assword|[Tt]oken):?\s*["']\s*\)
     )"#)
 });
-static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]{1,64})=[ \t]*(?:\([ \t]*\r?\n[ \t]*)?"));
+static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]+)=[ \t]*(?:\([ \t]*\r?\n[ \t]*)?"));
 static MASK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\[(?:SECRET|PRIVATE_[A-Z_]+)_\d+\]|\[REDACTED\]|<REDACTED>)$"));
 /// A password on a command line: `--password=...`, `mysql -p...` with the password joined to the flag, `redis-cli -a ...`.
 static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -582,7 +583,8 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
             }
             rhs = next;
         }
-        if colon && let Ok(Some(cap)) = TYPED_DEFAULT.captures(rhs) && type_name(&cap[1]) {
+        // The length is checked here, because `{1,64}` in the pattern would cost 5 MB for its tables.
+        if colon && let Ok(Some(cap)) = TYPED_DEFAULT.captures(rhs) && cap[1].chars().count() <= 64 && type_name(&cap[1]) {
             rhs = &rhs[cap.get(0).unwrap().end()..];
         }
         if let Ok(Some(read)) = LOOKUP.find(rhs) {
@@ -747,36 +749,53 @@ pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
     merged
 }
 
-/// Runs `detector` on `text`, replacing any large inline binary/base64 blobs with a short blank placeholder first
-/// and remapping returned byte offsets back to `text`. Zero overhead when no large blob is present.
-pub fn detect_prose(detector: &mut crate::detect::Detector, text: &str) -> anyhow::Result<Vec<Span>> {
-    let blobs = skippable_blobs(text);
-    if blobs.is_empty() {
-        return detector.detect(text);
+/// Runs `detector` on each text without its large inline binary/base64 blobs.
+pub fn detect_prose(detector: &mut crate::detect::Detector, texts: &[&str]) -> anyhow::Result<Vec<Vec<Span>>> {
+    let prose: Vec<Prose> = texts.iter().map(|text| Prose::of(text)).collect();
+    let found = detector.detect_all(&prose.iter().map(|prose| prose.text.as_ref()).collect::<Vec<_>>())?;
+    Ok(texts.iter().zip(&prose).zip(found).map(|((text, prose), spans)| prose.back(text, spans)).collect())
+}
+
+/// A text with two spaces for each large blob.
+struct Prose<'a> {
+    text: Cow<'a, str>,
+    /// Where each part between the blobs starts, here and in the original. Empty when there is no blob.
+    starts: Vec<(usize, usize)>,
+}
+
+impl<'a> Prose<'a> {
+    fn of(original: &'a str) -> Self {
+        let blobs = skippable_blobs(original);
+        if blobs.is_empty() {
+            return Self { text: original.into(), starts: vec![] };
+        }
+        let (mut text, mut starts, mut at) = (String::with_capacity(original.len().min(4096)), vec![], 0);
+        for (start, end) in blobs {
+            starts.push((text.len(), at));
+            text.push_str(&original[at..start]);
+            text.push_str("  ");
+            at = end;
+        }
+        starts.push((text.len(), at));
+        text.push_str(&original[at..]);
+        Self { text: text.into(), starts }
     }
-    let mut masked = String::with_capacity(text.len().min(4096));
-    let mut map: Vec<(usize, usize)> = vec![]; // (masked_pos, orig_pos) at each segment start
-    let mut orig = 0;
-    for (bs, be) in blobs {
-        map.push((masked.len(), orig));
-        masked.push_str(&text[orig..bs]);
-        masked.push_str("  ");
-        orig = be;
+
+    /// The spans at their places in the original.
+    fn back(&self, original: &str, mut spans: Vec<Span>) -> Vec<Span> {
+        if self.starts.is_empty() {
+            return spans;
+        }
+        let place = |at: usize| {
+            let (here, there) = self.starts[self.starts.partition_point(|&(here, _)| here <= at).saturating_sub(1)];
+            (there + (at - here)).min(original.len())
+        };
+        for sp in &mut spans {
+            (sp.start, sp.end) = (place(sp.start), place(sp.end));
+        }
+        spans.retain(|sp| sp.end > sp.start && original.is_char_boundary(sp.start) && original.is_char_boundary(sp.end));
+        spans
     }
-    map.push((masked.len(), orig));
-    masked.push_str(&text[orig..]);
-    let to_orig = |pos: usize| -> usize {
-        let idx = map.partition_point(|&(mp, _)| mp <= pos).saturating_sub(1);
-        let (mp, op) = map[idx];
-        (op + (pos - mp)).min(text.len())
-    };
-    let mut spans = detector.detect(&masked)?;
-    for sp in &mut spans {
-        sp.start = to_orig(sp.start);
-        sp.end = to_orig(sp.end);
-    }
-    spans.retain(|sp| sp.end > sp.start && text.is_char_boundary(sp.start) && text.is_char_boundary(sp.end));
-    Ok(spans)
 }
 
 /// High-confidence structural secrets (known key prefixes, private keys, JWTs, URL credentials, secret assignments).
@@ -1297,7 +1316,7 @@ mod tests {
         let blobs = super::skippable_blobs(&huge);
         assert_eq!(blobs.len(), 1);
         let mut det = crate::models::DISTILLED.open(&crate::models::DISTILLED.dir()).unwrap();
-        let found = super::detect_prose(&mut det, &huge).unwrap();
+        let found = super::detect_prose(&mut det, &[&huge]).unwrap().remove(0);
         assert!(found.iter().any(|sp| &huge[sp.start..sp.end] == "maria.gonzalez@gmail.com"));
         assert!(!found.iter().any(|sp| sp.start < blobs[0].1 && blobs[0].0 < sp.end));
     }
@@ -1597,7 +1616,7 @@ mod tests {
         for mut detector in detectors() {
             for (i, src) in cases.iter().enumerate() {
                 let (text, secret, useful) = marked(src);
-                let spans = super::refine(&text, &super::detect_prose(&mut detector, &text).unwrap());
+                let spans = super::refine(&text, &super::detect_prose(&mut detector, &[&text]).unwrap()[0]);
                 let covered = |at: usize| spans.iter().any(|s| s.start <= at && at < s.end);
                 let labels = |s: usize, e: usize| spans.iter().filter(|sp| sp.start < e && s < sp.end).map(|sp| sp.label.as_str()).collect::<Vec<_>>();
                 for (k, &(s, e)) in secret.iter().enumerate() {
@@ -1665,7 +1684,7 @@ mod tests {
         assert!(texts.len() >= 150);
         let open = || DISTILLED.open(&DISTILLED.dir()).unwrap();
         let mut detector = open();
-        let mut replaced = |text: &str| super::refine(text, &super::detect_prose(&mut detector, text).unwrap());
+        let mut replaced = |text: &str| super::refine(text, &super::detect_prose(&mut detector, &[text]).unwrap()[0]);
         let mut changed = vec![];
         for (kind, text) in &texts {
             for s in replaced(text) {
