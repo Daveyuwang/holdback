@@ -14,6 +14,7 @@ use axum::{
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{any, get, post},
+    serve::ListenerExt,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -165,6 +166,15 @@ pub async fn listen(port: u16, state: &Path) -> anyhow::Result<(tokio::net::TcpL
     let secret = new_secret()?;
     crate::vault::write_private(&secret_file(state, listener.local_addr()?.port()), secret.as_bytes())?;
     Ok((listener, secret))
+}
+
+/// Serves `app`, and sends each part of an answer at once. On Linux a small part would otherwise wait for up to 40 ms,
+/// until the client has confirmed the part before.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    let prompt = listener.tap_io(|io| {
+        let _ = io.set_nodelay(true);
+    });
+    axum::serve(prompt, app).await
 }
 
 pub fn app(vault: Vault, store: PathBuf, secret: String, port: u16) -> Router {

@@ -69,7 +69,7 @@ SHARES = [
     ("again", 0.015, "history", "a conversation that comes again is not looked at again"),
     ("beside_95", 0.3, "reader", "a long text holds up no other session"),
 ]
-MOST = {"idle": 50, "memory": 120}
+MOST = {"idle": 50, "memory": 120, "resent": 10}
 # The last program against the first: on a busy computer the same program differs by this much.
 SLOWER, SLACK_MS = 1.4, 3
 
@@ -79,7 +79,7 @@ def over(all_got: list[dict]) -> list[str]:
     got, first = all_got[-1], all_got[0]
     out = [f"{ROWS[a][0]}: {got[a]:.1f} ms, more than {most:g} of \"{ROWS[b][0]}\" ({got[b]:.1f} ms). {why.capitalize()}."
            for a, most, b, why in SHARES if got[a] > most * got[b]]
-    out += [f"{ROWS[k][0]}: {got[k]:.0f} MB, over {most} MB" for k, most in MOST.items() if got[k] and got[k] > most]
+    out += [f"{ROWS[k][0]}: {got[k]:.0f} {ROWS[k][1]}, over {most} {ROWS[k][1]}" for k, most in MOST.items() if got[k] and got[k] > most]
     out += [f"{ROWS[k][0]}: refused" for k in ROWS if got[k] is None and ROWS[k][1] == "ms"]
     for k, (name, unit) in ROWS.items():
         if got is first or got[k] is None or first[k] is None:
@@ -111,6 +111,7 @@ def free_port() -> int:
 
 class Stub(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # as providers do; otherwise Linux holds the reply back for 40 ms
     count = 0
     lock = threading.Lock()
 

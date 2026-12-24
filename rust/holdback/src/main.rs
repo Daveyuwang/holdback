@@ -147,7 +147,7 @@ async fn serve(port: u16, startup_log: bool) -> Result<()> {
     };
     let port = listener.local_addr()?.port();
     eprintln!("Ready on http://127.0.0.1:{port} in {:.1}s (status page: http://127.0.0.1:{port}/_holdback)", t0.elapsed().as_secs_f32());
-    axum::serve(listener, server::app(vault, store, secret, port)).await?;
+    server::serve(listener, server::app(vault, store, secret, port)).await?;
     Ok(())
 }
 
