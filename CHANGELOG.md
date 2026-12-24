@@ -8,6 +8,7 @@ Finding private data takes less time and memory, and a long conversation no long
   Hook mode had the same limit for the output of a tool.
 - **Fix: very long conversations stay fast.** When a conversation had more than 4,096 texts, holdback looked at all of it
   again for every request. In one of 1,100 turns, the next turn now costs 21 ms instead of 365 ms.
+- **Fix: short replies arrive at once on Linux.** Their last part used to wait there for up to 40 ms.
 - **Sessions do not hold each other up.** While one session read long files, a message of another waited 0.2 to 0.3
   seconds. Now it waits less than a millisecond.
 - **Many short texts at once.** An edit with 60 changed lines takes 35 ms in hook mode instead of 101 ms. After a restart,

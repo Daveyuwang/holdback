@@ -206,7 +206,8 @@ and `dev_eval.py`, held-out sets included.
 
 **In CI.** Each change is timed on Linux beside the last release, with the static programs that a release contains. The run
 fails when a measure is more than 1.4 times as slow, when a long text holds up another session, or when memory passes its
-limit.
+limit. On that Linux computer the same message again costs 0.5 ms with 1.1.6 and 40.8 ms with 1.1.5, which held the last
+part of a short reply until the client had confirmed the part before.
 
 Earlier versions were measured the same way with other inputs. 0.7.0 added 12.8 ms to a message of 900 characters and
 414 ms to 48,000 new characters, and 1.0.0 added 8.4 ms and 417 ms. With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 added
