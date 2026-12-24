@@ -1047,9 +1047,7 @@ pub(crate) mod tests {
         let session = path.display().to_string();
         let fake = |exit: i32| {
             let bin = c.dir.join("codex");
-            std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {exit}\n", c.dir.join("got").display())).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::tests::script(&bin, &format!("printf '%s\\n' \"$@\" > '{}'\nexit {exit}", c.dir.join("got").display()));
             let desk = c.desk();
             desk.codex.set(Some(bin)).unwrap();
             desk

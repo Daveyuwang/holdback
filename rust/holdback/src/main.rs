@@ -810,6 +810,27 @@ mod tests {
         port
     }
 
+    /// Puts a copy of the program `from` at `path`, a new file as an installer makes one. Another process writes it: a
+    /// child that some other test starts just then inherits what this one has open, and Linux does not start a file that
+    /// anybody can still write to.
+    #[cfg(unix)]
+    pub(crate) fn place(from: &Path, path: &Path) {
+        let _ = std::fs::remove_file(path);
+        assert!(Command::new("cp").arg(from).arg(path).status().unwrap().success(), "{}", path.display());
+    }
+
+    /// Puts a shell script at `path` as a program.
+    #[cfg(unix)]
+    pub(crate) fn script(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let source = path.with_extension("sh");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&source, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        place(&source, path);
+        std::fs::remove_file(source).unwrap();
+    }
+
     /// The port of a stand-in proxy that says it is of `version`.
     pub(crate) async fn proxy_of(version: &'static str) -> u16 {
         let app = axum::Router::new().route("/_holdback/status", axum::routing::get(move || async move { axum::Json(json!({"version": version, "detector": "distilled"})) }));
@@ -873,12 +894,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "run by a_session_says_when_the_proxy_is_an_old_one"]
     async fn child_an_old_proxy() {
-        use std::os::unix::fs::PermissionsExt;
         in_child();
         let bin = setup::home_dir().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("holdback"), format!("#!/bin/sh\necho holdback {}\n", setup::VERSION)).unwrap();
-        std::fs::set_permissions(bin.join("holdback"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&bin.join("holdback"), &format!("echo holdback {}", setup::VERSION));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         for (version, named) in [("1.1.4", true), (setup::VERSION, false)] {
             let port = proxy_of(version).await;

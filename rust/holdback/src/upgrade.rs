@@ -108,21 +108,14 @@ async fn works(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use crate::tests::script;
+    use std::os::unix::fs::symlink;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hb-upgrade-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
-    }
-
-    fn script(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // a new file each time, as an installer makes one
-        let _ = std::fs::remove_file(path);
-        std::fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// The service starts the link that Homebrew moves along, not the folder of one version, which the next upgrade
@@ -163,7 +156,7 @@ mod tests {
     fn followed(name: &str, next: &str) -> String {
         let dir = scratch(name);
         let place = dir.join("holdback");
-        std::fs::copy(std::env::current_exe().unwrap(), &place).unwrap();
+        crate::tests::place(&std::env::current_exe().unwrap(), &place);
         let child = std::process::Command::new(&place)
             .args(["upgrade::tests::child_follow", "--exact", "--ignored", "--nocapture"])
             .stdout(Stdio::piped())
