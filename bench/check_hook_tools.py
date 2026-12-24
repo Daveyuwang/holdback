@@ -74,6 +74,7 @@ def find(pattern: str, results: dict, step: str) -> str:
     return found[1] if found else "missing"
 
 
+TOO_LONG = 120
 PLACEHOLDER = r"\[PRIVATE_EMAIL_\d+\]"
 PROMPT = f"RUN THE LIST for {address('typed')}, see @mentioned.txt\n<pasted_content>\nPASTED: {address('pasted')}\n</pasted_content>"
 LISTED = re.compile(r"- (desk-notes|\[PRIVATE_VALUE_\d+\]): Where the notes lie")
@@ -130,7 +131,7 @@ class Provider(http.server.ThreadingHTTPServer):
 
     def __init__(self, steps):
         super().__init__(("127.0.0.1", 0), Answers)
-        self.steps, self.offered, self.results, self.sent, self.called = list(steps), set(), {}, [], []
+        self.steps, self.offered, self.results, self.sent, self.called, self.stuck, self.last = list(steps), set(), {}, [], [], "", 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def turn(self, request: dict) -> list[dict]:
@@ -166,6 +167,7 @@ class Answers(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
         self.server.sent.append(json.loads(raw))
+        self.server.last = time.time()
         blocks = self.server.turn(self.server.sent[-1]) if "/messages" in self.path and "count_tokens" not in self.path else []
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -238,7 +240,11 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
             # A turn that holdback ends leaves steps over. The next message of the user brings the whole session again.
             while not turns or provider.steps and turns < len(steps):
                 prompt = ["--continue", "-p", "Go on"] if turns else ["-p", PROMPT]
-                run = subprocess.run([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                try:
+                    run = subprocess.run([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TOO_LONG)
+                except subprocess.TimeoutExpired:
+                    provider.stuck = f"no end within {TOO_LONG} s: {len(provider.sent)} requests, the last one {time.time() - provider.last:.0f} s ago, and the last call was {(provider.called or ['none'])[-1]}"
+                    break
                 turns += 1
                 provider.said = run.stdout + run.stderr
                 if kind == "silent":
@@ -246,12 +252,12 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
                 if run.returncode and not provider.sent:
                     sys.exit(f"{claude} did not run: {provider.said[-400:]}")
             provider.until_compact = len(provider.sent)
-            if kind == "checked":
+            if kind == "checked" and not provider.stuck:
                 # The agent knows the address in read.txt by its placeholder, so that is what the user's words have to say too.
                 for prompt in ("/compact", f"Go on with {address('read')}"):
-                    subprocess.run([*command, "--continue", "-p", prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                    subprocess.run([*command, "--continue", "-p", prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=TOO_LONG)
                 program = {name: value for name, value in env.items() if name != "CLAUDE_CODE_ENTRYPOINT"}
-                subprocess.run([*command, "-p", "Sort the piped lines"], cwd=work, env=program, input=f"PIPED: {address('piped')}\n", capture_output=True, text=True, timeout=120)
+                subprocess.run([*command, "-p", "Sort the piped lines"], cwd=work, env=program, input=f"PIPED: {address('piped')}\n", capture_output=True, text=True, timeout=TOO_LONG)
             provider.files = {name: (work / name).read_text().strip() if (work / name).exists() else "" for name in ("seen.txt", "own.txt", "watched.txt", "read.txt", "asked.txt")}
             provider.kept = "".join(path.read_text() for path in (home / ".claude/projects").rglob("*.jsonl"))
         finally:
@@ -266,6 +272,8 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
 
 def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
     """What went wrong in a session. `shown` says that this Claude Code shows holdback its requests."""
+    if p.stuck:
+        return [p.stuck]
     if kind == "silent":
         wrong = [f"{len(p.sent)} requests reached the provider"] if p.sent else []
         return wrong + ([] if "was not sent" in p.said else [f"the user is not told: {p.said[-200:]!r}"])
