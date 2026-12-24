@@ -1,54 +1,56 @@
 {
+  "modules": ["./module.ts"],
   "hooks": {
     "SessionStart": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh", "timeout": 120}]},
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh\"", "timeout": 120}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 15}]}
     ],
     "PreToolUse": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PreToolUse", "timeout": 120}]}
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PreToolUse", "timeout": 120}]}
     ],
     "PostToolUse": [
-      {"matcher": "^Read$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Read", "timeout": 300}]},
-      {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Bash", "timeout": 300}]},
-      {"matcher": "^Glob$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Glob", "timeout": 300}]},
-      {"matcher": "^Grep$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Grep", "timeout": 300}]},
-      {"matcher": "^Write$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Write", "timeout": 300}]},
-      {"matcher": "^Edit$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Edit", "timeout": 300}]},
-      {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse AskUserQuestion", "timeout": 300}]},
-      {"matcher": "^TodoWrite$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse TodoWrite", "timeout": 300}]},
-      {"matcher": "^ToolSearch$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse ToolSearch", "timeout": 300}]},
-      {"matcher": "^NotebookEdit$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse NotebookEdit", "timeout": 300}]},
-      {"matcher": "^Agent$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Agent", "timeout": 300}]},
-      {"matcher": "^Skill$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Skill", "timeout": 300}]},
-      {"matcher": "^WebSearch$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse WebSearch", "timeout": 300}]},
-      {"matcher": "^WebFetch$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse WebFetch", "timeout": 300}]},
-      {"matcher": "^SendMessage$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse SendMessage", "timeout": 300}]},
-      {"matcher": "^TaskStop$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse TaskStop", "timeout": 300}]},
-      {"matcher": "^Workflow$", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse Workflow", "timeout": 300}]},
-      {"matcher": "^mcp__", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse MCP", "timeout": 300}]},
-      {"matcher": "^(?!(?:Read|Bash|Glob|Grep|Write|Edit|AskUserQuestion|TodoWrite|ToolSearch|NotebookEdit|Agent|Skill|WebSearch|WebFetch|SendMessage|TaskStop|Workflow)$|mcp__)", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh PostToolUse other", "timeout": 300}]},
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh step", "timeout": 15}]},
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh halted", "asyncRewake": true, "timeout": 86400}]}
+      {"matcher": "^Read$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Read", "timeout": 300}]},
+      {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Bash", "timeout": 300}]},
+      {"matcher": "^Glob$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Glob", "timeout": 300}]},
+      {"matcher": "^Grep$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Grep", "timeout": 300}]},
+      {"matcher": "^Write$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Write", "timeout": 300}]},
+      {"matcher": "^Edit$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Edit", "timeout": 300}]},
+      {"matcher": "^AskUserQuestion$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse AskUserQuestion", "timeout": 300}]},
+      {"matcher": "^TodoWrite$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse TodoWrite", "timeout": 300}]},
+      {"matcher": "^ToolSearch$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse ToolSearch", "timeout": 300}]},
+      {"matcher": "^NotebookEdit$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse NotebookEdit", "timeout": 300}]},
+      {"matcher": "^Agent$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Agent", "timeout": 300}]},
+      {"matcher": "^Skill$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Skill", "timeout": 300}]},
+      {"matcher": "^WebSearch$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse WebSearch", "timeout": 300}]},
+      {"matcher": "^WebFetch$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse WebFetch", "timeout": 300}]},
+      {"matcher": "^SendMessage$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse SendMessage", "timeout": 300}]},
+      {"matcher": "^TaskStop$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse TaskStop", "timeout": 300}]},
+      {"matcher": "^Workflow$", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse Workflow", "timeout": 300}]},
+      {"matcher": "^mcp__", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse MCP", "timeout": 300}]},
+      {"matcher": "^(?!(?:Read|Bash|Glob|Grep|Write|Edit|AskUserQuestion|TodoWrite|ToolSearch|NotebookEdit|Agent|Skill|WebSearch|WebFetch|SendMessage|TaskStop|Workflow)$|mcp__)", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\" PostToolUse other", "timeout": 300}]},
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\" step", "timeout": 15}]},
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\" halted", "asyncRewake": true, "timeout": 86400}]}
     ],
     "PostToolUseFailure": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 120}]}
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"", "timeout": 120}]}
     ],
     "MessageDisplay": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 30}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"", "timeout": 30}]}
     ],
     "UserPromptSubmit": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh", "timeout": 30}]},
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"", "timeout": 30}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 15}]}
     ],
     "Stop": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh", "timeout": 30}]},
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh wait", "asyncRewake": true, "timeout": 86400}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"", "timeout": 120}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 30}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\" wait", "asyncRewake": true, "timeout": 86400}]}
     ],
     "SubagentStop": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 15}]}
     ],
     "SessionEnd": [
-      {"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/next.sh", "timeout": 15}]}
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 15}]}
     ]
   }
 }

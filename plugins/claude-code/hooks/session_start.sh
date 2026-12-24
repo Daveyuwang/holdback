@@ -11,6 +11,13 @@ HB=$(command -v holdback) || for d in "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.c
 case "$ANTHROPIC_BASE_URL" in
   "$BASE"/*) ;;
   *) if [ "$HOLDBACK_HOOKS" = 1 ]; then  # hook mode: `holdback hook` starts the local process and answers
+       # No hook can change what a failed command printed. Claude Code runs this line in the shell of each Bash command,
+       # before the command, and it has the output checked at the end. An older holdback, which cannot, gets no line.
+       if [ -n "$CLAUDE_ENV_FILE" ] && [ -x "$HB" ] && ! grep -qs __holdback_end "$CLAUDE_ENV_FILE" && "$HB" hook failed </dev/null >/dev/null 2>&1; then
+         cat >>"$CLAUDE_ENV_FILE" <<EOF
+__holdback_end() { local s=\$?; [ \$s = 0 ] || "$HB" hook failed </dev/null 2>/dev/null; return \$s; }; if [ -n "\$ZSH_VERSION" ]; then zshexit_functions+=(__holdback_end); else trap __holdback_end EXIT; fi
+EOF
+       fi
        out=$([ -x "$HB" ] && "$HB" hook 2>/dev/null)
        case "$out" in "{"*) printf '%s\n' "$out"; exit 0 ;; esac
        say "holdback: hook mode is switched on but the holdback command is missing or out of date, so tool calls will be denied. See the holdback README to install it"

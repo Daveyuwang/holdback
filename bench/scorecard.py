@@ -75,6 +75,7 @@ TABLES = [
         "proxy.hook_code": ("Hook: 12 KB of new code", "钩子：12 KB 新源码"),
         "proxy.hook_chinese": ("Hook: 12 KB of new Chinese text", "钩子：12 KB 新中文"),
         "proxy.hook_edit": ("Hook: edit with 60 changed lines", "钩子：改动 60 行的编辑"),
+        "proxy.hook_request": ("Hook: next request of the 1,100 turns", "钩子：1,100 轮对话的下一个请求"),
         "proxy.beside": ("Message while another session reads 48 KB at a time", "另一个会话每次读 48 KB 时，一条消息的耗时"),
         "proxy.cpu": ("Processor time of all this", "以上全部占用的处理器时间"),
         "proxy.idle": ("Memory after the first message", "第一条消息之后的内存"),

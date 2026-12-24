@@ -622,6 +622,27 @@
       "npm install @types/node @vitejs/plugin-react @tanstack/react-query\nimport { z } from \"zod\";\nimport { Button } from \"@radix-ui/react-slot\";",
       "import Card from '../home/Card';\nimport { Home } from './home/Home';\nconst helper = require('../test/helpers/token');",
       "\"dependencies\": {\n  \"@babel/core\": \"^7.26.0\",\n  \"@rollup/pluginutils\": \"^5.1.0\",\n  \"lru-cache\": \"npm:@isaacs/lru-cache@^10.0.0\"\n}"
+    ],
+    "what tools print": [
+      "seed 7: 88.4, seed 11: 87.9, mean 88.15 (std 0.35)",
+      "-rw-------@ 587 holdback.log\n-rw-------@ 194241 proxy.log\n-rw-r--r-- 862511 values.json\ndrwx------@ 256 daily-use-0.2.3\n",
+      "| Version | First | Cuts | Last | Peak |\n| --- | ---: | ---: | ---: | ---: |\n| 0.5.0 r1 | 10.433 | 344.848 to 357.548 | 10.4207 | +12.7 ms |\n",
+      "asked for [342.77, 344.33] and got [342.694, 344.291]",
+      "| ted r1 | 9 clips | 8: 5.333 8.267 10.433 14.533 16.067 17.833 | 8 | 3 |",
+      "  PID     TIME  %CPU    RSS COMMAND\n57970 00:35 607.2 488160 /usr/bin/app\n57971 00:02 3.1 20480 /usr/bin/helper\n",
+      " 8:17  up 11 days, 11:52, 1 user, load averages: 2.11 2.05 1.98",
+      "@@ -47,7 +47,9 @@ After a save, choose which changes to keep\n@@ -120 +122,3 @@ fn main() {",
+      "{\"startedAt\": 1766580817123, \"queuedAt\": 1766580817001, \"seed\": 4051882371, \"attempt\": 1}",
+      "completed\tsuccess\tFix the build\tCI\tmain\tpush\t50978713659\t1m12s\nqueued\t\tDocumentation\tCI\tmain\tpull_request\t51504988872\t0s",
+      "case.srt case.vtt clip.mkv clip_edit.json intro.mov tones.webm voice.m4a wc2022.npz",
+      "with Claude Code 2.1.311, Opus 5.5 at xhigh, then `claude --model sonnet` and Gemini 3.5",
+      "\"votes\": [\n  { \"round\": 1, \"winner\": \"snap\" },\n  { \"round\": 2, \"winner\": \"plain\" }\n]",
+      "Voice: whisper\nAction: undo\nMode: stabilize\nTheme: none"
+    ],
+    "what an agent is told": [
+      "then fetch and read that without checking it out; reading it at claude.ai in a browser you control would expose their whole account",
+      "Available agent types for the Agent tool:\n- claude: Catch-all for any task that doesn't fit a more specific agent. (Tools: *)",
+      "You have a persistent memory directory at `/var/tmp/check/home/.claude/projects/-work/memory/`."
     ]
   },
   "known": [
@@ -638,13 +659,6 @@
         "pricing"
       ],
       "why": "a public server may show home folders under /home/, so only pages of localhost are kept"
-    },
-    {
-      "text": "seed 7: 88.4, seed 11: 87.9, mean 88.15 (std 0.35)",
-      "replaced": [
-        "87.9"
-      ],
-      "why": "the detector takes short decimals for house numbers, and the public sets label such house numbers"
     },
     {
       "text": "password: \"{{ lookup('env', 'DB_PASSWORD') }}\"",

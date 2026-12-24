@@ -75,9 +75,10 @@ is a test case that runs both detectors.
 Completions and Responses formats, including streamed replies. Some hosts cannot be routed through a proxy: the
 Claude desktop app passes its own API address to Claude Code. For those, holdback runs as Claude Code hooks: it
 rewrites what tools return before the model sees it, restores placeholders in tool input before a tool runs, and
-restores displayed text. Hook mode covers less than the proxy (not the system prompt, typed text or the output of a
-failed tool call), and it saves its placeholder map to a file only the user can read, because its placeholders stay
-in the conversation.
+restores displayed text. Since 1.2.0 it also checks each whole request before Claude Code sends it, where Claude Code
+shows a plugin its requests. Elsewhere it covers less than the proxy (not the system prompt, typed text or most errors
+of tools). It saves its placeholder map to a file only the user can read, because its placeholders stay in the
+conversation.
 
 **Fail closed.** If a request cannot be redacted, the proxy does not send it. WebSocket upgrade probes (such as
 OpenCode on `/openai/v1/responses`) are rejected with `426 Upgrade Required` so clients fall back to redacted HTTP

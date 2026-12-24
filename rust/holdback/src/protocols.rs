@@ -48,7 +48,7 @@ impl Kind {
 
 const SKIP_TOP: &[&str] = &["model", "tool_choice", "metadata", "response_format", "text", "reasoning", "include", "thinking", "service_tier",
     "prompt_cache_key", "stream_options", "output_config"];
-const SKIP_KEY: &[&str] = &["id", "call_id", "tool_use_id", "tool_call_id", "type", "role", "name", "signature", "encrypted_content",
+const SKIP_KEY: &[&str] = &["id", "call_id", "tool_use_id", "tool_call_id", "type", "role", "name", "tool_name", "signature", "encrypted_content", "encrypted_index",
     "cache_control", "status", "media_type", "mimeType", "image_url", "file_id"];
 const SIGNED: &[&str] = &["thinking", "redacted_thinking"];
 /// A placeholder as holdback writes it.
@@ -81,6 +81,9 @@ pub const NOTE: &str = "Holdback, a local privacy layer: some values in this con
 for a real value that is substituted automatically wherever you write it. Use placeholders exactly as written, \
 in tool calls, file edits and replies, as if they were the real values. Never try to recover the real values: \
 do not ask for them, and do not dump, encode or decode files (od, xxd, hexdump, base64) to see them.";
+
+/// What hook mode adds. A Claude Code without the plugin's module compares an edit with the file before it asks any hook.
+pub const HOOK_NOTE: &str = " If an edit fails because its old_string or file_path holds a placeholder, make that change with Bash.";
 
 fn type_of(m: &Map<String, Value>) -> &str {
     m.get("type").and_then(Value::as_str).unwrap_or("")
@@ -224,7 +227,8 @@ trait Walk {
 /// restores those of them that the sent body holds.
 struct Redaction<'a> {
     vault: &'a mut Vault,
-    upstream: &'a str,
+    /// Where holdback sends the request. None in hook mode, where Claude Code sends it.
+    upstream: Option<&'a str>,
     session: String,
     wrote: HashSet<String>,
 }
@@ -235,7 +239,45 @@ impl Walk for Redaction<'_> {
     }
 
     fn credential(&mut self, text: &str) -> Result<String> {
-        self.vault.redact_credential(text, &self.session, &mut self.wrote)
+        self.vault.redact_credential(text, &self.session, self.upstream.is_none(), &mut self.wrote)
+    }
+}
+
+impl Redaction<'_> {
+    /// Goes through a whole request.
+    fn request(&mut self, kind: Kind, body: Value) -> Result<Value> {
+        let Value::Object(m) = body else {
+            return self.walk(body, None, false, None, false);
+        };
+        let history_key = if kind == Kind::Responses { "input" } else { "messages" };
+        let mut out = Map::new();
+        for (k, v) in m {
+            let v = if SKIP_TOP.contains(&k.as_str()) {
+                v
+            } else if k == "tools" {
+                self.tools(v)?
+            } else if k == history_key && let Value::Array(items) = v {
+                let last = items.len().saturating_sub(1);
+                Value::Array(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            let slot = format!("{k}[{i}]");
+                            // earlier turns reuse their previously sent redaction to keep prompt-cache prefixes byte-identical;
+                            // the newest turn always redacts fresh with every value learned so far in this session
+                            self.walk(item, None, false, Some(&slot), i < last)
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            } else if matches!(k.as_str(), "system" | "instructions") {
+                self.walk(v, Some(&k), false, Some(&k), true)?
+            } else {
+                self.walk(v, Some(&k), false, None, false)?
+            };
+            out.insert(k, v);
+        }
+        Ok(Value::Object(out))
     }
 }
 
@@ -335,45 +377,24 @@ fn scope_of(body: &Value, wrote: &HashSet<String>) -> HashSet<String> {
 /// Redacts a request and returns it with the placeholders written into it, reused history slots included: the
 /// scope of its reply.
 pub fn redact_request(upstream: &str, kind: Kind, body: Value, vault: &mut Vault) -> Result<(Value, HashSet<String>)> {
-    let Value::Object(m) = body else {
-        let mut r = Redaction { vault, upstream, session: String::new(), wrote: HashSet::new() };
-        let out = r.walk(body, None, false, None, false)?;
-        let scope = scope_of(&out, &r.wrote);
-        return Ok((out, scope));
-    };
-    let mut r = Redaction { vault, upstream, session: proxy_session(kind, &m), wrote: HashSet::new() };
-    let history_key = if kind == Kind::Responses { "input" } else { "messages" };
-    let mut out = Map::new();
-    for (k, v) in m {
-        let v = if SKIP_TOP.contains(&k.as_str()) {
-            v
-        } else if k == "tools" {
-            r.tools(v)?
-        } else if k == history_key && let Value::Array(items) = v {
-            let last = items.len().saturating_sub(1);
-            Value::Array(
-                items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let slot = format!("{k}[{i}]");
-                        // earlier turns reuse their previously sent redaction to keep prompt-cache prefixes byte-identical;
-                        // the newest turn always redacts fresh with every value learned so far in this session
-                        r.walk(item, None, false, Some(&slot), i < last)
-                    })
-                    .collect::<Result<_>>()?,
-            )
-        } else if matches!(k.as_str(), "system" | "instructions") {
-            r.walk(v, Some(&k), false, Some(&k), true)?
-        } else {
-            r.walk(v, Some(&k), false, None, false)?
-        };
-        out.insert(k, v);
+    let session = body.as_object().map(|m| proxy_session(kind, m)).unwrap_or_default();
+    let mut r = Redaction { vault, upstream: Some(upstream), session, wrote: HashSet::new() };
+    let mut out = r.request(kind, body)?;
+    if let Value::Object(m) = &mut out {
+        add_note(kind, m);
     }
-    add_note(kind, &mut out);
-    let out = Value::Object(out);
     let scope = scope_of(&out, &r.wrote);
     Ok((out, scope))
+}
+
+/// Redacts a request that Claude Code sends itself, in hook mode. Its session is the one that the hooks name, and every
+/// placeholder written into it restores there from now on.
+pub fn redact_own_request(body: Value, session: &str, vault: &mut Vault) -> Result<Value> {
+    let mut r = Redaction { vault, upstream: None, session: session.to_owned(), wrote: HashSet::new() };
+    let out = r.request(Kind::Anthropic, body)?;
+    let wrote = r.wrote;
+    vault.grant(session, wrote)?;
+    Ok(out)
 }
 
 /// Restores the placeholders of `scope` in a response object and adds the known placeholders it leaves as text to
@@ -1041,18 +1062,22 @@ mod tests {
     fn keeps_the_protocol_fields_of_tool_results() {
         let dir = std::env::temp_dir().join(format!("hb-tool-result-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("lists.json"), r#"{"replace": ["text", "ephemeral"]}"#).unwrap();
+        std::fs::write(dir.join("lists.json"), r#"{"replace": ["text", "ephemeral", "lookup"]}"#).unwrap();
         let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), dir.join("lists.json"), &dir.join("values.json")).unwrap();
+        let cited = json!({"type": "web_search_result_location", "encrypted_index": "lookup"});
         let out = redact_request("test", Kind::Anthropic, json!({"model": "m", "messages": [
             first_message(),
             {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "read_note", "input": {"path": "notes.md"}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": [
-                {"type": "text", "text": format!("Note from {PERSON}"), "cache_control": {"type": "ephemeral"}}]}]},
+                {"type": "text", "text": format!("Note from {PERSON}"), "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_reference", "tool_name": "lookup"}, {"type": "text", "text": "Found it.", "citations": [cited]}]}]},
         ]}), &mut vault)
         .unwrap()
         .0;
         let _ = std::fs::remove_dir_all(&dir);
-        let block = &out["messages"][2]["content"][0]["content"][0];
+        let blocks = &out["messages"][2]["content"][0]["content"];
+        assert_eq!((&blocks[1]["tool_name"], &blocks[2]["citations"][0]), (&json!("lookup"), &cited), "{out}");
+        let block = &blocks[0];
         assert_eq!((&block["type"], &block["cache_control"]["type"]), (&json!("text"), &json!("ephemeral")), "{out}");
         assert!(!block["text"].as_str().unwrap().contains(PERSON), "{out}");
     }

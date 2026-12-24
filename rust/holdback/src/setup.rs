@@ -15,8 +15,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIN_PLUGIN: &str = "0.3.0";
 /// The oldest plugin that carries messages from the workbench to a session.
 const MESSAGE_PLUGIN: &str = "1.1.0";
-/// An older plugin refuses most built-in tools in hook mode.
-const TOOLS_PLUGIN: &str = "1.1.11";
+/// In hook mode an older plugin does not show holdback whole requests, and one from before 1.1.11 refuses most built-in tools.
+const HOOK_PLUGIN: &str = "1.2.0";
+/// The first Claude Code that shows the plugin the requests that it sends, whatever its settings. `SHOWS_REQUESTS` in
+/// `bench/check_hook_tools.py` says the same.
+pub const SHOWS_REQUESTS: &str = "2.1.328";
 const UPDATE_PLUGIN: &str = "claude plugin marketplace update holdback && claude plugin update holdback@holdback";
 /// Where Claude Code finds the plugin. HOLDBACK_MARKETPLACE overrides it, for a local checkout.
 const MARKETPLACE: &str = "Daveyuwang/holdback";
@@ -298,7 +301,7 @@ pub fn codex_needs_key(key: &str) -> String {
 pub fn limits(harnesses: &[&str]) -> Vec<String> {
     let mut out = vec![];
     if harnesses.contains(&"claude") {
-        out.push("Claude Code hook mode, the only mode in the desktop app, does not cover typed prompts or failed tool results; in a terminal, `holdback run claude` uses proxy mode.".to_string());
+        out.push("Claude Code hook mode, the only mode in the desktop app, checks whole requests only in Claude Code 2.1.328 or later and not with a Team or Enterprise account. Otherwise it checks what tools return. In a terminal, `holdback run claude` uses proxy mode.".to_string());
     }
     if harnesses.contains(&"codex") {
         out.push("Codex with ChatGPT sign-in supports session review only (`holdback watch`); proxy mode needs an API key.".to_string());
@@ -375,6 +378,11 @@ fn claude_plugins(bin: &Path) -> Vec<Value> {
         .filter(|p| p["id"].as_str().is_some_and(|id| id.starts_with("holdback@")))
         .cloned()
         .collect()
+}
+
+/// The version of the `claude` command, such as 2.1.355.
+fn claude_version(bin: &Path) -> Option<String> {
+    run_claude(bin, &["--version"])?.split_whitespace().next().filter(|v| v.starts_with(|c: char| c.is_ascii_digit())).map(str::to_string)
 }
 
 pub fn older(version: &str, than: &str) -> bool {
@@ -1611,8 +1619,10 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                             let mut detail = format!("plugin {ver} ({scope} scope), {mode}");
                             if older(ver, MESSAGE_PLUGIN) {
                                 detail += &format!(". The workbench sends messages through plugin {MESSAGE_PLUGIN} or later: {UPDATE_PLUGIN}");
-                            } else if hooks_env && older(ver, TOOLS_PLUGIN) {
-                                detail += &format!(". Hook mode runs search, skills and subagents with plugin {TOOLS_PLUGIN} or later: {UPDATE_PLUGIN}");
+                            } else if hooks_env && older(ver, HOOK_PLUGIN) {
+                                detail += &format!(". Hook mode checks whole requests with plugin {HOOK_PLUGIN} or later: {UPDATE_PLUGIN}");
+                            } else if hooks_env && let Some(client) = claude_version(bin).filter(|v| older(v, SHOWS_REQUESTS)) {
+                                detail += &format!(". Claude Code {client} does not show holdback whole requests: update it to {SHOWS_REQUESTS} or later");
                             }
                             Check::new("harness claude", Some(true), detail, "")
                         }

@@ -476,10 +476,15 @@ async fn start_proxy(port: u16, detached: bool) -> Result<Option<std::process::C
 /// that exits with 2.
 async fn hook(port: u16) -> Result<()> {
     let raw = std::io::read_to_string(std::io::stdin())?;
-    let Some(event) = hook_event(&raw) else {
+    let Some(mut event) = hook_event(&raw) else {
         eprintln!("holdback hook: standard input is not a Claude Code hook event, so holdback cannot answer it");
         std::process::exit(2);
     };
+    let mut raw = raw;
+    if event["hook_event_name"] == "SessionStart" && let Ok(client) = std::env::var("HOLDBACK_CLIENT") {
+        event["client"] = json!(client);
+        raw = event.to_string();
+    }
     let deadline = hook_deadline(event["hook_event_name"].as_str().unwrap_or(""));
     println!("{}", hook_answer(port, &raw, &event, deadline).await);
     Ok(())
@@ -494,7 +499,7 @@ fn hook_event(raw: &str) -> Option<Value> {
 /// that holdback's own answer decides the event.
 fn hook_deadline(event: &str) -> Duration {
     Duration::from_secs(match event {
-        "PostToolUse" => 270,
+        "PostToolUse" | "Request" => 270,
         "MessageDisplay" | "UserPromptSubmit" => 25,
         _ => 100,
     })
@@ -522,7 +527,8 @@ async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) ->
 /// The answer to the start of a session, with a word about a proxy of another version that stays until somebody restarts
 /// it. `session_start.sh` says the same for a session that sends its requests through the proxy.
 fn with_note(text: String, proxy: Option<Value>) -> String {
-    let runs = proxy.and_then(|st| st["version"].as_str().map(str::to_string)).filter(|v| upgrade::stays(v));
+    // one from before 1.2.0 does not check whole requests
+    let runs = proxy.and_then(|st| st["version"].as_str().map(str::to_string)).filter(|v| upgrade::stays(v) || setup::older(v, "1.2.0"));
     let (Some(runs), Ok(mut answer)) = (runs, serde_json::from_str::<Value>(&text)) else { return text };
     let said = answer["systemMessage"].as_str().unwrap_or("").to_string();
     answer["systemMessage"] = json!(format!("{said} The proxy still runs holdback {runs}: `holdback doctor` says how to restart it.").trim());
@@ -551,6 +557,85 @@ async fn ask_hook(port: u16, raw: &str) -> Result<String, hooks::Unanswered> {
         return ask().await;
     }
     answer
+}
+
+/// hook failed: no hook can change what a failed Bash command printed. Claude Code reads that from a file when the command
+/// has ended, and the file is still the standard output of what the command's shell runs last. The plugin has each shell
+/// run this last when its command failed (see `session_start.sh`), so the output is checked in place. Without such a file
+/// there is nothing to do, and in Claude Code's sandbox nothing can be done, because no command there reaches the proxy.
+async fn hook_failed(port: u16) -> Result<()> {
+    if std::env::var_os("SANDBOX_RUNTIME").is_some() {
+        return Ok(());
+    }
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+    let Some((path, mut file)) = claude_output(&session) else { return Ok(()) };
+    let printed = std::fs::read(path)?;
+    // The model gets no more than the first characters of a long output, 30,000 unless the user wants another number.
+    let shown = std::env::var("BASH_MAX_OUTPUT_LENGTH").ok().and_then(|n| n.parse().ok()).unwrap_or(0).max(30_000);
+    let (mut checked, mut characters, mut at) = (Vec::new(), 0, 0);
+    while at < printed.len() && characters < shown {
+        let end = piece_end(&printed, at);
+        let piece = String::from_utf8_lossy(&printed[at..end]);
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": session, "tool_name": "Bash", "tool_input": {},
+            "tool_response": {"stdout": piece, "stderr": "", "interrupted": false}});
+        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(60), ask_hook(port, &event.to_string())).await else {
+            checked = b"[withheld: holdback could not check what this command printed]\n".to_vec();
+            at = printed.len();
+            break;
+        };
+        let answer: Value = serde_json::from_str(&answer)?;
+        let changed = answer.pointer("/hookSpecificOutput/updatedToolOutput/stdout").and_then(Value::as_str);
+        checked.extend(changed.map_or(&printed[at..end], str::as_bytes));
+        characters += changed.unwrap_or(&piece).chars().count();
+        at = end;
+    }
+    if checked != printed[..at] {
+        checked.extend(&printed[at..]);
+        file.set_len(0)?;
+        std::io::Seek::rewind(&mut file)?;
+        std::io::Write::write_all(&mut file, &checked)?;
+    }
+    Ok(())
+}
+
+/// Where a piece of about 32 KB that begins at `at` ends: after a line, or else between two characters.
+fn piece_end(text: &[u8], at: usize) -> usize {
+    let far = (at + 32_768).min(text.len());
+    if far == text.len() {
+        return far;
+    }
+    let line = text[at..far].iter().rposition(|&b| b == b'\n').map(|n| at + n + 1);
+    line.unwrap_or_else(|| (at + 1..=far).rev().find(|&i| text[i] & 0xC0 != 0x80).unwrap_or(far))
+}
+
+/// The file from which Claude Code reads what a Bash command of `session` printed, when it is the standard output here. A
+/// command can send its output to a file of the user, which nobody but the command may change.
+#[cfg(unix)]
+fn claude_output(session: &str) -> Option<(PathBuf, std::fs::File)> {
+    let file = std::fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned().ok()?);
+    let path = path_of(&file)?;
+    let of_claude = path.extension()? == "output" && path.parent()?.ends_with(Path::new(session).join("tasks"));
+    (!session.is_empty() && of_claude && file.metadata().ok()?.is_file()).then_some((path, file))
+}
+
+#[cfg(not(unix))]
+fn claude_output(_: &str) -> Option<(PathBuf, std::fs::File)> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn path_of(file: &std::fs::File) -> Option<PathBuf> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes a path of at most PATH_MAX bytes, with a zero at its end, for a descriptor that is open.
+    let done = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(file), libc::F_GETPATH, path.as_mut_ptr()) };
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    let path: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(path.to_bytes());
+    (done == 0).then(|| path.into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn path_of(file: &std::fs::File) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(file))).ok()
 }
 
 async fn run(agent: &str, args: &[String]) -> Result<i32> {
@@ -713,6 +798,7 @@ async fn main() -> Result<()> {
             let (port, _, rest) = take_options(&args[1..]);
             review(port, rest.iter().any(|a| a == "--masked")).await
         }
+        Some("hook") if args.get(1).is_some_and(|a| a == "failed") => hook_failed(take_options(&args[2..]).0).await,
         Some("hook") => hook(take_options(&args[1..]).0).await,
         Some("doctor") => {
             let (port, _, rest) = take_options(&args[1..]);
@@ -1004,6 +1090,20 @@ mod tests {
             assert!(pre["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains(reason), "{code}: {pre}");
             let post = answer(port, &post_tool_use(), Duration::from_secs(10)).await;
             assert!(post["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap().starts_with("[withheld: "), "{code}: {post}");
+        }
+    }
+
+    /// A long output is checked in pieces, which end after a line or else between two characters and leave nothing out.
+    #[test]
+    fn pieces_of_an_output_cut_no_character() {
+        for text in ["one line\n".repeat(9_000), "把".repeat(30_000), format!("{}\n{}", "a".repeat(40_000), "é".repeat(20_000)), String::new()] {
+            let (bytes, mut at) = (text.as_bytes(), 0);
+            while at < bytes.len() {
+                let end = piece_end(bytes, at);
+                assert!(end > at && end - at <= 32_768 && std::str::from_utf8(&bytes[at..end]).is_ok(), "{at} to {end}");
+                at = end;
+            }
+            assert_eq!(at, bytes.len());
         }
     }
 

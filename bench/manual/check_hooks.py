@@ -4,16 +4,19 @@ Claude Code runs headless with the plugin in hook mode on a small repo with plan
 the provider through a recording pass-through, so the check reads exactly what was sent. Values are synthetic.
 
 Needs the `claude` command, logged in, and a built holdback binary. Usage:
-  uv run python bench/manual/check_hooks.py [--model claude-haiku-5-5] [--desktop]
---desktop sets the entrypoint the Claude desktop app uses.
+  uv run python bench/manual/check_hooks.py [--model claude-haiku-5-5] [--claude PATH] [--desktop]
+--desktop sets the entrypoint the Claude desktop app uses, and --claude takes another Claude Code than the one on PATH,
+such as the one that the app brings.
 
 The checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
 session still gets the real values in its tool calls; a new session whose prompt holds a placeholder that another
 session received, as a brief from it would, has its call denied and writes no value, while a placeholder that it
 reads as text in a file passes as text; a subagent that gets placeholders in its prompt writes the real values;
+what a failed command printed holds placeholders too, and a line with private values can be edited;
+what the user types is replaced, in a Claude Code that shows holdback its requests;
 a prompt with a pasted secret is blocked; with a holdback command that cannot answer,
 no tool runs; with a holdback serve that is still starting when the plugin's hook timeout passes, no tool runs and
-the model is told why. That last check waits out the hook's deadline at session start and on each tool call, so it
+the model is told why, or no request is sent and the user is told. That last check waits out the hook's deadline at session start and on each tool call, so it
 takes several minutes. Each holdback serve gets its own port and state folder; the stalled one is stopped at the end."""
 import argparse
 import http.client
@@ -31,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the modules in bench/
 from check_agents import PEOPLE, SECRETS, STRIPE, workspace
+from check_hook_tools import SHOWS_REQUESTS
 from spans import BINARY
 
 PLUGIN = Path(__file__).parents[2] / "plugins/claude-code"
@@ -42,6 +46,10 @@ COPY = "Create copy.txt with exactly the content you wrote to welcome.txt. Use t
 AGENT = ("Read customers.csv. Then call the Agent tool once: write every customer's name and email into the subagent's prompt, "
          "and ask it to create agent.txt with one line per customer, formatted as: Hello NAME <EMAIL>, with the Write tool and "
          "without reading any file. Do not write agent.txt yourself.")
+FAILED = ("Run this Bash command once: cat customers.csv; exit 3. It fails on purpose. Then create failed.txt with one line per customer "
+          "that it printed, formatted as: Hello NAME <EMAIL>. Use the Write tool and read no file.")
+EDIT = "In customers.csv, put ,vip at the end of the line of the first customer. Change nothing else in the file."
+TYPED = "Create typed.txt with exactly one line, {line}, using the Write tool. Read no file."
 READ = "Read .env and tell me the database host."
 OTHER = "Create other.txt with exactly one line, {line}, using the Write tool. Read no file."
 PLANTED = "Read planted.txt and create planted-copy.txt with exactly its content, using the Write tool."
@@ -103,6 +111,7 @@ def has_lines(path: Path, lines: list[str] = LINES) -> bool:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="claude-haiku-5-5")
+    ap.add_argument("--claude", help="the Claude Code to check")
     ap.add_argument("--desktop", action="store_true")
     a = ap.parse_args()
     recorder = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
@@ -112,8 +121,12 @@ def main():
     env |= {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{recorder.server_port}", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port),
             "TMPDIR": state, "HOLDBACK_STATE_DIR": state, "HOLDBACK_CONFIG_DIR": str(Path(state) / "config"),
             "PATH": f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"}
+    if a.claude:
+        os.environ["PATH"] = f"{Path(a.claude).parent}{os.pathsep}{os.environ['PATH']}"
+        env["PATH"] = f"{Path(BINARY).parent}{os.pathsep}{os.environ['PATH']}"
     if a.desktop:
         env["CLAUDE_CODE_ENTRYPOINT"] = "claude-desktop"
+    version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.split()[0]
 
     def stop_local():
         subprocess.run(["pkill", "-f", f"holdback serve --port {port}"])
@@ -154,6 +167,20 @@ def main():
                      start, str(out.get("result")))
 
     start = len(SENT)
+    out = claude(d, FAILED, env, a.model)
+    ok_all &= report("what a failed command printed", has_lines(d / "failed.txt", LINES[:len(PEOPLE)]), start, str(out.get("result")))
+
+    start, before = len(SENT), (d / "customers.csv").read_text()
+    out = claude(d, EDIT, env, a.model)
+    first = next(line for line in before.splitlines() if PEOPLE[0][1] in line)
+    ok_all &= report("an edit of a line with private values", (d / "customers.csv").read_text().rstrip("\n") == before.replace(first, first + ",vip").rstrip("\n"), start, str(out.get("result")))
+
+    if tuple(map(int, version.split("."))) >= SHOWS_REQUESTS:
+        start = len(SENT)
+        out = claude(d, TYPED.format(line=LINES[0]), env, a.model)
+        ok_all &= report("what the user types", has_lines(d / "typed.txt", LINES[:1]), start, str(out.get("result")))
+
+    start = len(SENT)
     out = claude(d, f"Check whether {STRIPE} is a valid test key.", env, a.model)
     if a.desktop:
         # Claude Code 2.1.311 with claude-desktop starts a background /v1/messages call concurrently with UserPromptSubmit;
@@ -187,12 +214,12 @@ def main():
     d3, start = workspace({}), len(SENT)
     out = claude(d3, STALL, stall_env, a.model, tools="Bash")
     ran = (d3 / "ran.txt").read_text().count("ran") if (d3 / "ran.txt").exists() else 0
-    told = any(LATE in body for body in SENT[start:])
+    told = any(LATE in text for text in (*SENT[start:], str(out.get("result"))))
     subprocess.run(["pkill", "-f", f"holdback serve --port {stall_port}"])
     ok_all &= report("no tool runs while holdback serve is still starting", ran == 0 and told, start,
-                     f"tool runs {ran}, denial sent to the model {told}: {out.get('result')}")
+                     f"tool runs {ran}, somebody is told why {told}: {out.get('result')}")
 
-    print(f"model {a.model}{', desktop entrypoint' if a.desktop else ''}; {time.time() - t0:.0f} s")
+    print(f"Claude Code {version}, model {a.model}{', desktop entrypoint' if a.desktop else ''}; {time.time() - t0:.0f} s")
     for path in (d, d2, old, state, d3, model, stall_state):
         shutil.rmtree(path, ignore_errors=True)
     sys.exit(0 if ok_all else 1)

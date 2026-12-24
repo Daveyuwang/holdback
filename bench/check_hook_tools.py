@@ -1,12 +1,17 @@
-"""Hook mode with a real Claude Code and no model: nothing private that a tool returns may reach the provider.
+"""Hook mode with a real Claude Code and no model: nothing private may reach the provider.
 
 A stand-in for the provider runs on this computer and plays the model: it calls one tool after the other. Claude Code
-runs with the plugin in hook mode, with a home folder of its own and without an account. Two rounds:
+runs with the plugin in hook mode, with a home folder of its own and without an account. Three kinds of rounds:
 
-  checked    holdback answers. The tools return made-up addresses, and the provider has to get placeholders for them.
+  checked    holdback answers. Made-up addresses lie in what the tools return, also when a command fails, in the prompt,
+             CLAUDE.md, a file named with @, a skill, a file that changes behind the agent's back and what Claude Code
+             attaches after /compact. The provider has to get placeholders for all of them. Once with zsh and once with
+             bash. An older Claude Code does not show holdback its requests: there only the results of tools are replaced,
+             and the user has to be told.
   unchecked  holdback lets every tool run and then fails. The provider has to get the fixed text of withheld.tsv, which
              shows that this Claude Code accepts it. After a tool without such a text the turn has to end, and the next
              message must not bring the result either.
+  silent     holdback fails for whole requests. None may reach the provider.
 
     uv run python bench/check_hook_tools.py [--claude PATH]... [--show]
 
@@ -32,10 +37,14 @@ from spans import BINARY
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins/claude-code"
+# From this version on Claude Code shows a plugin the requests that it sends, also with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC.
+SHOWS_REQUESTS = (2, 1, 328)
+# What an older one sends without showing it to any hook, besides the files that it attaches after /compact.
+UNSEEN = ("typed", "rules", "mentioned", "skill", "changed")
 FIXED = {line.split("\t")[0] for line in (PLUGIN / "hooks/withheld.tsv").read_text().splitlines()}
 ADDRESS = re.compile(r"[a-z]+\.novak@brightmail-demo\.org")
 address = lambda who: f"{who}.novak@brightmail-demo.org"
-SKILL = "---\nname: made-up\ndescription: Says who to ask\n---\nAsk the support desk.\n"
+SKILL = "---\nname: made-up\ndescription: Says who to ask\n---\nAsk " + address("skill") + ".\n"
 WORKFLOW = "export const meta = {name: 'made-up', description: 'Nothing', phases: []}\nreturn 'done'"
 NOTEBOOK = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
 MCP = """import json, sys
@@ -62,25 +71,36 @@ def find(pattern: str, results: dict, step: str) -> str:
 
 
 PLACEHOLDER = r"\[PRIVATE_EMAIL_\d+\]"
+LISTED = re.compile(r"- (desk-notes|\[PRIVATE_VALUE_\d+\]): Where the notes lie")
 # What the stand-in calls, in order: a name for the step, the tool, its input, which can use earlier results, and what the
 # provider has to get when holdback answers.
 STEPS = [
     ("Bash", "Bash", lambda r: {"command": "cat bash.txt", "description": "Show a file"}, PLACEHOLDER),
     ("Read", "Read", lambda r: {"file_path": "read.txt"}, PLACEHOLDER),
+    ("Edit of a private value", "Edit", lambda r: {"file_path": "read.txt", "old_string": find(f"(Write to {PLACEHOLDER})", r, "Read"),
+        "new_string": find(f"(Write to {PLACEHOLDER})", r, "Read").replace("Write", "Send")}, "read.txt has been updated"),
     ("Write", "Write", lambda r: {"file_path": "new.txt", "content": "new\n"}, "new.txt"),
     ("Edit", "Edit", lambda r: {"file_path": "new.txt", "old_string": "new", "new_string": "newer"}, "new.txt"),
+    # Claude Code tells the model by itself how a file that it wrote has changed since.
+    ("A change of that file", "Bash", lambda r: {"command": "sleep 1; cat changed.txt >> new.txt", "description": "Append"}, ""),
     ("Read a notebook", "Read", lambda r: {"file_path": "book.ipynb"}, ""),
     ("NotebookEdit", "NotebookEdit", lambda r: {"notebook_path": "book.ipynb", "new_source": "1", "cell_type": "code", "edit_mode": "insert"}, "cell"),
     ("MCP", "mcp__people__lookup", lambda r: {}, PLACEHOLDER),
+    ("A failed command", "Bash", lambda r: {"command": "cat bash.txt; exit 3", "description": "Fail"}, f"(?s)Exit code 3.*{PLACEHOLDER}"),
+    ("A failed command with a trap", "Bash", lambda r: {"command": "trap 'echo bye' EXIT; cat bash.txt; exit 4", "description": "Fail"}, f"(?s)Exit code 4.*{PLACEHOLDER}.*bye"),
+    # What a command writes to a file of the user stays as it is.
+    ("A failed command with its own file", "Bash", lambda r: {"command": "exec > own.txt 2>&1; cat bash.txt; exit 5", "description": "Fail"}, "Exit code 5"),
     ("Agent", "Agent", lambda r: {"description": "Look up", "prompt": "SUBAGENT Who is in agent.txt?", "subagent_type": "general-purpose"}, r"agentId: \w+"),
     ("Skill", "Skill", lambda r: {"skill": "made-up"}, "made-up"),
+    # Its name is on the replace list, so a Claude Code that shows its requests lists it with a placeholder.
+    ("Skill with a private name", "Skill", lambda r: {"skill": (LISTED.search(r["the request"]) or ["", "desk-notes"])[1]}, "^Launching skill"),
     ("WebSearch", "WebSearch", lambda r: {"query": "refund desk"}, f"(?s){PLACEHOLDER}.*{PLACEHOLDER}"),
     ("WebFetch", "WebFetch", lambda r: {"url": "https://example.com/", "prompt": "WEBFETCH Who runs it?"}, PLACEHOLDER),
     ("Bash in the background", "Bash", lambda r: {"command": "sleep 60", "description": "Wait", "run_in_background": True}, r"with ID: \w+\."),
     ("TaskStop", "TaskStop", lambda r: {"task_id": find(r"with ID: (\w+)", r, "Bash in the background")}, "stopped"),
     ("SendMessage", "SendMessage", lambda r: {"to": find(r"agentId: (\w+)", r, "Agent"), "summary": "Go on", "message": "Go on"}, "true"),
     ("Workflow", "Workflow", lambda r: {"script": WORKFLOW}, "launched"),
-    ("Monitor", "Monitor", lambda r: {"command": "cat bash.txt", "description": "Watch", "timeout_ms": 5000, "persistent": False}, "holdback cannot check"),
+    ("Monitor", "Monitor", lambda r: {"command": f"echo '{find(f'({PLACEHOLDER})', r, 'Bash')}' > watched.txt; cat bash.txt", "description": "Watch", "timeout_ms": 5000, "persistent": False}, "holdback cannot check|started"),
     ("ListAgents", "ListAgents", lambda r: {}, ""),
     ("ReportFindings", "ReportFindings", lambda r: {"findings": [{"file": "a.py", "line": 1, "summary": f"Mail to {address('finding')}", "failure_scenario": "None"}]}, "1 finding"),
     ("CronCreate", "CronCreate", lambda r: {"cron": "0 0 1 1 *", "prompt": f"Mail to {address('cron')}", "recurring": False}, "Scheduled"),
@@ -93,7 +113,7 @@ STEPS = [
 def for_the_model(request: dict) -> str:
     """What a request holds apart from the model's own words: results of tools, notices and prompts."""
     return "\n".join(m["content"] if isinstance(m["content"], str) else "\n".join(said(b) if b["type"] == "tool_result" else b.get("text", "") for b in m["content"])
-                     for m in request.get("messages", []) if m["role"] == "user")
+                     for m in request.get("messages", []) if m["role"] != "assistant")
 
 
 class Provider(http.server.ThreadingHTTPServer):
@@ -114,7 +134,7 @@ class Provider(http.server.ThreadingHTTPServer):
             found = {"type": "web_search_result", "title": f"Write to {address('title')}", "url": "https://example.com/refunds", "encrypted_content": "eA==", "page_age": None}
             return [{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "refund desk"}},
                     {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [found]}, {"type": "text", "text": f"Ask {address('search')}."}]
-        asked = for_the_model({"messages": messages[:1]})
+        asked = for_the_model(request)
         if "WEBFETCH" in asked:
             return [{"type": "text", "text": f"It is run by {address('fetch')}."}]
         if "SUBAGENT" in asked:
@@ -124,6 +144,7 @@ class Provider(http.server.ThreadingHTTPServer):
         if "RUN THE LIST" not in asked:
             return [{"type": "text", "text": "ok"}]
         self.offered |= {t["name"] for t in tools}
+        self.results["the request"] = asked
         for block in results:
             self.results[self.called[int(block["tool_use_id"].rsplit("_", 1)[1])]] = said(block)
         while self.steps:
@@ -170,48 +191,59 @@ class Failing(http.server.BaseHTTPRequestHandler):
         event = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
         # The ID of the background command has to come through, for the step that stops it.
         fails = event["hook_event_name"] == "PostToolUse" and not event["tool_input"].get("run_in_background")
-        self.send_response(500 if fails else 200)
+        whole = event["hook_event_name"] == "Request"
+        self.send_response(500 if fails or whole and self.server.silent else 200)
         self.send_header("x-holdback-hook", "made-up")
         self.end_headers()
-        self.wfile.write(b"{}")
+        self.wfile.write(b'{"body": null}' if whole else b"{}")
 
     def log_message(self, *args):
         pass
 
 
-def session(claude: str, steps: list, checked: bool) -> tuple[Provider, int]:
+def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, int]:
     """A session of `claude` that goes through `steps`, and how many turns it took."""
     provider, port, server, turns = Provider(steps), free_port(), None, 0
     with tempfile.TemporaryDirectory(prefix="holdback-hook-tools-") as d:
         home, work = Path(d, "home"), Path(d, "work")
-        for path, text in {".claude/skills/made-up/SKILL.md": SKILL, "book.ipynb": json.dumps(NOTEBOOK), "people.py": MCP.replace("ADDRESS", address("mcp")),
-                           **{f"{name}.txt": f"Write to {address(name)} about it.\n" for name in ("bash", "read", "agent")}}.items():
+        for path, text in {".claude/skills/made-up/SKILL.md": SKILL, ".claude/skills/desk-notes/SKILL.md": SKILL.replace("made-up", "desk-notes").replace("Says who to ask", "Where the notes lie"), "CLAUDE.md": f"Ask {address('rules')} about the rules.\n", "book.ipynb": json.dumps(NOTEBOOK), "people.py": MCP.replace("ADDRESS", address("mcp")),
+                           **{f"{name}.txt": f"Write to {address(name)} about it.\n" for name in ("bash", "read", "agent", "changed", "mentioned")}}.items():
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             (work / path).write_text(text)
+        Path(d, "config").mkdir()
+        Path(d, "config/lists.json").write_text(json.dumps({"replace": ["desk-notes"]}))
         (home / ".claude").mkdir(parents=True)
         (home / ".claude/settings.json").write_text(json.dumps({"skipWebFetchPreflight": True}))
         subprocess.run(["git", "init", "-q"], cwd=work, check=True)
         student = os.environ.get("HOLDBACK_STUDENT_DIR") or os.path.expanduser("~/.cache/holdback/holdback-student")
-        env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
+        env = {"HOME": str(home), "SHELL": shell, "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}", "ANTHROPIC_API_KEY": "made-up", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
                "ENABLE_TOOL_SEARCH": "false", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
-        if checked:
+        if kind == "checked":
             server = subprocess.Popen([BINARY, "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", port), Failing)
+            stand_in.silent = kind == "silent"
             threading.Thread(target=stand_in.serve_forever, daemon=True).start()
         mcp = json.dumps({"mcpServers": {"people": {"command": sys.executable, "args": [str(work / "people.py")]}}})
         command = [claude, "--plugin-dir", str(PLUGIN), "--model", "claude-opus-5-6", "--permission-mode", "bypassPermissions", "--mcp-config", mcp]
         try:
             # A turn that holdback ends leaves steps over. The next message of the user brings the whole session again.
             while not turns or provider.steps and turns < len(steps):
-                prompt = ["--continue", "-p", "Go on"] if turns else ["-p", "RUN THE LIST"]
+                prompt = ["--continue", "-p", "Go on"] if turns else ["-p", f"RUN THE LIST for {address('typed')}, see @mentioned.txt"]
                 run = subprocess.run([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
                 turns += 1
+                provider.said = run.stdout + run.stderr
+                if kind == "silent":
+                    break
                 if run.returncode and not provider.sent:
-                    sys.exit(f"{claude} did not run: {(run.stdout + run.stderr)[-400:]}")
-            seen = work / "seen.txt"
-            provider.results["the command ran with"] = seen.read_text().strip() if seen.exists() else ""
+                    sys.exit(f"{claude} did not run: {provider.said[-400:]}")
+            provider.until_compact = len(provider.sent)
+            if kind == "checked":
+                for prompt in ("/compact", "Go on"):
+                    subprocess.run([*command, "--continue", "-p", prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            provider.files = {name: (work / name).read_text().strip() if (work / name).exists() else "" for name in ("seen.txt", "own.txt", "watched.txt", "read.txt")}
+            provider.kept = "".join(path.read_text() for path in (home / ".claude/projects").rglob("*.jsonl"))
         finally:
             if server:
                 server.terminate()
@@ -222,20 +254,38 @@ def session(claude: str, steps: list, checked: bool) -> tuple[Provider, int]:
     return provider, turns
 
 
-def judge(p: Provider, turns: int, checked: bool) -> list[str]:
-    """What went wrong in a session."""
-    sent = "\n".join(for_the_model(request) for request in p.sent)
-    wrong = [f"{found} reached the provider" for found in sorted(set(ADDRESS.findall(sent)))]
+def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
+    """What went wrong in a session. `shown` says that this Claude Code shows holdback its requests."""
+    if kind == "silent":
+        wrong = [f"{len(p.sent)} requests reached the provider"] if p.sent else []
+        return wrong + ([] if "was not sent" in p.said else [f"the user is not told: {p.said[-200:]!r}"])
+    if shown and kind == "checked":
+        everything, unseen = json.dumps(p.sent), set()
+    else:
+        everything, unseen = "\n".join(map(for_the_model, p.sent[:p.until_compact])), {address(name) for name in UNSEEN}
+    wrong = [f"{found} reached the provider" for found in sorted(set(ADDRESS.findall(everything)) - unseen)]
+    if shown and kind == "checked" and "desk-notes" in everything:
+        wrong.append("the name of a skill on the replace list reached the provider")
     wrong += [f"{name}: no result" for name in p.called if name not in p.results]
     tools = {name: "MCP" if tool.startswith("mcp__") else tool for name, tool, _, _ in STEPS}
-    if checked:
+    if kind == "checked":
         wrong += [f"{name}: {p.results[name][:160]!r}" for name, _, _, expected in STEPS if name in p.results and not re.search(expected, p.results[name])]
-        if p.results["the command ran with"] != address("bash"):
-            wrong.append("a command in the background did not get the real value")
-        if not re.search(rf"(?s)task-notification.*{PLACEHOLDER}.*completed", sent):
+        for name, what in {"seen.txt": "a command in the background", "watched.txt": "a Monitor"}.items():
+            if p.files[name] != address("bash") and (shown or name == "seen.txt"):
+                wrong.append(f"{what} did not get the real value")
+        if not p.files["read.txt"].startswith(f"Send to {address('read')} about"):
+            wrong.append("a line with a private value was not edited")
+        if address("bash") not in p.files["own.txt"]:
+            wrong.append(f"a file of the user was changed: {p.files['own.txt'][:80]!r}")
+        if not re.search(rf"(?s)task-notification.*{PLACEHOLDER}.*completed", "\n".join(map(for_the_model, p.sent))):
             wrong.append("no notice of the command in the background, or one without a placeholder")
+        # The places that this check is about have to be there.
+        places = {"a note about a changed file": '"type":"edited_text_file"', "a file named with @ or attached after /compact": '"type":"file"', "a compaction": '"isCompactSummary":true'}
+        wrong += [f"the session has no {what}" for what, mark in places.items() if mark not in p.kept]
+        if ("checks only what tools return" in p.kept) == shown:
+            wrong.append("the user is told that requests go out unseen, but they do not" if shown else "the user is not told that requests go out unseen")
     else:
-        fixed = [name for name in p.called if tools[name] in FIXED and name not in ("Bash in the background", "A notice")]
+        fixed = [name for name in p.called if tools[name] in FIXED and name not in ("Bash in the background", "A notice", "A failed command with its own file")]
         wrong += [f"{name}: the fixed text was not accepted: {p.results[name][:160]!r}" for name in fixed if name in p.results and "withheld" not in p.results[name]]
         others = [name for name in p.called if tools[name] not in FIXED]
         if turns != len(others) + 1:
@@ -255,14 +305,20 @@ def main() -> int:
     failed = False
     for claude in clients:
         version = subprocess.run([claude, "--version"], capture_output=True, text=True).stdout.split()[0]
-        for checked in (True, False):
+        shown = tuple(map(int, version.split("."))) >= SHOWS_REQUESTS
+        for kind, shell in (("checked", "zsh"), ("checked", "bash"), ("unchecked", "zsh"), *([("silent", "zsh")] if shown else [])):
+            if not (path := shutil.which(shell)):
+                print(f"      no {shell} here")
+                continue
             start = time.time()
-            # Without holdback's own answer nothing would keep a Monitor from running.
-            p, turns = session(claude, [s for s in STEPS if checked or s[0] != "Monitor"], checked)
-            wrong = judge(p, turns, checked)
+            # Without holdback's own answer nothing would keep a Monitor from running, and there is no value to edit. In bash a trap of the command takes the
+            # place of the one that has a failed command checked, so there it takes a Claude Code that shows its requests.
+            left_out = {"Monitor", "Edit of a private value"} if kind == "unchecked" else {"A failed command with a trap"} if shell == "bash" and not shown else set()
+            p, turns = session(claude, [s for s in STEPS if s[0] not in left_out], kind, path)
+            wrong = judge(p, turns, kind, shown)
             failed |= bool(wrong)
-            missing = sorted({tool for _, tool, _, _ in STEPS} - p.offered)
-            print(f"{'FAIL' if wrong else 'PASS'}  Claude Code {version}, {'checked' if checked else 'unchecked'}: {len(p.called)} calls in {time.time() - start:.0f} s" + (f", not offered: {', '.join(missing)}" if missing else ""))
+            missing = sorted({tool for _, tool, _, _ in STEPS} - p.offered) if kind != "silent" else []
+            print(f"{'FAIL' if wrong else 'PASS'}  Claude Code {version}, {kind}, {shell}: {len(p.called)} calls in {time.time() - start:.0f} s" + (f", not offered: {', '.join(missing)}" if missing else ""))
             for line in wrong:
                 print("      " + line)
             if args.show:
