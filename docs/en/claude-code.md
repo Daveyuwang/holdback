@@ -57,7 +57,7 @@ holdback then checks what a tool returns before the model reads it, and restores
 
 ## What hook mode does not cover
 
-- The system prompt, your instruction files and ordinary typed text are sent as is, including your user name in paths and your account email. When the local process answers within 25 seconds, `UserPromptSubmit` blocks the main prompt if it detects a high-confidence secret such as an API key or connection password. If the hook reports an invalid or unreadable correction list, it also blocks the main prompt. With a missing executable, an incompatible hook or server, failed authentication or an unanswered check, the prompt can be sent unchecked. Claude Code can also send the prompt in a background request before the hook answers. With Claude Code 2.1.311 this happened both in headless `claude -p` sessions and under the desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`). Typed secrets are not reliably protected in hook mode: put them in a file, which hook mode redacts when a tool reads it, or use proxy mode.
+- The system prompt, your instruction files, the text of skills and ordinary typed text are sent as is, including your user name in paths, your account email and the output of commands inside a skill. When the local process answers within 25 seconds, `UserPromptSubmit` blocks the main prompt if it detects a high-confidence secret such as an API key or connection password. If the hook reports an invalid or unreadable correction list, it also blocks the main prompt. With a missing executable, an incompatible hook or server, failed authentication or an unanswered check, the prompt can be sent unchecked. Claude Code can also send the prompt in a background request before the hook answers. With Claude Code 2.1.311 this happened both in headless `claude -p` sessions and under the desktop entrypoint (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`). Typed secrets are not reliably protected in hook mode: put them in a file, which hook mode redacts when a tool reads it, or use proxy mode.
 - A failed tool call sends its error output as is. Claude Code does not let a hook change it. holdback tells you when such output held private values.
 - A successful `ToolSearch` result passes through whole and unchecked, so that the client keeps its tool references. Binary data and tool definitions are not checked either.
 
@@ -65,11 +65,13 @@ holdback then checks what a tool returns before the model reads it, and restores
 
 | Tools | In hook mode |
 | --- | --- |
-| `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `AskUserQuestion`, `NotebookEdit` | They work, and get the real values for the placeholders that this session was given |
-| `TodoWrite`, `ToolSearch` and MCP tools (`mcp__*`) | They work, and get the placeholders |
-| All other built-in tools, such as `Agent` and `WebSearch` | They are refused, because no way to hold back their output is verified |
+| `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `AskUserQuestion`, `NotebookEdit`, `SendUserFile`, `EnterWorktree`, `LSP` | They work, and get the real values for the placeholders that this session was given |
+| All other built-in tools, such as `Agent`, `Skill` and `WebSearch`, and MCP tools (`mcp__*`) | They work, and get the placeholders |
+| `Monitor` | It is refused, because what it reports reaches the model without passing a hook. The model can run the command with `Bash` in the background and read its output file |
 
-holdback checks the successful output of these tools before the model reads it, except for `ToolSearch`. If it cannot inspect a result or keep its data keys apart, the model gets a replacement in the tool's own format. Fixed words of a format, such as `Read.type` and `Grep.mode`, stay as they are, even if they are on your replace list.
+holdback checks the successful output of these tools before the model reads it, except for `ToolSearch`. If it cannot inspect a result or keep its data keys apart, the model gets a replacement in the tool's own format. For the most common tools this replacement is fixed, and a check with the real client shows that Claude Code accepts it. For any other tool holdback takes the texts and numbers out of the result, ends the turn and tells you. Fixed words of a format, such as `Read.type` and `Grep.mode`, and the IDs of tasks and agents stay as they are, even if they are on your replace list.
+
+When a command ends in the background, Claude Code tells the model its description, or the command itself when it has none. holdback leaves the placeholders in that text.
 
 ## Sessions and placeholders
 

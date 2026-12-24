@@ -88,7 +88,9 @@ holdback run dsh tui
 
 在 Linux x86-64 上，构建 `cca7c19` 用 12 月 7 日的这些版本，在本地服务上通过了九种代理配置。每个客户端还通过真实服务商新建了一个文件，并改正了另一个：Claude Code 用 Anthropic，Codex 用百炼的 Qwen，OpenCode 和 DeepSeek Harness 用 DeepSeek。代理用 `gpt-5.4` 通过了 OpenAI Responses 的真实工具调用。Codex 搭配 GPT 模型还没有验证，因为测试账号的月度额度用完，OpenAI 拒绝了请求。
 
-钩子模式在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，Sonnet 还测了桌面应用的入口：本地文件里是真实值，恢复会话后的请求里没有预埋的值，被拒绝的 `Agent` 调用也没有写出文件。这些检查要调用真实模型，不是每个版本都会跑。
+钩子模式在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，Sonnet 还测了桌面应用的入口：本地文件里是真实值，恢复会话后的请求里没有预埋的值。这些检查要调用真实模型，不是每个版本都会跑。
+
+`bench/check_hook_tools.py` 不需要模型：一个本地服务代替服务商，让 Claude Code 依次调用 18 个工具，一轮由 holdback 正常检查，一轮让它在每个工具之后失败。在 2.1.311 和 2.1.355（2026-12-24 桌面应用里的版本）上，预埋的地址都没有到达服务商。
 
 ## 平台
 

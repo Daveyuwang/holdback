@@ -88,7 +88,9 @@ Set the client's base URL to `http://127.0.0.1:8787/<upstream>`, followed by the
 
 On Linux x86-64, build `cca7c19` passed nine proxy setups against a local server with the versions of December 7. Each client also created a file and corrected another one through a real provider: Claude Code with Anthropic, Codex with Qwen on Bailian, OpenCode and DeepSeek Harness with DeepSeek. The proxy passed a real tool call of the OpenAI Responses API with `gpt-5.4`. Codex with a GPT model is not verified, because OpenAI declined its requests under the test account's monthly limit.
 
-Hook mode passed its checks on Claude Code 2.1.311 with Haiku 5.5 and Sonnet 5.5, and with Sonnet also in the desktop app's mode: local files held the real values, the resumed request held none of the planted ones, and a refused `Agent` call wrote no file. These checks call real models and are not part of every release.
+Hook mode passed its checks on Claude Code 2.1.311 with Haiku 5.5 and Sonnet 5.5, and with Sonnet also in the desktop app's mode: local files held the real values, and the resumed request held none of the planted ones. These checks call real models and are not part of every release.
+
+`bench/check_hook_tools.py` needs no model. A stand-in for the provider lets Claude Code call 18 tools, once with a holdback that answers and once with one that fails after each tool. With 2.1.311 and 2.1.355, the version of the desktop app on 2026-12-24, no planted address reached the provider.
 
 ## Platforms
 

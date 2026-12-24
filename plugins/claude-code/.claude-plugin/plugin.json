@@ -1,5 +1,5 @@
 {
   "name": "holdback",
-  "version": "1.1.10",
+  "version": "1.1.11",
   "description": "Shows what a session left open and brings your reply back to it. Keeps private values and secrets on your machine: starts the local privacy proxy, or protects sessions the proxy cannot route with hook mode."
 }

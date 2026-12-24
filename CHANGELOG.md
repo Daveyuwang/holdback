@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.11
+
+Hook mode, which protects sessions in the Claude desktop app, no longer keeps the agent from its tools.
+
+- **Search, skills and subagents work in hook mode.** Since 0.7.0 holdback refused all built-in tools there but ten, among
+  them `WebSearch`, `WebFetch`, `Skill` and `Agent`. Now they run, and holdback checks what they return. When it cannot check
+  a result, the model gets none of it. [Tools in hook mode](docs/en/claude-code.md#tools-in-hook-mode)
+- **Fix: the end of a background command shows no real values.** Claude Code then tells the model the description of the
+  command, or the command itself, and hook mode had put the real values into both. Now this text keeps the placeholders.
+- **Fix: a background command can be stopped.** Its ID can look like a key, so the model got a placeholder for it and could
+  not stop the command. IDs that Claude Code makes now stay as they are.
+- **Only `Monitor` is refused.** What it reports reaches the model without passing a hook. holdback tells the model to run the
+  command with `Bash` in the background and to read its output.
+- **Checked with the real client.** `bench/check_hook_tools.py` lets the installed Claude Code call 18 tools without a model
+  or an account. It passes with 2.1.311 and with 2.1.355, the version in the desktop app.
+
+Update the plugin as well: an older one still refuses these tools. [What an update needs](docs/en/install.md#update)
+
 ## 1.1.10
 
 - **Fix: the link that holdback prints opens from inside an app.** An app whose terminal shows the link is another site to
