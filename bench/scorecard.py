@@ -83,6 +83,8 @@ TABLES = [
 ]
 UNITS = {f"proxy.{k}": unit for k, (_, unit) in latency.ROWS.items()} | {"page.memory": "MB", "page.weight": "KB", "page.program": "MB"}
 SHARES = {"texts.left": credential_eval.LEFT, "texts.changed": credential_eval.CHANGED}
+# The system counts processor time in steps of 10 ms, and these are measured over a fifth of a minute.
+LEAST = {"page.idleCpu": 50, "page.awayCpu": 50}
 
 
 def sessions(program: Path) -> dict:
@@ -149,6 +151,8 @@ def shown(got: dict, key: str, lang: str) -> str:
         return words["refused"]
     if not unit:
         return f"{value[0] if isinstance(value, list) else value:,}"
+    if value < LEAST.get(key, 0):
+        return f"< {LEAST[key]} {words.get(unit, unit)}"
     return f"{value:,.0f} {words.get(unit, unit)}" if value >= 100 else f"{value:.1f} {words.get(unit, unit)}"
 
 

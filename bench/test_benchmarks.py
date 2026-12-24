@@ -145,11 +145,12 @@ class BenchmarkChecks(unittest.TestCase):
         asked = {key for _, _, rows in scorecard.TABLES for key in rows}
         self.assertEqual({k for k in asked if k.startswith(("proxy.", "page."))} - known, set())
         old = {"sessions.done": [8, 900], "page.seen": 3612.4, "page.memory": 38.04, "proxy.pictures": None, "proxy.resent": 0.21}
-        new = old | {"sessions.done": [0, 900], "page.enter": 17.0, "proxy.pictures": 8.13}
+        new = old | {"sessions.done": [0, 900], "page.enter": 17.0, "page.awayCpu": 0, "proxy.pictures": 8.13}
         found = {"names": ["1.1.0", "1.1.9"], "got": [old, new], "limits": {"sessions.done": 0, "page.seen": 1200, "page.memory": 90}}
         en, zh = ("\n".join(scorecard.tables(found, lang)) for lang in ("en", "zh"))
         for row in ("Finished work shown as open, of 900 sessions | 8 | 0 | 0 |", "From a step of the agent to the page | 3,612 ms | 3,612 ms | 1,200 ms |",
-                    "From a click on another project to its picture | – | 17.0 ms | – |", "Memory of holdback | 38.0 MB | 38.0 MB | 90.0 MB |",
+                    "From a click on another project to its picture | – | 17.0 ms | – |", "The same with the page out of sight | – | < 50 ms | – |",
+                    "Memory of holdback | 38.0 MB | 38.0 MB | 90.0 MB |",
                     "Request with 5 MB of pictures | refused | 8.1 ms | – |", "The same message again | 0.2 ms | 0.2 ms | – |"):
             self.assertIn(row, en)
         self.assertIn("agent 走一步，到页面显示出来 | 3,612 毫秒 | 3,612 毫秒 | 1,200 毫秒 |", zh)
