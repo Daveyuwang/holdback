@@ -1,6 +1,6 @@
 # Linux build, lint, and the tests of both detectors, including their parity with ONNX Runtime and PyTorch. macOS is
-# checked locally before each push. The audit job checks the Rust and npm dependencies. The docs job builds the
-# documentation site, and `main` publishes it.
+# checked locally before each push. The speed job times this commit beside the last release. The audit job checks the
+# Rust and npm dependencies. The docs job builds the documentation site, and `main` publishes it.
 name: ci
 on:
   push:
