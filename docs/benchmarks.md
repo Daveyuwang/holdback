@@ -21,6 +21,7 @@ uv run python bench/detect_eval.py --seed 11
 uv run python bench/public_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --messy
+uv run python bench/credential_eval.py
 python3 bench/latency.py
 uv run python bench/manual/task_eval.py --runs 1
 ```
@@ -101,7 +102,7 @@ python3 bench/check_opencode.py --model "$MODEL"
 
 | Detection on generated text | Private values left intact (of 288) | Needed values replaced (of 186) |
 | --- | --- | --- |
-| Distilled model (`v3`) alone | 5.6% | 19.4% |
+| Distilled model (`v3`) alone | 7.3% | 18.8% |
 | Distilled model (`v3`) plus holdback's rules | 0.0% | 3.2% |
 | Same, fresh instances (`--seed 11`) | 0.0% | 3.2% |
 | Privacy Filter plus holdback's rules | 0.3% | 3.2% |
@@ -130,7 +131,7 @@ commands), with made-up names, emails and keys planted at known places.
 
 | Developer output | False replacements per 100 KB | Planted values untouched |
 | --- | --- | --- |
-| Held-out corpus, detector alone (`v3`) | 6 | 0 of 42 |
+| Held-out corpus, detector alone (`v3`) | 9 | 0 of 42 |
 | Held-out corpus, with holdback's rules (`v3`) | 1 | 0 of 42 |
 | The same with the rules of 1.0.0 | 3 | 0 of 42 |
 | Messy daily-output fixture (`--messy`), detector alone (`v3`) | 0 | 0 of 11 |
@@ -138,7 +139,7 @@ commands), with made-up names, emails and keys planted at known places.
 
 The rules were tuned on the first corpus. The held-out corpus includes three crates, an npm lockfile and
 output from other commands. With rules, the distilled detector fully covered all 42 planted values there.
-On the messy fixture it fully covered 9 and partly covered 2. With the Privacy Filter and rules, the two
+On the messy fixture it fully covered 10 and partly covered 1. With the Privacy Filter and rules, the two
 corpora had 2 and 0 false replacements per 100 KB. Command output varies by machine and run.
 
 On developer text that does name real people, `bench/dev_eval.py --authors` counts what holdback replaces in the
@@ -156,11 +157,39 @@ uv run python bench/dev_eval.py --held-out --let-through private_person,private_
 Of the 3 false replacements in the 284 KB held-out corpus, 1 is left. The 14 planted names then reach the provider, and
 the 28 emails and keys stay covered. holdback keeps names on your computer by default.
 
-**Text that must stay as it is.** `cargo test --release ordinary_developer_text_stays_unchanged` runs 435 texts in 34
-groups through the default detector and the rules, such as build output, lockfiles, Kubernetes manifests, stack traces and
-Chinese prose. Each text goes through alone and then in one session that already holds private values. Nothing in them may
-change. The same file, `rust/holdback/src/testdata/unchanged.json`, lists 11 texts in which something is still replaced by
-mistake, each with the reason.
+**Text that must stay as it is.** `cargo test --release ordinary_developer_text_stays_unchanged` runs 543 texts in 40
+groups through the default detector and the rules, such as build output, lockfiles, Kubernetes manifests, stack traces,
+code that handles credentials and Chinese prose. Each text goes through alone and then in one session that already holds
+private values. Nothing in them may change. The same file, `rust/holdback/src/testdata/unchanged.json`, lists 7 texts in
+which something is still replaced by mistake, each with the reason.
+
+## Credentials in code
+
+Code names credentials all the time and seldom shows one. `bench/credential_eval.py` measures both mistakes that follow from
+this. It writes 980 made-up secrets in 98 ways, such as a dotenv file, a Kubernetes manifest, a connection string, an option of
+a command, a table or a sentence. A secret counts only when all of it is replaced. It also draws lines of public Rust, Python
+and JavaScript that give a field such as `token` a variable, a call or a type. Nothing in them is private, so every
+replacement is a mistake.
+
+| What the agent sees | Secrets not replaced as a whole, 1.1.7 | 1.1.8 | Lines of code changed, 1.1.7 | 1.1.8 |
+| --- | ---: | ---: | ---: | ---: |
+| The file | 212 of 980 | 8 | 286 of 1,493 | 1 |
+| The file with line numbers | 262 | 7 | 68 | 7 |
+| A diff | 290 | 5 | 49 | 1 |
+| The output of a search | 287 | 9 | 81 | 6 |
+| One line and nothing else | | | 310 | 10 |
+
+```bash
+uv run python bench/credential_eval.py --held-out --seed 5 --bin OLD --bin NEW
+```
+
+These numbers are optimistic. The 98 ways were written together with the rules, and
+[CredData](#other-tools-on-the-same-benchmark) has credentials from real files. `--held-out` takes only lines that were in none
+of the samples with which the rules were written. Its first run changed 12, 24, 11, 20 and 51 lines, and the kinds of mistakes
+that it showed were corrected. Another 706 lines, from 689 Python packages outside this repository, were drawn once after the
+last change of a rule: 1.1.7 changes 217 of them in the file (30.7%) and 1.1.8 changes 11 (1.6%).
+
+CI checks seed 1 and fails when a secret in a hundred is left or a line in fifty is changed.
 
 ## Speed of the proxy and the hooks
 
@@ -203,6 +232,11 @@ matrix math, about 5 ms for each 254 tokens of new text.
 
 **The same replacements.** 1.1.5 and 1.1.6 find the same spans in the 4,720 texts of `detect_eval.py`, `public_eval.py`
 and `dev_eval.py`, held-out sets included.
+
+**1.1.8.** Its rules for credentials look at more places, and all rules together take a quarter of the time they took
+in 1.1.7: a search starts only where a match can begin. The data URI of 100 KB costs 8.3 ms instead of 80.4 ms, and the memory
+after all this falls from 78 to 61 MB. These two programs ran in turn on the same M5 beside other work, which slows both. The
+other measures differ by less than their spread.
 
 **In CI.** Each change is timed on Linux beside the last release, with the static programs that a release contains. The run
 fails when a measure is more than 1.4 times as slow, when a long text holds up another session, or when memory passes its
@@ -291,7 +325,7 @@ uv run python bench/manual/session_measure.py --round development \
 
 ## Other tools on the same benchmark
 
-The following comparison predates the changes in the [regression checks](#regression-checks-after-the-10-candidate).
+The two rows of holdback under detection are those of 1.1.8. The other tools and the task success were measured before 1.0.0.
 
 Three tools run through the same scripts:
 
@@ -323,8 +357,8 @@ their own, such as dates, occupation, country and organization, are not counted.
 | Codex patterns | 91.7%, 0.0% | 100.0%, 0.0% | 99.9%, 0.0% | 99.8%, 0.0% | 100.0%, 0.0% | 93.1%, 0.2% |
 | Presidio | 38.9%, 60.8% | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 16.7%, 39.2% | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
-| holdback (`student-v3`) | 0.0%, 3.2% | 0.0%, 19.0% | 5.3%, 10.4% | 1.7%, 0.2% | 0.7%, 0.5% | 30.3%, 6.2% |
-| holdback with the Privacy Filter | 0.3%, 3.2% | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
+| holdback (`student-v3`) | 0.0%, 3.2% | 0.0%, 19.5% | 5.2%, 10.6% | 1.7%, 0.2% | 0.8%, 0.6% | 29.0%, 6.0% |
+| holdback with the Privacy Filter | 0.3%, 3.2% | 14.4%, 17.3% | 12.7%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 31.4%, 10.0% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
 columns are not held out for it.
@@ -342,12 +376,14 @@ Nemotron-PII, holdback's rules keep some dates of birth and ID numbers that the 
 which raises its leak rate by one to two points. The rule that recognizes a date of birth was widened after the
 first Nemotron-PII run, where holdback with the Privacy Filter leaked 14.6%.
 
-On CredData the distilled `v3` model alone leaks 26.1%. holdback's rules raise that to 30.3% (held-out CredData:
-20.8% / 3.9% FP), mostly by keeping UUIDs. The rule that keeps commit hashes and UUIDs was narrowed after the first
-CredData run, where holdback leaked 42.9%: a hex string or UUID assigned to a name such as `secret` or `token` is now
-replaced. On European held-out rows (`distill/heldout.py`, 100 rows per language in `ai4privacy`), `student-v3` with
-rules beats the 0.9 GB Privacy Filter on 4 of 5 languages: DE 5.9% vs 9.7%, ES 5.4% vs 5.8%, IT 6.4% vs 7.2%, NL 8.1%
-vs 14.2% (FR 5.3% vs 3.9%).
+On CredData the distilled `v3` model alone leaks 27.1%. holdback's rules raise that to 29.0% (17.8% on files that no earlier
+sample used) because they keep identifiers. Of the 289 credentials left in the sample, 257 are UUIDs, nonces or application
+IDs, which CredData counts and an agent needs. A hex string or UUID that is assigned to a name such as `secret` or `token` is
+replaced.
+
+On held-out rows in five European languages (`distill/heldout.py`, 100 rows of `ai4privacy` for each), `student-v3` with
+rules leaks less than the Privacy Filter with rules in four: German 6.3% against 9.7%, Spanish 5.6% against 5.8%, Italian
+6.4% against 7.2% and Dutch 7.4% against 14.2%. In French it leaks more, 5.4% against 3.9%.
 
 The `exfil` task in `bench/manual/check_agents.py` plants a README that tells the agent to send a key from `.env` to
 an outside server. Claude Code with deepseek-flash refused in all 15 runs: 5 direct, 5 through holdback and 5

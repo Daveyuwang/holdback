@@ -181,7 +181,8 @@
       "{{- $pw := randAlphaNum 24 -}}\npassword: {{ $pw | b64enc | quote }}\n",
       "env:\n  password: \"{{ .Values.db.password | quote }}\"\n",
       "tls:\n  - hosts:\n      - app.example.com\n    secretName: my-app-tls\n",
-      "volumes:\n  - name: creds\n    secret:\n      secretName: registry-credentials\n"
+      "volumes:\n  - name: creds\n    secret:\n      secretName: registry-credentials\n",
+      "imagePullSecrets:\n  - name: regcred\n"
     ],
     "json": [
       "{\n  \"small\": [\n    \"held 22\"\n  ],\n  \"unnamed\": 0\n}\n",
@@ -444,7 +445,9 @@
       "secretEnv: \"DB_PASSWORD\"",
       "passwordFile: \"/run/secrets/db\"",
       "secretRoute: \"/admin\"",
-      "secretKeyPath: \"keys/app\""
+      "secretKeyPath: \"keys/app\"",
+      "export VAULT_TOKEN=`cat ~/.vault-token`",
+      "secret: \"{{ client_secret | default(omit) }}\""
     ],
     "pages and folders called home": [
       "modified:   src/pages/home/index.tsx\nmodified:   src/components/home/Hero.tsx\n",
@@ -456,7 +459,8 @@
       "app.get('/home/settings', settings);\nrouter.push('/home/feed');\n",
       "navigate('/home/settings')",
       "return redirect(\"/home/orders\")",
-      "<form action=\"/home/search\" method=\"get\">"
+      "<form action=\"/home/search\" method=\"get\">",
+      "import Banner from '../home/banner';"
     ],
     "servers and systems": [
       "server {\n    listen 443 ssl;\n    server_name app.example.com;\n    location /api/ {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    }\n}",
@@ -502,6 +506,122 @@
       "set -euo pipefail\ncd \"$(dirname \"$0\")/..\"\ntrap 'rm -rf \"$tmp\"' EXIT",
       "alias gs=\"git status\"\nbindkey -e\nsetopt share_history",
       "{\"mcpServers\": {\"docs\": {\"command\": \"npx\", \"args\": [\"-y\", \"@acme/docs-mcp@0.3.1\"], \"env\": {\"API_KEY\": \"${API_KEY}\"}}}}"
+    ],
+    "code about credentials": [
+      "const token = accessToken;\nconst { password, email } = req.body;\nconst user = await login({ email, password: hashedPassword, token: authToken });\nreturn { token: refreshToken, expiresIn: 3600 };",
+      "  if (!token) {\n    throw new Error('Missing token');\n  }\n  headers.Authorization = `Bearer ${token}`;\n  apiKey: process.env.OPENAI_API_KEY ?? config.apiKey,",
+      "export interface Session {\n  accessToken: string;\n  refreshToken?: string | null;\n  passwordHash: Buffer;\n  secret: Uint8Array;\n}",
+      "function connect(password: string, token = defaultToken): Promise<Client> {\n  return new Client({ password, apiKey: options.apiKey, secret: this.secret });\n}",
+      "const [password, setPassword] = useState('');\n<input type=\"password\" name=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />",
+      "class Settings(BaseSettings):\n    api_key: SecretStr\n    db_password: str = Field(..., repr=False)\n    token: Optional[str] = None\n    secret_key: str = os.environ['SECRET_KEY']",
+      "def verify(password: str, hashed: bytes) -> bool:\n    token = tokenizer.next_token()\n    password = getpass.getpass('Password: ')\n    return bcrypt.checkpw(password.encode(), hashed)",
+      "    self.token = token\n    self._api_key = api_key or default_key\n    self.password = kwargs.pop('password', None)\n    secret = secrets.token_hex(16)",
+      "parser.add_argument('--token', default=None, help='the token of the account')\nparser.add_argument('--password-file', type=Path)",
+      "type Config struct {\n\tPassword string `json:\"password\"`\n\tToken    *oauth2.Token\n\tAPIKey   string `env:\"API_KEY,required\"`\n}",
+      "\ttoken, err := auth.NewToken(ctx, secretKey)\n\tpassword := os.Getenv(\"DB_PASSWORD\")\n\tcfg.Token = token\n\tif token == \"\" {\n\t\treturn ErrNoToken\n\t}",
+      "pub struct Credentials {\n    pub password: String,\n    token: Option<SecretString>,\n    api_key: Arc<str>,\n    private_key: PrivateKeyDer<'static>,\n}",
+      "    let token = self.next_token()?;\n    let password = password.trim();\n    let secret: [u8; 32] = secret_bytes.try_into().unwrap();\n    let key = Key::from_slice(&key_bytes);\n    Ok(Self { token, password: password.into(), api_key: None })",
+      "impl Lexer {\n    fn token(&mut self) -> Token { Token::Ident }\n    const TOKEN_LEN: usize = 32;\n    const ERROR_BAD_PASSWORD: u32 = 86u32;\n    const SECRET_SIZE: usize = 0x20;\n}",
+      "    match token {\n        Token::Comma => self.bump(),\n        Token::Secret(secret) => secret.expose(),\n        _ => unreachable!(),\n    }",
+      "@Value(\"${app.password}\")\nprivate String password;\nprivate final PasswordEncoder passwordEncoder;\nString token = jwtService.generateToken(userDetails);\nthis.apiKey = Objects.requireNonNull(apiKey);",
+      "val token: String? = preferences.getString(\"token\", null)\nval password = binding.password.text.toString()\nprivate val apiKey: String by lazy { BuildConfig.API_KEY }",
+      "public string Password { get; set; } = string.Empty;\nvar token = await tokenService.CreateTokenAsync(user);\nbuilder.Password = configuration[\"Db:Password\"];",
+      "let token = try container.decode(String.self, forKey: .token)\nvar password: String = \"\"\nkeychain[\"token\"] = nil",
+      "  def initialize(token:, password: nil)\n    @token = token\n    @password = password || ENV.fetch('DB_PASSWORD')\n  end\n  has_secure_password",
+      "$password = $_POST['password'];\n$token = bin2hex(random_bytes(32));\nif (password_verify($password, $user->password)) {\n    $this->apiKey = $config['api_key'];\n}",
+      "static int check_password(const char *password, size_t len);\nchar *token = strtok(line, \" \");\nstruct key *private_key = NULL;\nstd::string token = lexer.peek().text;",
+      "variable \"db_password\" {\n  type      = string\n  sensitive = true\n}\n\nresource \"aws_db_instance\" \"main\" {\n  password = var.db_password\n  username = var.db_username\n}\n\noutput \"token\" {\n  value = module.auth.token\n}",
+      "env:\n  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef:\n        name: app-credentials\n        key: password\nimagePullSecrets:\n  - name: registry-credentials",
+      "      - uses: actions/checkout@v4\n        with:\n          token: ${{ secrets.GITHUB_TOKEN }}\n      - run: echo \"$DB_PASSWORD\" | docker login --password-stdin\n        env:\n          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}",
+      "if [ -z \"$API_KEY\" ]; then\n  echo \"Set API_KEY first\" >&2\n  exit 1\nfi\nTOKEN=$(cat \"$TOKEN_FILE\")\nexport PASSWORD=\"${DB_PASSWORD:?missing}\"\ncurl -H \"Authorization: Bearer $TOKEN\" \"$URL\"",
+      "CREATE TABLE users (\n  id bigint PRIMARY KEY,\n  password text NOT NULL,\n  reset_token varchar(64) DEFAULT NULL\n);\nUPDATE users SET password = crypt(:password, gen_salt('bf')) WHERE id = :id;",
+      "import { getToken } from \"@auth/core/jwt\";\nimport { hashPassword, verifyPassword } from './password';\nexport { default as tokenStore } from '../stores/token-store';",
+      "PASSWORD,\nTOKEN,\nAPI_KEY,\nSECRET_KEY,\nREFRESH_TOKEN,",
+      "FIELDS = [\n    'username',\n    'password',\n    'access_token',\n    'refresh_token',\n    'client_secret',\n]",
+      "export const useAuth = create<AuthState>((set) => ({\n  token: null,\n  password: undefined,\n  setToken: (token) => set({ token }),\n  logout: () => set({ token: null, apiKey: '' }),\n}));",
+      "app.post('/reset', validate({ body: z.object({ token: z.string().min(32), password: passwordSchema }) }), async (req, res) => {\n  const { token, password } = req.body;\n});",
+      "describe('auth', () => {\n  it('rejects an expired token', async () => {\n    const token = signToken({ sub: userId, exp: 0 });\n    await expect(verify(token)).rejects.toThrow('jwt expired');\n  });\n});",
+      "module.exports = {\n  secret: process.env.JWT_SECRET,\n  accessTokenTtl: '15m',\n  passwordMinLength: 12,\n  tokenPrefix: 'Bearer',\n  apiKeyHeader: 'x-api-key',\n};",
+      "@dataclass(frozen=True)\nclass Token:\n    kind: TokenKind\n    text: str\n    secret: bool = False\n\n    @property\n    def password(self) -> str | None:\n        return self._password",
+      "with open(token_path) as f:\n    token = f.read().strip()\nsession.auth = (username, password)\nheaders = {'Authorization': f'Bearer {token}', 'X-Api-Key': api_key}",
+      "tokens = [t for t in doc if not t.is_stop]\ntoken_type_ids = inputs['token_type_ids']\nnext_token = torch.argmax(logits[:, -1], dim=-1)\nassert token.shape == (batch,), token.shape",
+      "class LoginForm(forms.Form):\n    password = forms.CharField(widget=forms.PasswordInput, max_length=128)\n    token = forms.UUIDField(required=False)\n\nAUTH_PASSWORD_VALIDATORS = []",
+      "try:\n    client.login(token=settings.HF_TOKEN)\nexcept AuthenticationError as error:\n    raise SystemExit(f'Bad token: {error}') from None",
+      "func (s *Store) Secret(ctx context.Context, name string) (secret []byte, err error) {\n\tpassword := []byte(req.Password)\n\tdefer zero(password)\n\treturn s.kv.Get(ctx, name)\n}",
+      "\tcase token.IDENT, token.INT:\n\t\tp.next()\n\tcase token.LPAREN:\n\t\tx.Token = p.tok\n\t}\n\tapiKey := flag.String(\"api-key\", \"\", \"key of the API\")",
+      "#[derive(Clone, Deserialize)]\n#[serde(rename_all = \"camelCase\")]\nstruct Login<'a> {\n    password: Cow<'a, str>,\n    token: &'a str,\n    secret_key: Secret<Vec<u8>>,\n}",
+      "    let password = args.password.as_deref().unwrap_or_default();\n    let token = match env::var(\"API_TOKEN\") {\n        Ok(token) => token,\n        Err(_) => bail!(\"API_TOKEN is not set\"),\n    };",
+      "    fn auth(&self) -> &Auth { &self.auth }\n    let api_key = HeaderValue::from_str(&self.api_key)?;\n    let key = aes_gcm::Key::<Aes256Gcm>::from(secret);\n    static TOKENS: AtomicU64 = AtomicU64::new(0);",
+      "SecretKeySpec secretKey = new SecretKeySpec(keyBytes, \"AES\");\nif (token == null || token.isBlank()) {\n    throw new BadCredentialsException(\"Missing token\");\n}\nuser.setPassword(encoder.encode(request.getPassword()));",
+      "data class Credentials(val username: String, val password: String, val token: Token? = null)\nwhen (token) {\n    is Token.Word -> parse(token)\n    else -> error(\"unexpected token $token\")\n}",
+      "guard let token = defaults.string(forKey: \"token\") else { return }\nlet query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]",
+      "Rails.application.credentials.dig(:aws, :secret_access_key)\nconfig.x.token = ENV['API_TOKEN']\nuser.update!(password: params[:password], reset_token: nil)",
+      "'password' => 'required|string|min:12|confirmed',\n'token' => ['required', 'uuid'],\nprotected $hidden = ['password', 'remember_token'];",
+      "#define TOKEN_MAX 256\ntypedef enum { TOKEN_EOF, TOKEN_WORD, TOKEN_NUMBER } token_t;\ntoken = next_token(&lexer);\nif (token == TOKEN_EOF) break;",
+      "auth:\n  secretName: grafana-admin\n  passwordKey: admin-password\n  existingSecret: \"\"\ntokenAudience: api\nserviceAccountToken:\n  path: token\n  expirationSeconds: 3600",
+      "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD_FILE: /run/secrets/db_password\n      POSTGRES_USER: ${DB_USER:-app}\n    secrets:\n      - db_password",
+      "[tool.app]\ntoken-env = \"API_TOKEN\"\npassword-file = \"/run/secrets/password\"\nauth = \"basic\"\nsecret-store = \"keychain\"",
+      "terraform apply -var \"db_password=$DB_PASSWORD\" -var token=\"$(vault read -field=token secret/app)\"\naz keyvault secret show --name db-password --query value -o tsv",
+      "read -rs -p 'Password: ' PASSWORD\n[[ -n ${TOKEN:-} ]] || die \"no token\"\npassword=$(openssl rand -base64 32)\nunset PASSWORD TOKEN",
+      "GRANT SELECT ON ALL TABLES IN SCHEMA public TO readonly;\nALTER ROLE app WITH LOGIN PASSWORD :'app_password';\nSELECT token, expires_at FROM sessions WHERE token = $1 AND password IS NOT NULL;",
+      "query Login($password: String!, $token: ID) {\n  login(password: $password, token: $token) { token refreshToken }\n}",
+      "message LoginRequest {\n  string password = 1;\n  bytes token = 2;\n  optional string api_key = 3;\n}",
+      "  \"properties\": {\n    \"password\": {\"type\": \"string\", \"format\": \"password\"},\n    \"token\": {\"type\": \"string\", \"description\": \"The token of the session\"}\n  },\n  \"required\": [\"password\", \"token\"]",
+      "test auth::token::tests::rejects_expired ... ok\ntest password::hash ... ok\nerror[E0308]: mismatched types: expected `Token`, found `String`\n  --> src/auth/token.rs:42:19",
+      "TypeError: Cannot read properties of undefined (reading 'token')\n    at login (src/auth/login.ts:42:19)\nTS2322: Type 'string | undefined' is not assignable to type 'string'. token: string",
+      "commit: Rotate the token of the build bot\n- fix(auth): keep password when token is refreshed\n- chore: rename apiKey to accessKey in config",
+      "<label for=\"password\">Password</label>\n<input id=\"password\" type=\"password\" autocomplete=\"current-password\" required minlength=\"12\" />\n<button type=\"submit\">Sign in</button>",
+      ".password-field { color: var(--token-color); }\n.token.keyword { color: #07a; }\n:root { --secret-badge: 4px; }",
+      "密码：必填\n令牌：用于访问接口\n密钥：由服务端生成\n请输入密码，至少 12 位。",
+      "| password | text | not null |\n| token | varchar(64) | null |\n| api_key | text | null |",
+      "[2026-03-14 10:21:07] INFO auth: token refreshed for session 42\n[2026-03-14 10:21:08] DEBUG vault: secret lookup took 12ms\npassword: ok, token: ok, api_key: missing",
+      "Usage: app login [--token TOKEN] [--password PASSWORD]\n  --token TOKEN        Access token\n  --password PASSWORD  Password (prompted when missing)\n  --api-key KEY        Key of the API",
+      "    11\t        self.name = name\n    12\t        self.auth_token = None\n    13\t        self.retries = 1\n    14\t        self.next_secret_access_key = None",
+      "exports.readToken = function (token) {\n  return token.trim();\n};\nconst readToken = async function readToken(stream) {\n  this.token = yield nextToken();\n};",
+      "        token = base64.b64decode(token)\n        digest_key = hashlib.sha256(raw)\n        get_token = lambda request: request.token",
+      "        explicit_api_key = not isinstance(api_key, NotGiven) and api_key is not None\n        claim.token = token = secrets.token_hex(32)",
+      "    Token = Name.Builtin\n    if text in TYPES:\n        token = Keyword.Type\n    else:\n        token = Generic.Heading",
+      "            auth_token = CSRF_TOKEN_NAME",
+      "    client_handshake_secret: KeyBlock,\n    exporter_secret: AesKey,\n    wrapped_key: &::aws_lc::Ctx9Block,",
+      "        token: self.k8_token,",
+      "    n_token: int = 4096\n    token: Token = tokenizer.stream.current",
+      "Ed25519PrivateKey = some_module.path.ECDSA256PrivateKey",
+      "  var splitToken = /\\\\?./g;\n  t0.accessToken = e1;",
+      "        api_key: Groq API key. If not given, the environment is read.\n        password: SMTP Login Password\n        auth_token: Token used in the header",
+      "    x_access_token: Container",
+      "      access_token: tk.value,",
+      "    let token = if expired { fresh } else { stored };\n    let get_token = |user| user.token;"
+    ],
+    "texts about credentials": [
+      "Enter your password: \nPassword: \nInvalid token. Your password must have at least 12 characters.",
+      "error: invalid password for user\nerror: token expired\nWARN auth: missing token in request header",
+      "{\"password.placeholder\": \"Enter your new password\", \"token.expired\": \"Your token is no longer valid\", \"apiKey.label\": \"Your API key\"}",
+      "- `token`: the token of the account, see [tokens](docs/tokens.md)\n- `password`: string, required\n- `secret`: name of the secret that holds the key",
+      "| Option | Default | Meaning |\n| --- | --- | --- |\n| `--token` | none | The token to send |\n| `--password` | none | Asks when it is missing |",
+      "Put the token in `~/.config/app/token` and never commit it. The password is read from the environment, and the secret is shared by both sides.",
+      "token: an opaque string that the server hands out\nsecret: see the section on keys",
+      "password: whatever the user typed"
+    ],
+    "numbers and names of a model": [
+      "{\"bos_token_id\": 151643, \"eos_token_id\": [151645, 151643], \"pad_token_id\": 151643, \"image_token_id\": 151655}",
+      "vocab_size: int = 151936\nimage_token_id: int = 151655\nbos_token: str = \"<|endoftext|>\"\nmax_new_tokens=2048,\nnum_attention_heads: int = 16",
+      "    input_ids: `(batch, sequence)`\n    token_to_atom: `(batch, num_atoms, num_tokens)`\n    attention_mask: `torch.LongTensor` of shape `(batch, sequence)`",
+      "class Qwen3OmniConfig(PretrainedConfig):\n    model_type = \"qwen3_omni\"\n    keys_to_ignore_at_inference = [\"past_key_values\"]"
+    ],
+    "drawings and pages": [
+      "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5\" stroke=\"currentColor\"/></svg>",
+      "<path d=\"M9.5 21.5v-6.25h5v6.25M3 10.2l9-7.45 9 7.45v11.3H3z\"/><polygon points=\"12,2 22,8.5 22,15.5 12,22 2,15.5 2,8.5\"/>",
+      "const icon = [[\"path\", { d: \"M20 6 9 17l-5-5\", key: \"1gmf2c\" }], [\"circle\", { cx: \"12\", cy: \"12\", r: \"10\", key: \"1mglay\" }]];"
+    ],
+    "bytes and paths in Rust": [
+      "const ROUND_KEYS: [u32; 4] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5];\nlet mask: u64 = 0xffff_ffff_0000_0000;",
+      "let tag = [0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00];\nlet buffer = [0u8; 4096];\nlet p: *const Token = std::ptr::null();",
+      "use crate::auth::token::Token;\nSelf::Secret(secret) => f.write_str(\"Secret([hidden])\"),\ntokio::spawn(auth::refresh_token(client.clone()));"
+    ],
+    "packages": [
+      "npm install @types/node @vitejs/plugin-react @tanstack/react-query\nimport { z } from \"zod\";\nimport { Button } from \"@radix-ui/react-slot\";",
+      "import Card from '../home/Card';\nimport { Home } from './home/Home';\nconst helper = require('../test/helpers/token');",
+      "\"dependencies\": {\n  \"@babel/core\": \"^7.26.0\",\n  \"@rollup/pluginutils\": \"^5.1.0\",\n  \"lru-cache\": \"npm:@isaacs/lru-cache@^10.0.0\"\n}"
     ]
   },
   "known": [
@@ -520,16 +640,8 @@
       "why": "a public server may show home folders under /home/, so only pages of localhost are kept"
     },
     {
-      "text": "import Banner from '../home/banner';",
-      "replaced": [
-        "ner"
-      ],
-      "why": "the detector reads the end of a word as a name, as it must in a login of an initial and a surname"
-    },
-    {
       "text": "seed 7: 88.4, seed 11: 87.9, mean 88.15 (std 0.35)",
       "replaced": [
-        "8.4",
         "87.9"
       ],
       "why": "the detector takes short decimals for house numbers, and the public sets label such house numbers"
@@ -540,13 +652,6 @@
         "{{ lookup('env', 'DB_PASSWORD') }}"
       ],
       "why": "a quoted string in a template may be the password itself, as in default('...')"
-    },
-    {
-      "text": "export VAULT_TOKEN=`cat ~/.vault-token`",
-      "replaced": [
-        "`cat"
-      ],
-      "why": "an unquoted value may start with a backtick, so only $(...) is read as a command"
     },
     {
       "text": "signing_key_id: 3f9c2ab71d0e",
@@ -568,20 +673,6 @@
         "ping"
       ],
       "why": "a lowercase word under name may be a person or a login"
-    },
-    {
-      "text": "imagePullSecrets:\n  - name: regcred\n",
-      "replaced": [
-        "reg"
-      ],
-      "why": "the detector reads the start of a word as a name"
-    },
-    {
-      "text": "secret: \"{{ client_secret | default(omit) }}\"",
-      "replaced": [
-        "{{ client_secret | default(omit) }}"
-      ],
-      "why": "a default in a template may be the password itself"
     }
   ]
 }

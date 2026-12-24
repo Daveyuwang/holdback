@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.8
+
+holdback leaves far more of your code alone, and it finds more credentials.
+
+- **Names in code stay.** Code that handles passwords and tokens names them all the time: `token = next_token()`,
+  `password: str`, `auth_token = None`. Until now holdback often took such a name, type or call for a secret, and the agent
+  saw a placeholder in its place. On 706 lines of public code that no rule was written with, it changed 217 before and
+  changes 11 now.
+- **Credentials are found where they are written.** holdback knows 98 ways to write one, from a dotenv file to a Kubernetes
+  manifest, an option of a command, a table or a sentence. Of 980 made-up secrets, 212 were not replaced as a whole before
+  and 8 are not now. On real files (CredData) 674 of 998 are replaced as a whole, 641 before.
+- **Fix: passphrases go as a whole.** In `password: blue window kettle` only the first word was replaced.
+- **No half words.** The detector judges the parts of a word together, so it no longer leaves a piece of a name or a key
+  beside a placeholder.
+- **A mistake does not spread.** A word that looks like a name in code, and that only the detector took for a secret, is not
+  replaced in the rest of the session until a place shows that it is one.
+- **Less time and memory.** The rules take a quarter of the time. A picture of 100 KB inside a text costs 8 ms instead of 80,
+  and the proxy uses 61 MB after heavy use instead of 78.
+- **Measured in every change.** CI writes the 980 secrets, draws lines of public code and fails when a secret in a hundred is
+  left or a line in fifty is changed. [Table and conditions](docs/benchmarks.md#credentials-in-code)
+
 ## 1.1.7
 
 One page now follows the agents in all your projects, and tells you when one of them needs you.

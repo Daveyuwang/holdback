@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 import contributions
+import credential_eval
 import detect_eval
 import latency
 import oversight_eval
@@ -118,3 +119,19 @@ class BenchmarkChecks(unittest.TestCase):
                 with self.subTest(left=left):
                     right = {r["story"] for r in review_eval.play(list(every.values()), program, 4) if r["right"]}
                     self.assertEqual(right, set() if left else set(review_eval.CLEAN))
+
+    def test_a_secret_counts_only_as_a_whole_and_a_line_of_code_not_at_all(self):
+        """The part that counts is found in every view, and what is replaced beside it does not count."""
+        found = credential_eval.secrets(1)
+        self.assertEqual((len(found), {case.name for case in found}), (10 * len(credential_eval.FORMS), set(credential_eval.FORMS)))
+        line = credential_eval.Case("Rust", ["fn a() {", "    token: next,", "    token: next,", "}"], "next,", 2, "src/a.rs", 7)
+        views = credential_eval.VIEWS | {"alone": credential_eval.alone}
+        for view, make in views.items():
+            for case in [line, *found]:
+                text, at = credential_eval.shown(case, make)
+                end = at + len(case.part)
+                self.assertEqual(text[at:end], case.part, (view, case.name))
+                for spans, n in (([], 0), ([[at, end, "secret"]], end - at), ([[0, at + 1, ""], [end, len(text), ""]], 1), ([[0, at, ""]], 0)):
+                    self.assertEqual(credential_eval.measure([case], make, lambda _: [{"refined": spans}])[0][0], n)
+        self.assertEqual(credential_eval.shown(line, credential_eval.search)[0], "src/a.rs:9:    token: next,\n")
+        self.assertIn("\n     token: next,\n+    token: next,\n }\n", credential_eval.shown(line, credential_eval.diff)[0])

@@ -135,7 +135,7 @@ trait Walk {
                     let parsed = checked_json(s.as_bytes())?;
                     return Ok(Value::String(serde_json::to_string(&self.walk(parsed, None, true, slot, allow_cached)?)?));
                 }
-                if payload && key.is_some_and(|k| crate::precision::credential_argument(k, &s)) {
+                if payload && key.is_some_and(|k| crate::credentials::credential_argument(k, &s)) {
                     return Ok(Value::String(self.credential(&s)?));
                 }
                 Value::String(self.text(&s, slot, allow_cached)?)

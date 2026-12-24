@@ -1,8 +1,8 @@
 # holdback: reversible, structure-aware redaction for coding agents
 
 Technical report for holdback 0.6 outbound privacy redaction (companion to [report-oversight.md](report-oversight.md)
-for inbound oversight). Section 6 lists the evaluation scripts. The tables below preserve the original study.
-For the results of the updated credential rules, see the [1.0.0 regression checks](benchmarks.md#regression-checks-after-the-10-candidate).
+for inbound oversight). Section 6 lists the evaluation scripts. The numbers for detection are those of 1.1.8. Task success and the real sessions
+are from the original study. The [benchmarks](benchmarks.md) have the results of the versions between them.
 
 ## Summary
 
@@ -58,6 +58,13 @@ count or a process id. In a URL or a connection string they replace only the pas
 the user name in a file path, and any value of the same shape when the text names it a secret: a hex string
 assigned to `token` is replaced, the same string under `checksum` is kept.
 
+**Credentials by their place.** Code names credentials all the time and seldom shows one, so a word beside `token` proves
+little. `credentials.rs` looks at the place where a value stands: an assignment, a header, an option of a command, a
+connection string, a manifest, a table, a sentence. Each place says what the value has to show before it is replaced. The
+password in a connection string may be any word, but the token in a sentence has to look generated. The name of a variable, a
+function, a type or a constant is kept, as are stand-ins such as `None` and `<your key>`. When a line does not tell, the lines
+around it and the name of the file do. The [measurements](benchmarks.md#credentials-in-code) count both mistakes.
+
 The rules also fix the detector's span edges, which agent output tests more than documents do. A span is cut at a
 line break, so a placeholder never takes a line break with it; without that, `plan` at the end of a CSV header and the
 name on the next line became one placeholder, and the model saw one row fewer. The header of a CSV, shell syntax such
@@ -103,7 +110,8 @@ commit `121ab90`). It learns from 36,203 rows:
 
 The generated rows put values of the same shape on both sides of the line: a hex string under `secret` and under
 `checksum`, a password and a build tag. Training takes about 34 minutes on an Apple M5 GPU. The student runs on the
-same native runtime: a 6-layer encoder over memory-mapped weights.
+same native runtime: a 6-layer encoder over memory-mapped weights. Since 1.1.8 the pieces of a word are judged together, so
+that a word is replaced whole or not at all.
 
 The student misses fewer values than its teacher on held-out English, Chinese, and 4 of 5 European languages below.
 It learns from the union of the teacher's labels and the labels the teacher missed, on text closer to what agents
@@ -133,26 +141,26 @@ partial replacements separately, with 15 on seed 7 and 14 on seed 11.
 | Codex patterns | 100.0%, 0.0% | 99.9%, 0.0% | 99.8%, 0.0% | 100.0%, 0.0% | 93.1%, 0.2% |
 | Presidio | 66.1%, 10.3% | 32.6%, 9.8% | 19.5%, 1.1% | 8.1%, 4.5% | 83.5%, 11.6% |
 | rehydra | 50.8%, 6.6% | 38.4%, 7.8% | 31.2%, 0.3% | 19.3%, 0.6% | 77.4%, 5.4% |
-| holdback with the Privacy Filter | 14.4%, 17.3% | 12.9%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 32.4%, 9.9% |
-| holdback (`student-v3`) | 0.0%, 19.0% | 5.3%, 10.4% | 1.7%, 0.2% | 0.7%, 0.5% | 30.3%, 6.2% |
+| holdback with the Privacy Filter | 14.4%, 17.3% | 12.7%, 10.7% | 10.9%, 0.3% | 9.7%, 0.6% | 31.4%, 10.0% |
+| holdback (`student-v3`) | 0.0%, 19.5% | 5.2%, 10.6% | 1.7%, 0.2% | 0.8%, 0.6% | 29.0%, 6.0% |
 
 The distilled model trained on other rows of PII Bench ZH and on Nemotron-PII's training split, so those two
 columns are not held out for it. On sets no training row comes from (both detectors followed by holdback's rules):
 
 | Held-out set | Privacy Filter | Distilled `v3` |
 | --- | --- | --- |
-| Three more PrivacyBench personas (900 rows) | 18.8% / 0.3% FP | 3.0% / 0.4% FP |
-| Names in Chinese news (MSRA NER, 1,301 names) | 67.3% / 0.6% FP | 14.1% / 1.1% FP |
+| Three more PrivacyBench personas (900 rows) | 18.8% / 0.3% FP | 3.3% / 0.4% FP |
+| Names in Chinese news (MSRA NER, 1,301 names) | 67.3% / 0.6% FP | 13.2% / 1.1% FP |
 | Chinese developer requests (30 fresh rows, 10 values) | 20.0% / 0.8% FP | 0.0% / 0.3% FP |
-| CredData credentials from files no earlier sample used | 20.2% / 5.4% FP | 20.8% / 3.9% FP |
-| ai4privacy DE / ES / FR / IT / NL (100 rows each) | 9.7 / 5.8 / 3.9 / 7.2 / 14.2% | 5.9 / 5.4 / 5.3 / 6.4 / 8.1% |
+| CredData credentials from files no earlier sample used | 17.7% / 5.7% FP | 17.8% / 4.0% FP |
+| ai4privacy DE / ES / FR / IT / NL (100 rows each) | 9.7 / 5.8 / 3.9 / 7.2 / 14.2% | 6.3 / 5.6 / 5.4 / 6.4 / 7.4% |
 
 **False replacements on developer output.** On held-out developer text with nothing private in it (three external
-crates, an npm lockfile, and command outputs; `bench/dev_eval.py --held-out`), `student-v3` cuts detector-only false
-replacements from 31 (`v2`) to 4 per 100 KB, and 2 with holdback's rules (0 of 42 planted values leaked). On the
-messy daily-output fixture (`bench/dev_eval.py --messy`: inline base64, grep line ranges, logs, metrics, slugs),
-`student-v3` reaches 0 false replacements per 100 KB even without rules (down from 793 in `v2`), with 0 of 11
-planted values leaked.
+crates, an npm lockfile, and command outputs; `bench/dev_eval.py --held-out`), `student-v3` cut the false replacements of
+the detector alone from 31 (`v2`) to 4 per 100 KB in the original study. The text has grown since. 1.1.8 makes 9 per 100 KB
+with the detector alone and 1 with holdback's rules, and none of the 42 planted values leaks. On the messy daily-output
+fixture (`bench/dev_eval.py --messy`: inline base64, sed line ranges, logs, metrics, slugs), `student-v3` makes no
+false replacement even without rules (793 per 100 KB in `v2`), and none of the 11 planted values leaks.
 
 **Real sessions.** Claude Code runs headless on copies of nine public Rust crates, five checkable tasks each, with
 the requests recorded on their way to the provider. With hook mode on, Haiku 5.5, Sonnet 5.5 and Opus 5.5 pass 45 of
@@ -171,17 +179,18 @@ conversations, memory and the test conditions.
 ## 5. Where holdback loses
 
 - **Other European languages and scripts.** On `ai4privacy` validation (100 rows per language), `student-v3` beats
-  the 0.9 GB Privacy Filter on DE, ES, IT, and NL, while still leaking 5.3% to 8.1% of labeled values (and slightly
-  more than the Privacy Filter on French, 5.3% vs 3.9%). Scripts beyond Latin and Chinese, such as Korean, Arabic, or
+  the 0.9 GB Privacy Filter on DE, ES, IT, and NL, while still leaking 5.4% to 7.4% of labeled values (and more
+  than the Privacy Filter on French, 5.4% vs 3.9%). Scripts beyond Latin and Chinese, such as Korean, Arabic, or
   Hindi, are untested.
 - **Chinese false positives and glued name chains.** `student-v3` reduces Chinese false positives over `v2` on news
   (1.1% vs 1.5% in MSRA, against 0.6% for the Privacy Filter) and developer requests (0.3% vs 0.5%), while raising
-  `PII Bench ZH` FP to 19.0% (0.0% leaked). On zero-separator back-to-back name rosters in MSRA, sharper token
-  boundaries miss more adjacent names than `v2` (14.1% aggregate leak vs 8.7%, while non-concatenated names improved
-  from 8.6% to 7.5%).
-- **Secrets in code.** The original study found 30.3% of CredData credentials untouched. In 1.0.0, the
-  default configuration left 292 of 998 untouched and partly covered 65. UUIDs outside credential fields often
-  remain visible because agents use them as identifiers.
+  `PII Bench ZH` FP to 19.5% (0.0% leaked). On zero-separator back-to-back name rosters in MSRA, sharper token
+  boundaries miss more adjacent names than `v2` (13.2% aggregate leak vs 8.7%; in the original study, names that
+  are not run together improved from 8.6% to 7.5%).
+- **Secrets in code.** holdback leaves 289 of the 998 CredData credentials untouched and covers 35 partly. 257 of the
+  289 are UUIDs, nonces and application IDs, which often remain visible because agents use them as identifiers. A
+  credential written in a way that neither the rules nor the detector know stays, and an ordinary word that is a
+  password is found only at a place that shows it.
 - **Tasks that need the value.** A model cannot reason about a value it never sees: on 36 tasks such as counting
   `.edu` addresses, every redacting condition stays between 3% and 47%.
 - **Names in author lists.** The distilled model keeps a lone first name or a one-word handle in a `Cargo.toml`

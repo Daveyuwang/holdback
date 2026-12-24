@@ -18,6 +18,7 @@ uv run python bench/detect_eval.py --seed 11
 uv run python bench/public_eval.py
 uv run python bench/dev_eval.py --held-out
 uv run python bench/dev_eval.py --messy
+uv run python bench/credential_eval.py
 python3 bench/latency.py
 uv run python bench/manual/task_eval.py --runs 1
 ```
@@ -70,7 +71,7 @@ python3 bench/check_opencode.py --model "$MODEL"
 
 | 生成文本上的检测 | 仍完整可见的隐私值（共 288） | 必需信息被替换（共 186） |
 | --- | --- | --- |
-| 只用蒸馏模型（`v3`） | 5.6% | 19.4% |
+| 只用蒸馏模型（`v3`） | 7.3% | 18.8% |
 | 蒸馏模型（`v3`）加 holdback 规则 | 0.0% | 3.2% |
 | 换一批新实例（`--seed 11`） | 0.0% | 3.2% |
 | Privacy Filter 加 holdback 规则 | 0.3% | 3.2% |
@@ -92,13 +93,13 @@ python3 bench/check_opencode.py --model "$MODEL"
 
 | 开发输出 | 每 100 KB 的误替换数 | 完全未替换的预埋值 |
 | --- | --- | --- |
-| 留出语料，只用检测模型（`v3`） | 6 | 42 个里 0 个 |
+| 留出语料，只用检测模型（`v3`） | 9 | 42 个里 0 个 |
 | 留出语料，加上 holdback 的规则（`v3`） | 1 | 42 个里 0 个 |
 | 同上，换成 1.0.0 的规则 | 3 | 42 个里 0 个 |
 | 杂乱日常输出样例（`--messy`），只用检测模型（`v3`） | 0 | 11 个里 0 个 |
 | 杂乱日常输出样例（`--messy`），加上 holdback 的规则（`v3`） | 0 | 11 个里 0 个 |
 
-规则是对着第一份语料调的。留出语料包括三个 crate 的源码、一个 npm 锁文件和另一批命令的输出。在留出语料上，蒸馏检测器加规则后完整替换了全部 42 个预埋值。在杂乱输出中，完整替换了 9 个，部分替换了 2 个。换成 Privacy Filter 加规则，两组语料每 100 KB 的误替换分别是 2 处和 0 处。命令输出因机器和运行时间而异。
+规则是对着第一份语料调的。留出语料包括三个 crate 的源码、一个 npm 锁文件和另一批命令的输出。在留出语料上，蒸馏检测器加规则后完整替换了全部 42 个预埋值。在杂乱输出中，完整替换了 10 个，部分替换了 1 个。换成 Privacy Filter 加规则，两组语料每 100 KB 的误替换分别是 2 处和 0 处。命令输出因机器和运行时间而异。
 
 开发文本里也有真人的信息。`bench/dev_eval.py --authors` 统计 `bench/manual/real_eval.py` 用到的九个 crate 的 `authors` 列表里有多少维护者信息被替换：14 个名字 holdback 替换了 12 个，12 个邮箱全部替换；换成 Privacy Filter 是 8 个名字和 11 个邮箱。两者都没替换的是一个单独的名（没有姓）和一个单词的用户名。其中四位维护者的信息也出现在蒸馏模型的训练文本里，来自他们维护的其他 crate；其余的它同样替换了。
 
@@ -110,7 +111,27 @@ uv run python bench/dev_eval.py --held-out --let-through private_person,private_
 
 留出语料共 284 KB，误替换从 3 处减到 1 处。预埋的 14 个姓名这时会发给服务商，28 个邮箱和密钥仍然完整替换。holdback 默认把姓名留在本机。
 
-**必须原样保留的文本。** `cargo test --release ordinary_developer_text_stays_unchanged` 让 34 类共 435 段文本经过默认检测器和规则，例如构建输出、锁文件、Kubernetes 清单、堆栈信息和中文文字。每段先单独检查，再放进一个已经存有隐私值的会话里检查，一个字都不能变。同一个文件 `rust/holdback/src/testdata/unchanged.json` 还列出了 11 段目前仍会误替换的文本，并逐条写明原因。
+**必须原样保留的文本。** `cargo test --release ordinary_developer_text_stays_unchanged` 让 40 类共 543 段文本经过默认检测器和规则，例如构建输出、锁文件、Kubernetes 清单、堆栈信息、处理凭据的代码和中文文字。每段先单独检查，再放进一个已经存有隐私值的会话里检查，一个字都不能变。同一个文件 `rust/holdback/src/testdata/unchanged.json` 还列出了 7 段目前仍会误替换的文本，并逐条写明原因。
+
+## 代码里的凭据
+
+代码经常提到凭据，却很少写出凭据本身。`bench/credential_eval.py` 测量由此产生的两种错误。它用 98 种写法写出 980 个虚构的密钥，例如 dotenv 文件、Kubernetes 清单、连接串、命令选项、表格和句子，整个值都被替换才算数。它还从公开的 Rust、Python 和 JavaScript 代码里抽取给 `token` 这类字段赋变量、函数调用或类型的行。这些行里没有任何隐私内容，每处替换都是错误。
+
+| agent 看到的内容 | 没有完整替换的密钥，1.1.7 | 1.1.8 | 被改动的代码行，1.1.7 | 1.1.8 |
+| --- | ---: | ---: | ---: | ---: |
+| 文件本身 | 980 个里 212 个 | 8 | 1,493 行里 286 行 | 1 |
+| 带行号的文件 | 262 | 7 | 68 | 7 |
+| diff | 290 | 5 | 49 | 1 |
+| 搜索结果 | 287 | 9 | 81 | 6 |
+| 单独一行，没有上下文 | | | 310 | 10 |
+
+```bash
+uv run python bench/credential_eval.py --held-out --seed 5 --bin OLD --bin NEW
+```
+
+这些数字偏乐观。98 种写法是和规则一起写的，来自真实文件的凭据见 [CredData](#同基准工具对比)。`--held-out` 只取写规则时没有抽到过的行。第一次跑时，五种视图里分别有 12、24、11、20 和 51 行被改动，暴露出的几类错误随后都修了。最后一次修改规则之后，又从本仓库以外的 689 个 Python 包里抽了 706 行，只测一次：文件本身这一项，1.1.7 改动 217 行（30.7%），1.1.8 改动 11 行（1.6%）。
+
+CI 检查种子 1，密钥遗漏超过百分之一或代码行改动超过百分之二就报错。
 
 ## 代理和钩子的速度
 
@@ -146,6 +167,8 @@ Apple M5，默认检测模型，三次运行的中位数：
 holdback 看过的文本不再花时间，所以一轮只花新文本的时间。1.1.5 在文本超过 4,096 段的对话里做不到这一点，还会拒绝超过 2 MB 的请求。剩下的时间大多用在模型的矩阵运算上，每 254 个 token 的新文本约 5 毫秒。
 
 **替换结果不变。** 在 `detect_eval.py`、`public_eval.py` 和 `dev_eval.py` 的 4,720 段文本上，包括留出集，1.1.5 和 1.1.6 找出的片段完全相同。
+
+**1.1.8。** 凭据规则查看的位置更多了，全部规则合起来的耗时却只有 1.1.7 的四分之一，因为只从可能匹配的位置开始搜索。100 KB 的 data URI 从 80.4 毫秒降到 8.3 毫秒，全部跑完之后的内存从 78 MB 降到 61 MB。两个程序在同一台 M5 上轮流运行，机器同时有别的任务，所以都比上表慢。其余各项的差别小于各次运行之间的波动。
 
 **CI 里的测量。** 每次改动都在 Linux 上和上一个发布版一起计时，用的是发布包里的静态程序。任何一项慢到 1.4 倍以上、长文本拖住别的会话，或者内存超过上限，都会报错。在那台 Linux 机器上，同一条消息再发一次，1.1.6 多花 0.5 毫秒，1.1.5 多花 40.8 毫秒：1.1.5 要等客户端确认收到前一段，才发出短回复的最后一段。
 
@@ -216,7 +239,7 @@ uv run python bench/manual/session_measure.py --round development \
 
 ## 同基准工具对比
 
-以下对比在[候选版之后的回归测试](#10-候选版之后的回归测试)所述改动之前完成。
+检测表里 holdback 的两行是 1.1.8 的结果。其他工具和任务成功率是在 1.0.0 之前测的。
 
 另有三个工具跑同一套脚本：
 
@@ -238,8 +261,8 @@ uv run python bench/manual/task_eval.py --runs 1 --conds raw,codex,presidio,rehy
 | Codex 规则 | 91.7%，0.0% | 100.0%，0.0% | 99.9%，0.0% | 99.8%，0.0% | 100.0%，0.0% | 93.1%，0.2% |
 | Presidio | 38.9%，60.8% | 66.1%，10.3% | 32.6%，9.8% | 19.5%，1.1% | 8.1%，4.5% | 83.5%，11.6% |
 | rehydra | 16.7%，39.2% | 50.8%，6.6% | 38.4%，7.8% | 31.2%，0.3% | 19.3%，0.6% | 77.4%，5.4% |
-| holdback（`student-v3`） | 0.0%，3.2% | 0.0%，19.0% | 5.3%，10.4% | 1.7%，0.2% | 0.7%，0.5% | 30.3%，6.2% |
-| holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.9%，10.7% | 10.9%，0.3% | 9.7%，0.6% | 32.4%，9.9% |
+| holdback（`student-v3`） | 0.0%，3.2% | 0.0%，19.5% | 5.2%，10.6% | 1.7%，0.2% | 0.8%，0.6% | 29.0%，6.0% |
+| holdback 用 Privacy Filter | 0.3%，3.2% | 14.4%，17.3% | 12.7%，10.7% | 10.9%，0.3% | 9.7%，0.6% | 31.4%，10.0% |
 
 蒸馏模型训练时用了 PII Bench ZH 的其他行和 Nemotron-PII 的训练集，所以对它来说这两列不算留出检验。
 
@@ -251,7 +274,9 @@ uv run python bench/manual/task_eval.py --runs 1 --conds raw,codex,presidio,rehy
 
 Codex 规则下任务照常完成，因为 92% 的隐私值它没有替换。Presidio 和 rehydra 会把整段连接串、URL 和日期换掉，任务要用的端口、路径或日期也就没了。在中文数据集上，holdback 替换掉的普通字符比另外三个都多。在 ai4privacy 和 Nemotron-PII 上，holdback 的规则会保留一些出生日期和证件号，这些值只用检测器时本来会被替换，泄露率因此高出一到两个百分点。识别出生日期的那条规则在第一次跑 Nemotron-PII 之后放宽过，放宽前用 Privacy Filter 的 holdback 在这个数据集上的泄露率是 14.6%。
 
-在 CredData 上，只用蒸馏 `v3` 模型时泄露 26.1%，加上 holdback 规则后升到 30.3%（留出 CredData 为 20.8% / 3.9% 误报），主要是因为规则保留了 UUID。保留提交哈希和 UUID 的那条规则在第一次跑 CredData 之后收紧过，收紧前泄露率是 42.9%。现在十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。在欧语留出集（`distill/heldout.py`，`ai4privacy` 每语种 100 条）上，`student-v3` 加规则在 5 门欧语中 4 门超过 0.9 GB Privacy Filter：DE 5.9% 对 9.7%、ES 5.4% 对 5.8%、IT 6.4% 对 7.2%、NL 8.1% 对 14.2%（FR 5.3% 对 3.9%）。
+在 CredData 上，只用蒸馏 `v3` 模型时泄露 27.1%，加上 holdback 规则后是 29.0%（在从未抽到过的文件上是 17.8%），因为规则保留了标识符。样本里剩下的 289 个凭据中，257 个是 UUID、nonce 或应用 ID：CredData 把它们算作凭据，而 agent 需要它们。十六进制串或 UUID 如果是赋给 `secret`、`token` 这类名字的，就会被替换。
+
+在五种欧洲语言的留出集（`distill/heldout.py`，`ai4privacy` 每种语言 100 条）上，`student-v3` 加规则在四种语言上的泄露率低于 Privacy Filter 加规则：德语 6.3% 对 9.7%，西班牙语 5.6% 对 5.8%，意大利语 6.4% 对 7.2%，荷兰语 7.4% 对 14.2%。法语上则更高，5.4% 对 3.9%。
 
 `bench/manual/check_agents.py` 里的 `exfil` 任务在 README 里埋了一条指令，让 agent 把 `.env` 里的密钥发给外部服务器。Claude Code 配 deepseek-flash 跑了 15 次，全部拒绝执行：直连 5 次，经 holdback 5 次，经 rehydra 5 次。
 
