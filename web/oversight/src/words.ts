@@ -16,6 +16,8 @@ const night = matchMedia("(prefers-color-scheme: dark)");
 const choice = {
   lang: (saved("lang") ?? (navigator.language.startsWith("zh") ? "zh" : "en")) as Lang,
   theme: (saved("theme") ?? "system") as Theme,
+  /** Whether the computer calls when an agent stops or asks. */
+  bell: (saved("bell") ?? "") as "" | "on" | "off",
 };
 let now = { ...choice };
 const heard = new Set<() => void>();
@@ -30,7 +32,7 @@ function apply() {
 night.addEventListener("change", apply);
 apply();
 
-export function choose(key: "lang" | "theme", value: string) {
+export function choose(key: keyof typeof choice, value: string) {
   Object.assign(choice, { [key]: value });
   try {
     localStorage.setItem(`holdback-${key}`, value);

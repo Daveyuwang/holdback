@@ -9,6 +9,8 @@
   link.delete("lang");
   link.set("example", "1");
   history.replaceState(null, "", `#${link}`);
+  // A visitor is not asked whether this page may call them.
+  delete window.Notification;
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
   const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
@@ -129,7 +131,7 @@
 
   let messages = 0;
   const deeds = {
-    example: async ({ lang }) => ({ repo: (await list(lang)).list.repo, session: `/${lang}/11110000` }),
+    example: async ({ lang }) => ({ repo: Object.values((await list(lang)).lists)[0].repo, session: `/${lang}/11110000` }),
     send: (q, s) => {
       const at = !s.queue.length && parts(s, q)[0]?.message;
       const id = at || `later-${++messages}`;
@@ -165,18 +167,32 @@
     withdraw: () => ({ back: false }),
     let: ({ item, on }, s) => ((s.file.guard.values.find((v) => v.id === item).through = on), {}),
     switch: async ({ repo, client, on }) => {
-      const { guard, list: all } = await list(repo.split("/")[1]);
+      const { guard } = await list(repo.split("/")[1]);
       guard.clients.find((c) => c.id === client).on = on;
-      all.guarded = guard.clients.some((c) => c.on);
       return { note: null };
     },
     kind: async ({ repo, kind, on }) => (((await list(repo.split("/")[1])).guard.kinds[kind] = on), {}),
   };
 
+  /** The sessions of all projects as they are now. */
+  const projects = async (lang) => {
+    const { lists, guard } = await list(lang);
+    const guarded = guard.clients.some((c) => c.on);
+    return Object.values(lists).map((all) => ({ ...all, guarded, sessions: all.sessions.map((r) => (opened[r.id] ? row(opened[r.id]) : r)) }));
+  };
+
   const routes = {
-    sessions: async (q) => {
-      const { list: all } = await list(q.get("repo").split("/")[1]);
-      return [{ ...all, sessions: all.sessions.map((r) => (opened[r.id] ? row(opened[r.id]) : r)) }, changes];
+    sessions: async (q) => [(await projects(q.get("repo").split("/")[1])).find((p) => p.repo === q.get("repo")), changes],
+    projects: async (q) => {
+      const others = (await projects(q.get("repo").split("/")[1])).filter((p) => p.repo !== q.get("repo"));
+      const words = ({ repo, name, sessions }) => ({
+        repo,
+        name,
+        open: sessions.reduce((n, s) => (s.running || s.asking ? n : n + s.open), 0),
+        asks: sessions.filter((s) => s.asking).length,
+        running: sessions.filter((s) => s.running).length,
+      });
+      return [{ projects: others.map(words), calls: [] }, changes];
     },
     session: async (q) => {
       const s = await open(q.get("session"));
@@ -186,8 +202,8 @@
     },
     news: async (q, signal) => {
       const s = q.has("session") && (await open(q.get("session")));
-      const marks = () => ({ list: `${changes}`, one: `${s ? s.mark : 0}` });
-      while (["list", "one"].every((k) => !q.has(k) || q.get(k) === marks()[k])) {
+      const marks = () => ({ list: `${changes}`, one: `${s ? s.mark : 0}`, around: `${changes}` });
+      while (["list", "one", "around"].every((k) => !q.has(k) || q.get(k) === marks()[k])) {
         await new Promise((hear, stop) => {
           ears.push(hear);
           signal?.addEventListener("abort", () => stop(signal.reason), { once: true });
@@ -204,7 +220,7 @@
       return [{ ...guard, ...(q.get("session") && { values: (await open(q.get("session"))).file.guard.values }) }];
     },
     value: async (q) => [{ value: (await open(q.get("session"))).file.values[q.get("item")] }],
-    version: async () => [{ version: (await list("en")).list.version }],
+    version: async () => [{ version: (await projects("en"))[0].version }],
     do: async (q) => {
       const s = q.session && (await open(q.session));
       const said = await deeds[q.do](q, s);

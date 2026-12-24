@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type Problem, act, prepare, remember, start, useFeed } from "./api";
+import { useCalls, what } from "./bell";
 import { Empty } from "./empty";
 import { HeldPage, guards } from "./held";
 import { Icon } from "./icons";
@@ -7,7 +8,7 @@ import { Sign, icon } from "./logo";
 import { Notes, Tips, Trouble, Wait, jump, land } from "./notes";
 import { Count, Keys, Rail, byNeed, pending } from "./rail";
 import { SessionPage, page } from "./session";
-import type { List } from "./types";
+import type { Around, List } from "./types";
 import { L, useChoice } from "./words";
 
 function useMedia(query: string): boolean {
@@ -64,14 +65,19 @@ function useExample() {
 }
 
 const name = (path: string) => path.split("/").at(-1);
+/** Where the sessions of a project come from, and what goes on in all projects. */
+const from = (what: "sessions" | "projects", repo: string) => `/api/${what}${repo && `?repo=${encodeURIComponent(repo)}`}`;
 
 export function Workbench() {
   useChoice();
   useKeys();
   const example = useExample();
-  const repo = example.wanted ? example.made?.repo : start.repo;
-  const url = repo === undefined ? null : `/api/sessions${repo && `?repo=${encodeURIComponent(repo)}`}`;
-  const { data, problem: missing, refresh } = useFeed<List>(url, "list");
+  // Another project than the one that holdback was started in, or than the first one of the example.
+  const [other, setOther] = useState<string | null>(null);
+  useEffect(() => setOther(null), [example.made]);
+  const repo = other ?? (example.wanted ? example.made?.repo : start.repo);
+  const { data, problem: missing, refresh } = useFeed<List>(repo === undefined ? null : from("sessions", repo), "list");
+  const { data: around } = useFeed<Around>(repo === undefined ? null : from("projects", repo), "around");
   const problem = example.problem ?? missing;
   // While the example is made, what was there before stays.
   const last = useRef<List | null>(null);
@@ -82,6 +88,8 @@ export function Workbench() {
   // The page that stays until the next one is there.
   const [stay, setStay] = useState<{ id: string; kept: boolean } | null>(null);
   const turn = useRef(0);
+  // The project that comes next, while its sessions are read.
+  const [next, setNext] = useState<string | null>(null);
   // The protection was switched on in this visit. It covers the next session, and none that is here.
   const [fresh, setFresh] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -94,14 +102,58 @@ export function Workbench() {
   const id = there || first.current;
   const total = list?.sessions.reduce((n, s) => n + s.open, 0) ?? 0;
 
+  const call = useCalls(around, (c) => void enter(c.repo, c.id));
+  const tab = call ? `${call.name} ${what(call)}` : `${total ? `(${total}) ` : ""}holdback`;
   const door = !list || pending(list);
   useEffect(() => {
-    document.title = `${total ? `(${total}) ` : ""}holdback`;
-    document.querySelector<HTMLLinkElement>("link[rel=icon]")!.href = icon(door);
-  }, [total, door]);
+    document.title = tab;
+    document.querySelector<HTMLLinkElement>("link[rel=icon]")!.href = icon(door, !!call);
+  }, [tab, door, !!call]);
   useEffect(() => {
-    remember(id, example.wanted);
-  }, [id, example.wanted]);
+    // The folder of the example does not outlive this start of holdback.
+    remember(example.wanted ? start.repo : (repo ?? ""), id, example.wanted);
+  }, [repo, id, example.wanted]);
+
+  /** The next page is there. */
+  function arrive() {
+    setStay(null);
+    requestAnimationFrame(() => {
+      scrollTo(0, 0);
+      document.querySelector(".main")?.scrollTo(0, 0);
+    });
+  }
+  async function go(toKept: boolean, to = id) {
+    const mine = ++turn.current;
+    const now = stay ?? { id, kept };
+    const same = toKept === now.kept && to === now.id;
+    setNext(null);
+    setStay(same ? null : now);
+    showKept(toKept);
+    pick(to);
+    setMenu(false);
+    if (!same && to) await prepare(toKept ? guards(list!.repo, to) : page(to));
+    if (mine !== turn.current) return;
+    if (slim || toKept) jump();
+    if (same) land(document.querySelector("h1"));
+    arrive();
+  }
+  /** Shows another project, at the session `to` or at the one that needs the user most. */
+  async function enter(there: string, to = "") {
+    if (there === list!.repo) return go(false, to || id);
+    const mine = ++turn.current;
+    setNext(there);
+    const found = await prepare<List>(from("sessions", there), 20_000);
+    const first = to || ([...(found?.sessions ?? [])].sort(byNeed)[0]?.id ?? "");
+    if (first) await prepare(page(first), 20_000);
+    if (mine !== turn.current) return;
+    setNext(null);
+    setOther(there);
+    showKept(false);
+    pick(first);
+    setMenu(false);
+    jump();
+    arrive();
+  }
 
   // Without the key of this start, nothing here will ever be new again.
   if (problem?.kind === "key" || (problem && !list))
@@ -118,23 +170,6 @@ export function Workbench() {
     );
 
   const at = stay ?? { id, kept };
-  const go = async (toKept: boolean, to = id) => {
-    const mine = ++turn.current;
-    const same = toKept === at.kept && to === at.id;
-    setStay(same ? null : at);
-    showKept(toKept);
-    pick(to);
-    setMenu(false);
-    if (!same && to) await prepare(toKept ? guards(list.repo, to) : page(to));
-    if (mine !== turn.current) return;
-    if (slim || toKept) jump();
-    if (same) land(document.querySelector("h1"));
-    setStay(null);
-    requestAnimationFrame(() => {
-      scrollTo(0, 0);
-      document.querySelector(".main")?.scrollTo(0, 0);
-    });
-  };
   const keys = <Keys guarded={list.guarded} here={kept} openKept={() => void go(!kept)} />;
   const title = list.sessions.find((s) => s.id === id)?.title ?? "holdback";
 
@@ -152,7 +187,7 @@ export function Workbench() {
         </div>
       )}
       <div className="app">
-        <Rail list={list} current={id} kept={kept} pick={(to) => void go(false, to)} open={menu} keys={slim ? null : keys} leave={() => (example.want(false), void go(false, start.example ? "" : start.session))} />
+        <Rail list={list} current={id} kept={kept} pick={(to) => void go(false, to)} open={menu} keys={slim ? null : keys} leave={() => (example.want(false), void go(false, start.example ? "" : start.session))} projects={around?.projects ?? []} next={next} enter={(to) => void enter(to)} />
         <main className="main" aria-busy={!!stay}>
           {!at.kept && !at.id && <Empty busy={example.wanted} open={() => example.want(true)} />}
           {!at.kept && at.id && (

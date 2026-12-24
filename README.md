@@ -41,6 +41,8 @@ holdback
 
 **Send the rest back.** The box at the bottom holds a request for everything yellow. Change it as you like, or add the next step that the agent suggested with Tab. Enter sends exactly what the box says, to the agent that did the work, even while it works. [Where your words go](https://daveyuwang.github.io/holdback/en/send/#where-your-words-go)
 
+**Follow several agents.** The page shows every project where an agent has worked, and which one waits for your answer. With notifications on, your computer tells you when an agent stops or needs you. [All projects in one place](https://daveyuwang.github.io/holdback/en/several-agents/)
+
 **Follow a long task.** Each step of the plan has a row with the tests behind it, and an eye marks when you last looked. The board can also follow a number of your own, such as throughput. [Read the board](https://daveyuwang.github.io/holdback/en/long-tasks/)
 
 ![A board for a job that has run for over nine hours. Three steps are verified, step 4 waits for a test run, the load test in step 5 keeps failing, and 17 tests are missing. A row at the bottom shows when six subagents worked.](docs/oversight-board.png)
@@ -75,7 +77,7 @@ Images and PDFs pass through unchanged. In the Claude Code desktop app, holdback
 | Does it find private values? | On held-out developer output, it covered all 42 planted values and made 1 false replacement per 100 KB. |
 | Does it find credentials in source code? | Not all of them. On the public CredData sample, it fully covered 641 of 998, partly covered 65 and missed 292. |
 | How many saved values are wrong? | Too many. In a shortened held-out run on real sessions, 97 of 115 judged values that nobody planted were saved in error in proxy mode, and 15 of 24 in hook mode. |
-| What does it cost? | On an Apple M5, the proxy adds 7.5 ms to a message of 900 characters and uses 25 to 70 MB of memory. The page shows a change within 0.3 seconds, and an idle minute takes half a second of processor time. |
+| What does it cost? | On an Apple M5, the proxy adds 7.5 ms to a message of 900 characters and uses 25 to 70 MB of memory. The page shows a change within 0.3 seconds, and an idle minute takes a quarter of a second of processor time. |
 
 [Benchmarks and how to repeat them](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Review report](docs/report-oversight.md)
 

@@ -1,10 +1,12 @@
 //! The sessions of a repository as the workbench shows them, and what the user set and sent there.
 use crate::oversight::config::{OversightConfig, Track};
 use crate::oversight::git::{Commit, RepoContext, Repos, Stamp, hash, stamp};
+use crate::oversight::around::Around;
 use crate::oversight::guard::Guard;
+use crate::oversight::live::{Live, Notes};
 use crate::oversight::mail::{Mailbox, Post, now_ms};
 use crate::oversight::open::{self, Later, request};
-use crate::oversight::picture::{Shown, View};
+use crate::oversight::picture::{Doing, Shown, View, at_work};
 use crate::oversight::trace::{self, Finder, Reading, SessionInfo, SessionTrace, stamp_of};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -26,7 +28,8 @@ const GOES_ON: u64 = 15 * 60;
 /// While a page waits for news, the sessions beside the open one are looked at this often.
 const LIST: Duration = Duration::from_secs(3);
 
-type Read = (SessionInfo, Arc<SessionTrace>);
+/// A listed session, the repository or worktree that it worked in, and what its record says.
+pub(super) type Read = (SessionInfo, Arc<RepoContext>, Arc<SessionTrace>);
 /// A record by its path, and a hash of the settings that it was read with.
 type Record = (PathBuf, u64);
 
@@ -46,8 +49,8 @@ struct Seen {
 }
 
 /// A session at one moment.
-struct Now {
-    view: Arc<View>,
+pub(super) struct Now {
+    pub view: Arc<View>,
     /// A message reaches its agent.
     reach: bool,
     /// The last message woke the agent, and nothing in the record followed.
@@ -63,6 +66,8 @@ struct Now {
 struct Look {
     stamps: Mutex<HashMap<PathBuf, Option<Stamp>>>,
     heads: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// The sessions that have a process, where the client tells.
+    live: HashMap<String, Live>,
 }
 
 impl Look {
@@ -75,22 +80,26 @@ impl Look {
     }
 }
 
-/// What a page that waits for news has seen: the sessions of each repository, the mark of the list and that of the
-/// open session.
+/// What a page that waits for news has seen: the sessions of each repository, and the marks of the list, of the open
+/// session and of all projects.
 #[derive(Default)]
 pub struct Eye {
     lists: HashMap<PathBuf, (Instant, Arc<Vec<Read>>)>,
     list: Option<(Arc<Vec<Read>>, u64)>,
     one: Option<u64>,
+    around: Option<(Instant, u64)>,
+    /// What the clients noted about their agents.
+    notes: Option<u64>,
 }
 
 impl Eye {
-    fn all(&mut self, desk: &Desk, root: &Path, cfg: &OversightConfig) -> Arc<Vec<Read>> {
-        if let Some((_, all)) = self.lists.get(root).filter(|(at, _)| at.elapsed() < LIST) {
+    fn all(&mut self, desk: &Desk, repo: &RepoContext) -> Arc<Vec<Read>> {
+        let root = desk.main(repo);
+        if let Some((_, all)) = self.lists.get(&root).filter(|(at, _)| at.elapsed() < LIST) {
             return all.clone();
         }
-        let all = Arc::new(desk.all(root, cfg, |_| true));
-        self.lists.insert(root.to_path_buf(), (Instant::now(), all.clone()));
+        let all = Arc::new(desk.all(repo, |_| true));
+        self.lists.insert(root, (Instant::now(), all.clone()));
         all
     }
 }
@@ -99,14 +108,16 @@ pub struct Desk {
     /// The folder to look at when a request names none.
     start: PathBuf,
     /// `--repo` was given, which wins over the folder a session ran in.
-    explicit: bool,
+    pub(super) explicit: bool,
     pinned: Option<PathBuf>,
     report: Option<PathBuf>,
     /// Where the clients keep their sessions.
-    home: PathBuf,
+    pub(super) home: PathBuf,
     state: PathBuf,
-    repos: Repos,
-    finder: Finder,
+    pub(super) repos: Repos,
+    pub(super) finder: Finder,
+    pub(super) notes: Notes,
+    pub(super) around: Around,
     read: Mutex<HashMap<Record, Arc<Mutex<Known>>>>,
     /// The folder that each record names.
     folders: Mutex<HashMap<PathBuf, String>>,
@@ -136,13 +147,13 @@ fn changed(path: &Path) -> u64 {
 
 fn info(path: &Path) -> SessionInfo {
     let label = path.to_string_lossy().rsplit(['/', '#']).next().unwrap_or("").trim_end_matches(".jsonl").to_string();
-    SessionInfo { path: path.to_path_buf(), harness: trace::harness_of(path), label, title: trace::session_title(path), modified_unix: changed(path) }
+    SessionInfo { path: path.to_path_buf(), harness: trace::harness_of(path), cwd: String::new(), label, title: trace::session_title(path), modified_unix: changed(path) }
 }
 
 impl Desk {
     pub fn new(start: PathBuf, explicit: bool, pinned: Option<PathBuf>, report: Option<PathBuf>, home: PathBuf, state: PathBuf) -> Self {
         let guard = Guard::made_up(&state);
-        Self { start, explicit, pinned, report, home, state, guard, repos: Repos::default(), finder: Finder::default(), read: Mutex::default(), folders: Mutex::default(), seen: Mutex::default(), before: Mutex::default(), codex: OnceLock::new(), example: false }
+        Self { start, explicit, pinned, report, home, state, guard, repos: Repos::default(), finder: Finder::default(), notes: Notes::default(), around: Around::default(), read: Mutex::default(), folders: Mutex::default(), seen: Mutex::default(), before: Mutex::default(), codex: OnceLock::new(), example: false }
     }
 
     pub fn for_example(self) -> Self {
@@ -171,14 +182,14 @@ impl Desk {
         &self.start
     }
 
-    fn config(&self, root: &Path) -> OversightConfig {
+    pub(super) fn config(&self, root: &Path) -> OversightConfig {
         let mut cfg = OversightConfig::load(root);
         cfg.tracks = tracks(&self.saved(), root);
         cfg
     }
 
     /// Reads a session, or what is new in it. Hands out what was read before when nothing changed since.
-    fn parse(&self, path: &Path, cfg: &OversightConfig) -> Result<Arc<SessionTrace>> {
+    pub(super) fn parse(&self, path: &Path, cfg: &OversightConfig) -> Result<Arc<SessionTrace>> {
         let key = (path.to_path_buf(), hash(format!("{:?}{:?}", cfg.custom_runners, cfg.tracks)));
         let slot = self.read.lock().expect("lock").entry(key).or_default().clone();
         let mut known = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -202,9 +213,41 @@ impl Desk {
         Ok(trace)
     }
 
+    /// Forgets the records at `paths`, which nobody has on a page.
+    pub(super) fn forget(&self, paths: &[PathBuf]) {
+        self.read.lock().expect("lock").retain(|(p, _), _| !paths.contains(p));
+        self.seen.lock().expect("lock").retain(|p, _| !paths.contains(p));
+    }
+
+    /// Whether the record at `path` was read and is in memory.
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.read.lock().expect("lock").keys().any(|(p, _)| p == path)
+    }
+
     /// The repository at `dir`, or the one that this desk started in.
-    fn repo(&self, dir: Option<&str>) -> Arc<RepoContext> {
+    pub(super) fn repo(&self, dir: Option<&str>) -> Arc<RepoContext> {
         self.repos.at(dir.map_or(self.start.as_path(), Path::new))
+    }
+
+    /// The folders of a project: those of a repository and all of its worktrees, the main one first.
+    fn roots(&self, repo: &RepoContext) -> Vec<PathBuf> {
+        if self.explicit { vec![repo.root.clone()] } else { repo.worktrees() }
+    }
+
+    /// The folder that a project goes by.
+    pub(super) fn main(&self, repo: &RepoContext) -> PathBuf {
+        self.roots(repo).swap_remove(0)
+    }
+
+    /// The repository that a session worked in, by the folder that it started in. A worktree that is gone was part of the
+    /// repository around it, if there is one.
+    pub(super) fn place(&self, cwd: &str) -> Arc<RepoContext> {
+        if self.explicit || cwd.is_empty() {
+            return self.repo(None);
+        }
+        let there = Path::new(cwd).ancestors().find(|d| d.is_dir()).unwrap_or(Path::new("/"));
+        let repo = self.repos.at(there);
+        if repo.git_dir.is_none() && there != Path::new(cwd) { self.repo(None) } else { repo }
     }
 
     /// The repository a session worked in, by the folder that its record names.
@@ -214,7 +257,7 @@ impl Desk {
         }
         let known = self.folders.lock().expect("lock").get(path).cloned();
         let cwd = known.map_or_else(|| self.parse(path, &OversightConfig::default()).map(|t| t.cwd.clone()), Ok)?;
-        Ok(self.repos.at(&super::effective_repo_dir(None, &cwd, self.start.clone())))
+        Ok(self.place(&cwd))
     }
 
     /// Whether `id` names a session of a client on this computer.
@@ -231,18 +274,31 @@ impl Desk {
         bail!("not a session of this computer's agents")
     }
 
-    /// The sessions of the repository at `root` that `wanted` picks, read, newest first.
-    fn all(&self, root: &Path, cfg: &OversightConfig, wanted: impl Fn(&SessionInfo) -> bool) -> Vec<Read> {
-        let mut list = self.finder.list(&self.home, root);
+    /// The sessions of a project that `wanted` picks, read, newest first.
+    fn all(&self, repo: &RepoContext, wanted: impl Fn(&SessionInfo) -> bool) -> Vec<Read> {
+        let mut list = self.finder.list(&self.home, &self.roots(repo));
         if let Some(p) = self.pinned.as_ref().filter(|p| !list.iter().any(|s| s.path == **p)) {
             list.insert(0, info(p));
         }
         list.retain(wanted);
-        list.into_par_iter().filter_map(|s| Some((s.clone(), self.parse(&s.path, cfg).ok()?))).collect()
+        self.read_all(list)
+    }
+
+    pub(super) fn read_all(&self, list: Vec<SessionInfo>) -> Vec<Read> {
+        let place = |s: SessionInfo| {
+            let repo = if s.cwd.is_empty() { self.repo_of(&s.path).ok()? } else { self.place(&s.cwd) };
+            Some((s, repo))
+        };
+        let list: Vec<(SessionInfo, Arc<RepoContext>)> = list.into_iter().filter_map(place).collect();
+        let mut cfgs: HashMap<PathBuf, OversightConfig> = HashMap::new();
+        for (_, repo) in &list {
+            cfgs.entry(repo.root.clone()).or_insert_with(|| self.config(&repo.root));
+        }
+        list.into_par_iter().filter_map(|(s, repo)| self.parse(&s.path, &cfgs[&repo.root]).ok().map(|t| (s, repo, t))).collect()
     }
 
     /// What happened to the repository after `trace` ended.
-    fn later(repo: &RepoContext, trace: &SessionTrace, own: &Path, all: &[Read], commits: &[Commit]) -> Later {
+    fn later(repo: &RepoContext, trace: &SessionTrace, own: &Path, beside: &[&Read], commits: &[Commit]) -> Later {
         let ended = trace.marks.ended.unwrap_or(u64::MAX);
         let mut later = Later::default();
         for c in commits.iter().filter(|c| c.at > ended) {
@@ -250,7 +306,7 @@ impl Desk {
                 later.commits.entry(f.clone()).or_insert(c.at);
             }
         }
-        for (_, t) in all.iter().filter(|(s, t)| s.path != own && t.marks.ended.is_some_and(|e| e > ended)) {
+        for (.., t) in beside.iter().filter(|(s, _, t)| s.path != own && t.marks.ended.is_some_and(|e| e > ended)) {
             for c in t.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped) {
                 let at = t.marks.times.partition_point(|(s, _)| *s <= c.step).checked_sub(1).map(|i| t.marks.times[i].1);
                 if let (Some(at), Some(dir)) = (at.filter(|at| *at > ended), repo.dir_of(&c.dir)) {
@@ -261,19 +317,22 @@ impl Desk {
         later
     }
 
-    /// A session judged on the code as it is now, and anew only when something it rests on changed. `mine` is what the
-    /// user set for it.
-    #[allow(clippy::too_many_arguments)]
-    fn judge(&self, s: &SessionInfo, trace: &Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], commits: &[Commit], kept: &Value, look: &Look) -> Now {
+    /// One look at all sessions.
+    fn look_around(&self) -> Look {
+        Look { live: self.notes.look(&self.home), ..Look::default() }
+    }
+
+    /// A session judged on the code as it is now, and anew only when something it rests on changed. `beside` are the
+    /// sessions that worked on the same files, and `kept` is what the user set.
+    fn judge(&self, (s, repo, trace): &Read, cfg: &OversightConfig, beside: &[&Read], commits: &[Commit], kept: &Value, look: &Look) -> Now {
         let id = s.path.to_string_lossy();
         let mail = Mailbox::of(&self.state, &id);
         let (Post { ear, hooked, sent, waiting }, now) = (mail.look(), now_ms() / 1000);
-        let later = Self::later(repo, trace, &s.path, all, commits);
+        let later = Self::later(repo, trace, &s.path, beside, commits);
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
-        let (own, helpers) = super::picture::at_work(&trace.marks, touched, now, &sent);
-        let running = own || helpers > 0;
+        let doing = at_work(&trace.marks, live(s.harness, &s.path, &look.live), touched, now, &sent);
         let reach = match s.harness {
-            "claude" => ear || (hooked && (running || now.saturating_sub(touched) < SETTLES)),
+            "claude" => ear || (hooked && (doing.running() || doing.asks.is_some() || now.saturating_sub(touched) < SETTLES)),
             "codex" => self.codex().is_some(),
             _ => false,
         };
@@ -282,23 +341,23 @@ impl Desk {
         let last = self.seen.lock().expect("lock").get(&s.path).filter(|l| Arc::ptr_eq(&l.view.trace, trace)).map(|l| (l.files.clone(), l.key, l.view.clone()));
         let mut fresh = None;
         let files = last.as_ref().map(|(files, ..)| files.clone()).unwrap_or_else(|| {
-            let view = fresh.insert(Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent.clone(), touched, now)));
+            let view = fresh.insert(Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent.clone(), doing, now)));
             Arc::new(view.log.files.iter().map(|r| repo.root.join(r)).collect())
         });
         let reports = super::coverage::reports(repo, cfg, self.report.as_deref());
         let stamps: Vec<Option<Stamp>> = files.iter().chain(&reports).chain([&super::steer::locks_path(repo)]).map(|p| look.stamp(p)).collect();
         let later_commits = later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b);
-        let key = hash((Arc::as_ptr(trace) as usize, own, helpers, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
+        let key = hash((Arc::as_ptr(trace) as usize, doing, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
         let mark = hash((key, reach, lost, &waiting, mail.tip(0), kept["sessions"][&*id].to_string(), &s.title));
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
             return Now { view, reach, lost, waiting, mark };
         }
-        let view = fresh.unwrap_or_else(|| Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, touched, now)));
+        let view = fresh.unwrap_or_else(|| Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, doing, now)));
         self.seen.lock().expect("lock").insert(s.path.clone(), Seen { files, key, view: view.clone() });
         Now { view, reach, lost, waiting, mark }
     }
 
-    fn shown(&self, s: &SessionInfo, view: &View, reach: bool, kept: &Value) -> Shown {
+    pub(super) fn shown(&self, s: &SessionInfo, view: &View, reach: bool, kept: &Value) -> Shown {
         let id = s.path.display().to_string();
         let mine = &kept["sessions"][&id];
         let mail = Mailbox::of(&self.state, &id);
@@ -318,39 +377,44 @@ impl Desk {
         self.codex.get_or_init(find).as_ref()
     }
 
-    /// The sessions of a repository at this moment, and a mark that changes with what the page shows of them.
-    fn judge_all(&self, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], kept: &Value) -> (Vec<Now>, u64) {
-        let commits = repo.commits();
-        let look = Look::default();
-        let judge = |(s, t): &Read| match self.repo_of(&s.path).ok().filter(|r| r.root != repo.root) {
-            // A session may have run in a worktree or a repository inside this one.
-            Some(r) => self.judge(s, t, &r, &self.config(&r.root), &[], &r.commits(), kept, &look),
-            None => self.judge(s, t, repo, cfg, all, &commits, kept, &look),
+    /// The sessions of the project at `main` at this moment, and a mark that changes with what the page shows of them.
+    pub(super) fn judge_all(&self, main: &Path, all: &[Read], kept: &Value) -> (Vec<Now>, u64) {
+        let look = self.look_around();
+        // Those that worked in one folder may settle what another one left open there.
+        let mut trees: HashMap<&Path, Vec<&Read>> = HashMap::new();
+        for read in all {
+            trees.entry(&read.1.root).or_default().push(read);
+        }
+        let known: HashMap<&Path, (OversightConfig, Arc<Vec<Commit>>)> = trees.iter().map(|(root, of)| (*root, (self.config(root), of[0].1.commits()))).collect();
+        let judge = |read: &Read| {
+            let root = read.1.root.as_path();
+            self.judge(read, &known[root].0, &trees[root], &known[root].1, kept, &look)
         };
         let now: Vec<Now> = all.par_iter().map(judge).collect();
-        let mark = hash((all.iter().zip(&now).map(|((s, _), n)| (&s.path, n.mark)).collect::<Vec<_>>(), self.guard.on(&repo.root)));
+        let mark = hash((all.iter().zip(&now).map(|((s, ..), n)| (&s.path, n.mark)).collect::<Vec<_>>(), self.guard.on(main)));
         (now, mark)
     }
 
     /// The list for the side of the page.
     pub fn sessions(&self, dir: Option<&str>) -> Value {
-        let repo = self.repo(dir);
-        let (cfg, kept) = (self.config(&repo.root), self.saved());
-        let all = self.all(&repo.root, &cfg, |_| true);
-        let (now, mark) = self.judge_all(&repo, &cfg, &all, &kept);
+        let (repo, kept) = (self.repo(dir), self.saved());
+        let (main, all) = (self.main(&repo), self.all(&repo, |_| true));
+        let (now, mark) = self.judge_all(&main, &all, &kept);
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string());
         let list: Vec<Value> = all
             .iter()
             .zip(&now)
-            .map(|((s, _), Now { view: v, reach, .. })| {
+            .map(|((s, r, _), Now { view: v, reach, .. })| {
                 let shown = self.shown(s, v, *reach, &kept);
                 json!({
                     "id": shown.id, "harness": s.harness, "who": open::who(s.harness), "title": shown.title,
-                    "at": v.trace.marks.ended.unwrap_or(s.modified_unix), "running": v.running, "long": v.long, "asking": v.trace.marks.asking,
+                    "tree": (r.root != main).then(|| name(&r.root)),
+                    "at": v.trace.marks.ended.unwrap_or(s.modified_unix), "running": v.running, "long": v.long, "asking": v.doing.asks,
                     "open": v.open(&shown.off).count(), "mini": v.mini(&shown.off),
                 })
             })
             .collect();
-        json!({"mark": mark.to_string(), "repo": repo.root.display().to_string(), "name": repo.root.file_name().map(|n| n.to_string_lossy().to_string()), "version": crate::setup::VERSION, "example": self.example, "guarded": self.guard.on(&repo.root), "sessions": list})
+        json!({"mark": mark.to_string(), "repo": main.display().to_string(), "name": name(&main), "version": crate::setup::VERSION, "example": self.example, "guarded": self.guard.on(&main), "sessions": list})
     }
 
     /// Everything about one session: how it is listed, how it stands, and its repository. A page that waits for news
@@ -361,35 +425,63 @@ impl Desk {
         let cfg = self.config(&repo.root);
         let trace = self.parse(&path, &cfg)?;
         let all = match eye {
-            Some(eye) => eye.all(self, &repo.root, &cfg),
+            Some(eye) => eye.all(self, &repo),
             // Only a session that went on after this one says anything about it. Those of OpenCode share one file.
             None => {
                 let ended = trace.marks.ended.unwrap_or(u64::MAX);
-                Arc::new(self.all(&repo.root, &cfg, |s| s.path == path || s.harness == "opencode" || changed(&s.path) >= ended))
+                let says = |s: &SessionInfo| (s.harness == "opencode" || changed(&s.path) >= ended) && self.place(&s.cwd).root == repo.root;
+                Arc::new(self.all(&repo, |s| s.path == path || says(s)))
             }
         };
-        let s = all.iter().find(|(s, _)| s.path == path).map_or_else(|| info(&path), |(s, _)| s.clone());
+        let s = all.iter().find(|(s, ..)| s.path == path).map_or_else(|| info(&path), |(s, ..)| s.clone());
         let s = SessionInfo { modified_unix: changed(&path), ..s };
-        let now = self.judge(&s, &trace, &repo, &cfg, &all, &repo.commits(), &self.saved(), &Look::default());
-        Ok((s, now, repo))
+        let beside: Vec<&Read> = all.iter().filter(|(_, r, _)| r.root == repo.root).collect();
+        let read = (s, repo.clone(), trace);
+        let now = self.judge(&read, &cfg, &beside, &repo.commits(), &self.saved(), &self.look_around());
+        Ok((read.0, now, repo))
     }
 
     /// The marks of the list and of the session `id` as they are now, or 0 for what cannot be read.
     pub fn news(&self, dir: Option<&str>, id: Option<&str>, eye: &mut Eye) -> (u64, u64) {
+        self.hear(eye);
         let repo = self.repo(dir);
-        let cfg = self.config(&repo.root);
         let one = id.and_then(|id| self.one(id, Some(eye)).ok()).map_or(0, |(_, now, _)| now.mark);
         if eye.one.replace(one).is_some_and(|was| was != one) {
             // What happened in the open session shows in the list too.
             eye.lists.clear();
+            eye.around = None;
         }
-        let all = eye.all(self, &repo.root, &cfg);
+        let all = eye.all(self, &repo);
         let list = match &eye.list {
             Some((of, mark)) if Arc::ptr_eq(of, &all) => *mark,
-            _ => self.judge_all(&repo, &cfg, &all, &self.saved()).1,
+            _ => self.judge_all(&self.main(&repo), &all, &self.saved()).1,
         };
         eye.list = Some((all, list));
         (list, one)
+    }
+
+    /// Once an agent asks, stops or goes on, everything is looked at anew.
+    fn hear(&self, eye: &mut Eye) {
+        let mut notes: Vec<(String, Live)> = self.notes.look(&self.home).into_iter().collect();
+        notes.sort_by(|a, b| a.0.cmp(&b.0));
+        let notes = hash(notes);
+        if eye.notes.replace(notes).is_some_and(|was| was != notes) {
+            eye.lists.clear();
+            eye.around = None;
+            self.finder.look_again();
+        }
+    }
+
+    /// The mark of all projects, and whether some of their sessions have to be judged first.
+    pub fn news_around(&self, dir: Option<&str>, eye: &mut Eye) -> (u64, bool) {
+        self.hear(eye);
+        if let Some((_, mark)) = eye.around.filter(|(at, _)| at.elapsed() < LIST) {
+            return (mark, false);
+        }
+        let (now, stale) = self.around(dir);
+        let mark = now["mark"].as_str().and_then(|m| m.parse().ok()).unwrap_or(0);
+        eye.around = (!stale).then(|| (Instant::now(), mark));
+        (mark, stale)
     }
 
     /// One session for the page. `far` asks for the board or for the steps, `part` for one block of the board.
@@ -402,7 +494,7 @@ impl Desk {
         let mut out = view.json(&shown, far);
         out["lost"] = json!(view.sent.last().filter(|_| lost).map(|s| &s.text));
         out["waiting"] = json!(waiting);
-        out["repo"] = json!(repo.root.display().to_string());
+        out["repo"] = json!(self.main(&repo).display().to_string());
         out["mark"] = json!(mark.to_string());
         Ok(out)
     }
@@ -473,7 +565,7 @@ impl Desk {
     pub fn stop(&self, id: &str) -> Result<std::result::Result<String, Unsent>> {
         let (s, Now { view, .. }, _) = self.one(id, None)?;
         let mail = Mailbox::of(&self.state, id);
-        if s.harness != "claude" || !view.own || !mail.hooked() {
+        if s.harness != "claude" || !view.doing.own || !mail.hooked() {
             return Ok(Err(Unsent::Away));
         }
         Ok(Ok(mail.stop()?))
@@ -485,7 +577,7 @@ impl Desk {
         Ok(Mailbox::of(&self.state, id).withdraw(message))
     }
 
-    fn saved(&self) -> Value {
+    pub(super) fn saved(&self) -> Value {
         crate::vault::read_private(&self.state.join("workbench.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
     }
 
@@ -573,7 +665,7 @@ impl Desk {
             return Ok(whole.display().to_string());
         }
         let root = self.root(None);
-        let list = self.finder.list(&self.home, &root);
+        let list = self.finder.list(&self.home, &self.roots(&self.repo(None)));
         let found = list.iter().find(|s| s.path.file_stem().is_some_and(|f| f.to_string_lossy().ends_with(name)) || s.path.to_string_lossy().ends_with(name));
         found.map(|s| s.path.display().to_string()).with_context(|| format!("no session {name:?} in {}", root.display()))
     }
@@ -584,7 +676,7 @@ impl Desk {
             return Ok(p.display().to_string());
         }
         let root = self.root(None);
-        let newest = self.finder.list(&self.home, &root).into_iter().next();
+        let newest = self.finder.list(&self.home, std::slice::from_ref(&root)).into_iter().next();
         newest.map(|s| s.path.display().to_string()).with_context(|| format!("no agent session found for {}", root.display()))
     }
 
@@ -631,7 +723,7 @@ impl Desk {
         trace.marks.unfinished = false;
         let trace = Arc::new(trace);
         let later = Self::later(&repo, &trace, &path, &[], &repo.commits());
-        let view = View::new(trace, &repo, &cfg, self.report.as_deref(), &later, Vec::new(), 0, u64::MAX);
+        let view = View::new(trace, &repo, &cfg, self.report.as_deref(), &later, Vec::new(), Doing::default(), u64::MAX);
         let shown = self.shown(&info(&path), &view, false, &self.saved());
         let left: Vec<open::Item> = view.open(&shown.off).cloned().collect();
         let zh = open::is_chinese(&view.trace);
@@ -642,6 +734,12 @@ impl Desk {
         let line = if zh { format!("holdback：{about}。输入 /holdback:next 交给 Claude") } else { format!("holdback: {about}. Type /holdback:next to hand it to Claude") };
         Some((line, about))
     }
+}
+
+/// What the client itself says about a session.
+pub(super) fn live(harness: &str, path: &Path, known: &HashMap<String, Live>) -> Option<Live> {
+    let name = path.file_stem().filter(|_| harness == "claude")?;
+    known.get(&*name.to_string_lossy()).copied()
 }
 
 fn tracks(kept: &Value, root: &Path) -> Vec<Track> {
@@ -676,36 +774,40 @@ fn run_quietly(cmd: &mut std::process::Command, limit: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::oversight::open::tests::{act, folder};
 
     /// A computer with one repository, made up for a test.
-    struct Computer {
-        dir: PathBuf,
-        repo: PathBuf,
-        now: u64,
+    pub(crate) struct Computer {
+        pub dir: PathBuf,
+        pub repo: PathBuf,
+        pub now: u64,
     }
 
     impl Computer {
-        fn new(name: &str) -> Self {
-            let dir = folder(name);
+        pub fn new(name: &str) -> Self {
+            let dir = folder(name).canonicalize().unwrap();
             let repo = dir.join("work/acme.app");
             std::fs::create_dir_all(&repo).unwrap();
             Self { repo, now: now_ms() / 1000, dir }
         }
 
-        fn desk(&self) -> Desk {
+        pub fn desk(&self) -> Desk {
             Desk::new(self.repo.clone(), false, None, None, self.dir.clone(), self.dir.join("state"))
         }
 
         /// Writes a session that began `ago` seconds ago. Returns its id for the page.
-        fn session(&self, name: &str, ago: u64, script: &str) -> String {
-            let folder: String = self.repo.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        pub fn session(&self, name: &str, ago: u64, script: &str) -> String {
+            self.session_in(&self.repo, name, ago, script)
+        }
+
+        pub fn session_in(&self, cwd: &Path, name: &str, ago: u64, script: &str) -> String {
+            let folder: String = cwd.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
             let path = self.dir.join(".claude/projects").join(folder).join(format!("{name}.jsonl"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let _ = std::fs::remove_file(&path);
-            act(&path, &self.repo, self.now - ago, script);
+            act(&path, cwd, self.now - ago, script);
             path.display().to_string()
         }
 
@@ -741,6 +843,74 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let elsewhere = Desk::new(other, false, None, None, c.dir.clone(), c.dir.join("state"));
         assert_eq!(elsewhere.sessions(None)["sessions"], json!([]));
+    }
+
+    /// Makes a repository with one commit at `dir`, and two files that are not in it.
+    pub(crate) fn repository(dir: &Path) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(dir.join("src").join(name), "fn a() {}\n").unwrap();
+        }
+        for args in ["init -q -b main", "-c user.name=T -c user.email=t@example.invalid commit -q --allow-empty -m first"] {
+            assert!(std::process::Command::new("git").current_dir(dir).args(args.split(' ')).status().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn the_worktrees_of_a_repository_are_one_project() {
+        let c = Computer::new("desk-trees");
+        repository(&c.repo);
+        let (tree, gone) = (c.dir.join("trees/fix"), c.repo.join(".claude/worktrees/gone"));
+        for dir in [&tree, &gone] {
+            assert!(std::process::Command::new("git").current_dir(&c.repo).args(["worktree", "add", "-q", "-d"]).arg(dir).status().unwrap().success());
+        }
+        let one = c.session("one", 9000, OPEN);
+        // A test run in another worktree says nothing about this one.
+        let two = c.session_in(&tree, "two", 5000, "+ cargo test; s Done.");
+        c.session_in(&gone, "three", 80_000, CLEAN);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let rows = |desk: &Desk| {
+            let list = desk.sessions(None);
+            assert_eq!((list["name"].as_str(), list["repo"].as_str()), (Some("acme.app"), c.repo.to_str()));
+            let row = |s: &Value| (s["id"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), s["tree"].clone(), s["open"].as_u64().unwrap());
+            list["sessions"].as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+        };
+        let want = vec![("two.jsonl".to_string(), json!("fix"), 0), ("one.jsonl".to_string(), json!(null), 1), ("three.jsonl".to_string(), json!(null), 0)];
+        assert_eq!(rows(&c.desk()), want);
+        // The same from inside a worktree, where a command still means the session of that worktree.
+        let inside = Desk::new(tree.clone(), false, None, None, c.dir.clone(), c.dir.join("state"));
+        assert_eq!(rows(&inside), want);
+        assert_eq!((c.desk().newest().unwrap(), inside.newest().unwrap()), (one.clone(), two));
+        assert_eq!(inside.session(&one, None, None).unwrap()["open"].as_array().unwrap().len(), 1);
+        // A later run in the same worktree settles what is open there.
+        c.session_in(&tree, "four", 40_000, OPEN);
+        assert_eq!(rows(&c.desk())[2], ("four.jsonl".to_string(), json!("fix"), 0));
+        // Whoever names a folder means that folder.
+        let named = Desk::new(tree, true, None, None, c.dir.clone(), c.dir.join("state"));
+        assert_eq!(named.sessions(None)["name"], "fix");
+    }
+
+    #[test]
+    fn a_session_whose_client_asks_the_user_says_so() {
+        use crate::oversight::live::tests::note;
+        let c = Computer::new("desk-asks");
+        let id = c.session("one", 60, "e src/a.rs; > cargo test");
+        let of = || {
+            let (s, list) = (c.desk().session(&id, None, None).unwrap(), c.desk().sessions(None));
+            assert_eq!((&s["running"], &s["asking"]), (&list["sessions"][0]["running"], &list["sessions"][0]["asking"]));
+            (s["running"] == true, s["asking"].as_u64())
+        };
+        assert_eq!(of(), (true, None));
+        note(&c.dir, "one", "waiting", Some("permission prompt"), c.now, false);
+        assert_eq!(of(), (false, Some(c.now)));
+        note(&c.dir, "one", "idle", None, c.now, false);
+        assert_eq!(of(), (false, None), "it was stopped before it could note that");
+        note(&c.dir, "one", "busy", None, c.now, false);
+        assert_eq!(of(), (true, None));
+        // A message still reaches it after the answer.
+        note(&c.dir, "one", "waiting", Some("input needed"), c.now, false);
+        crate::oversight::mail::answer(&c.dir.join("state"), &json!({"hook_event_name": "SessionStart", "transcript_path": id}), &|_, _| None);
+        assert!(c.desk().send(&id, "Go on", &[]).unwrap().is_ok());
     }
 
     #[test]

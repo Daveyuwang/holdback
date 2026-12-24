@@ -210,13 +210,14 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
 
   /** Notes what the page asks for. `HIDE` puts it behind another tab. */
   const noted = `const real = fetch; window.ASKED = []; window.HIDE = false; Object.defineProperty(document, "hidden", { get: () => window.HIDE });
-    window.fetch = (url, how) => (ASKED.push(url.split("?")[0]), real(url, how));`;
+    window.WHERE = []; window.fetch = (url, how) => (ASKED.push(url.split("?")[0]), WHERE.push(url), real(url, how));`;
 
   flow(
     "a page shows what happens when it happens, and asks for nothing in between",
     async (p, bench) => {
       const asked = () => p.js("window.ASKED.length");
       const turn = (away) => p.js(`(window.HIDE = ${away}, document.dispatchEvent(new Event("visibilitychange")), 0)`);
+      await p.until("document.querySelectorAll('.others .n').length === 2", "what is open elsewhere");
       await sleep(700);
       let was = await asked();
       await sleep(2500);
@@ -224,8 +225,9 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
       await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
       await p.until("!document.querySelector('.hole')", "the pass", 2_000);
       await p.until("document.querySelector('.ses[aria-current] .n').textContent.startsWith('2')", "the list as well", 2_000);
+      // Out of sight it only waits for what calls the user.
       await turn(true);
-      await sleep(100);
+      await p.until("window.WHERE.at(-1).includes('away=1')", "a last request");
       was = await asked();
       await bench.ran("discount", "cd web && npm test", 1, "      Tests  1 failed | 3 passed (4)", "One test fails again.");
       await sleep(2500);
@@ -256,6 +258,172 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
       before: `const real = fetch; window.TIMES = [];
         window.fetch = async (url, how) => { if (/api.session[?]/.test(url)) { TIMES.push(performance.now()); await new Promise((done) => setTimeout(done, 400)); } return real(url, how); };`,
     },
+  );
+
+  flow("the other projects are one click away, and work the same way", async (p, bench) => {
+    await p.until("document.querySelectorAll('.others .n').length === 2", "what is open elsewhere");
+    deepEqual(await p.others(), ["acme-docs1 件待办", "acme-store? 在等你"]);
+    await p.enter("acme-docs");
+    deepEqual([await p.count(".ses"), await p.open(), await p.box(), await p.js("document.title")], [1, 1, "重跑 npm test", "(1) holdback"]);
+    equal(await p.js("document.activeElement.tagName"), "H1", "the keyboard goes along");
+    deepEqual(await p.others(), ["acme-billing在干活7 件待办", "acme-store? 在等你"]);
+    await p.focus();
+    await p.press("Enter");
+    await p.until("!document.querySelector('.hole, .ses .n')", "the agent's work over there");
+    deepEqual(await bench.heard("search"), ["重跑 npm test"]);
+
+    await p.enter("acme-store");
+    equal((await p.text(".wants")).replace(/\s+/g, " "), "npm publish 在 Claude Code 里回答");
+    deepEqual([await p.text(".ses .n"), await p.has(STOP), await p.js(`!!(${PR})`)], ["?\n在等你", false, false]);
+    await p.until("document.querySelector('.others').textContent === 'acme-billing在干活7 件待办acme-docs'", "nothing open where the agent worked");
+    await p.enter("acme-billing");
+    equal(await p.count(".ses"), 7);
+  });
+
+  flow(
+    "nothing on the page changes until the other project is there",
+    async (p) => {
+      await p.until("document.querySelectorAll('.others .n').length === 2", "the strip");
+      await p.js("window.SLOWLY = 400");
+      const now = "[document.querySelector('.proj').textContent, document.querySelector('h1')?.innerText ?? 'nothing', document.querySelector('.others [aria-busy=true]')?.textContent.slice(0, 9)].join()";
+      const was = (await p.js(now)).replace(/,$/, "");
+      await p.js(`(window.SEEN = [], (function look() { const s = ${now}; if (SEEN.at(-1) !== s) SEEN.push(s); requestAnimationFrame(look); })(), 0)`);
+      await p.enter("acme-docs");
+      await sleep(300);
+      const seen = await p.js("window.SEEN");
+      deepEqual(seen, [`${was},`, `${was},acme-docs`, "acme-docs示例,最相关的排在最前面了。,"], "one step, and a sign that it is on its way");
+    },
+    { before: `const real = fetch; window.fetch = async (url, how) => { if (window.SLOWLY && /sessions?[?]/.test(url)) await new Promise((done) => setTimeout(done, window.SLOWLY)); return real(url, how); };` },
+  );
+
+  flow("a reload stays in the project", async (_, bench) => {
+    // The folders of the example, opened as a user's own.
+    const [repo, id] = [await bench.project("discount"), await bench.record("discount")];
+    const mine = await workbench({ args: ["watch", "--repo", repo], user: id.split("/.claude/")[0] });
+    try {
+      const p = await visit(chrome, mine);
+      equal(await p.has(".chip"), false, "no example");
+      await p.enter("acme-docs");
+      await p.until("location.hash.includes('acme-docs')", "the address");
+      await p.cdp("Page.reload");
+      await p.until("document.querySelector('.proj')?.textContent === 'acme-docs' && document.querySelector('.hole')", "the same project");
+      deepEqual(p.errors, []);
+      await p.close();
+    } finally {
+      await mine.stop();
+    }
+  });
+
+  /** A stand-in for the notifications of the computer. `AWAY` puts the page behind another tab. */
+  const bell = `window.NOTES = []; window.WHERE = []; window.AWAY = false; const real = fetch; window.fetch = (url, how) => (WHERE.push(url), real(url, how));
+    window.Notification = class {
+      static permission = sessionStorage.allowed ?? "default";
+      static async requestPermission() { return (sessionStorage.allowed = Notification.permission = window.ALLOW ?? "granted"); }
+      constructor(title, how) { NOTES.push(Object.assign(this, how, { title, open: true })); }
+      close() { this.open = false; }
+    };
+    Object.defineProperty(document, "hidden", { get: () => window.AWAY }); document.hasFocus = () => !window.AWAY;`;
+  const away = (p, on) => p.js(`(window.AWAY = ${on}, document.dispatchEvent(new Event("visibilitychange")), dispatchEvent(new Event(${on} ? "blur" : "focus")), 0)`);
+  const notes = (p) => p.js("NOTES.map((n) => [n.title, n.body, n.open].join(' | '))");
+
+  flow(
+    "the computer calls when an agent waits, and only while nobody looks",
+    async (p, bench) => {
+      const tab = () => p.js("[document.title, document.querySelector('link[rel=icon]').href.includes('rect')].join()");
+      const plain = await tab();
+      await p.click(".drop .btn");
+      equal(await p.js("document.querySelector('.menu [role=switch]').getAttribute('aria-checked')"), "false", "nobody asked for it yet");
+      await p.click(".menu [role=switch]");
+      await p.until("document.querySelector('.menu [role=switch]').getAttribute('aria-checked') === 'true'", "the switch");
+      deepEqual(await notes(p), ["holdback | 到时候就像这样 | true"]);
+      await p.press("Escape");
+
+      await bench.asks("search");
+      await p.until("document.querySelector('.others').textContent === 'acme-docs? 在等你acme-store? 在等你'", "the strip to say so");
+      equal((await notes(p)).length, 1, "whoever looks at it sees it");
+      equal(await tab(), plain);
+
+      await away(p, true);
+      await bench.asks("refund");
+      await p.until("NOTES.length === 2", "the call");
+      equal((await notes(p))[1], "acme-billing 在等你 | 给退款加审计日志 | true");
+      ok((await tab()).startsWith("acme-billing 在等你,"), "the tab says it too");
+      await p.js("NOTES[1].onclick()");
+      await away(p, false);
+      await p.until("document.querySelector('.ses[aria-current=page]').title === '给退款加审计日志'", "the session that called");
+      equal(await tab(), plain, "the call is over");
+      deepEqual((await notes(p)).map((n) => n.split(" | ")[2]), ["false", "false"]);
+
+      // From another project, and what the agent wants to do.
+      await away(p, true);
+      await bench.asks("pay", 20);
+      await p.until("NOTES.length === 3", "the next call");
+      equal((await notes(p))[2], "acme-store 在等你 | npm publish\n结账页支持 Apple Pay | true");
+      await p.js("NOTES[2].onclick()");
+      await away(p, false);
+      await p.until("document.querySelector('.proj').textContent.startsWith('acme-store')", "the project that called");
+
+      await p.cdp("Page.reload");
+      await p.until("document.querySelector('.drop .btn')", "the page");
+      await p.click(".drop .btn");
+      equal(await p.js("document.querySelector('.menu [role=switch]').getAttribute('aria-checked')"), "true", "it stays on");
+    },
+    { before: bell },
+  );
+
+  flow(
+    "of several tabs only the last one calls, and only that one asks for anything out of sight",
+    async (p, bench) => {
+      await p.click(".drop .btn");
+      await p.click(".menu [role=switch]");
+      const q = await visit(chrome, bench, { before: `sessionStorage.allowed = "granted"; ${bell}` });
+      for (const tab of [p, q]) await tab.until("document.querySelectorAll('.others .n').length === 2", "the strip");
+      for (const tab of [p, q]) await away(tab, true);
+      await q.until("window.WHERE.at(-1).includes('away=1')", "a last request");
+      const was = await p.js("window.WHERE.length");
+      await bench.asks("refund");
+      await q.until("NOTES.length === 1", "the call");
+      deepEqual([await notes(q), (await notes(p)).length], [["acme-billing 在等你 | 给退款加审计日志 | true"], 1]);
+      equal(await p.js("window.WHERE.length"), was);
+      // The other tab comes to the front and leaves again.
+      await away(p, false);
+      await sleep(300);
+      await away(p, true);
+      await bench.asks("search");
+      await p.until("NOTES.length === 2", "the call in the other tab");
+      equal((await notes(q)).length, 1);
+      deepEqual(q.errors, []);
+      await q.close();
+    },
+    { before: bell },
+  );
+
+  flow(
+    "after a message the page offers to call, once",
+    async (p) => {
+      await p.click(".hole .go");
+      await p.toast("停下时叫我");
+      await p.click(".toast button");
+      await p.until("NOTES.length === 1", "the first notification");
+      await p.until("!document.querySelector('.hole')", "the agent's work");
+      await p.replace("提交");
+      await p.press("Enter");
+      await p.toast("已送出");
+      equal(await p.has(".toast button"), false);
+    },
+    { before: bell },
+  );
+
+  flow(
+    "a browser that allows no notifications is told apart from a switch that is off",
+    async (p) => {
+      await p.click(".drop .btn");
+      await p.click(".menu [role=switch]");
+      await p.toast("浏览器不允许发通知");
+      equal(await p.js("document.querySelector('.menu [role=switch]').getAttribute('aria-checked')"), "false");
+      deepEqual(await notes(p), []);
+    },
+    { before: `window.ALLOW = "denied"; ${bell}` },
   );
 
   flow("the name shows whether anything is open", async (p, bench) => {
@@ -513,7 +681,7 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     await p.click(".menu [aria-label='English']");
     await p.until("document.querySelector('.hole')?.innerText.includes('Rerun')", "English");
     equal(await p.js("document.documentElement.lang"), "en");
-    ok((await p.js("document.querySelector('.menu .docs').href")).endsWith("/holdback/en/"), "the documentation in English");
+    ok((await p.js("document.querySelector('.menu a.docs').href")).endsWith("/holdback/en/"), "the documentation in English");
     await p.press("Escape");
     equal(await p.has(".menu"), false);
     equal(await p.js("document.activeElement.getAttribute('aria-label')"), "Appearance, language and help", "the focus returns");

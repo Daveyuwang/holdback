@@ -158,6 +158,20 @@ for (const [lang, width] of [["en", 1280], ["zh", 1280], ["en", 390]]) {
       }
       await until(`!${row}.querySelector(".n")`, `an end of session ${i}`);
     }
+    // The other projects are one click away, each with what is open there.
+    const enter = async (name) => {
+      await inside(`[...document.querySelectorAll(".others button")].find((b) => b.innerText.includes("${name}")).click()`);
+      await until(`document.querySelector(".proj").innerText.includes("${name}") && document.querySelector(".main[aria-busy=false] h1")`, name);
+    };
+    await enter("acme-store");
+    assert.ok(await inside('document.querySelector(".wants").innerText.includes("npm publish")'), "what the agent waits for");
+    await enter("acme-docs");
+    await until('document.querySelector("#say").value', "what is open there");
+    await inside('document.querySelector("#say").focus()');
+    await page.press("Enter");
+    await until('!document.querySelector(".ses .n") && document.querySelector(".ses")', "an end there");
+    await enter("acme-billing");
+    await until('document.querySelectorAll(".others .n").length === 1', "the one that still waits");
     // A private value shows while it is held down.
     await inside('document.querySelectorAll(".ses")[2].click()');
     await inside('document.querySelector(".btn.keys").click()');

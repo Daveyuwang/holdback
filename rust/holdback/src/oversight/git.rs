@@ -121,6 +121,27 @@ impl RepoContext {
         Self { canon_root: root.canonicalize().ok(), root, git_dir, ..Self::default() }
     }
 
+    /// The folders of all worktrees of this repository, the main one first, as git's own files name them.
+    pub fn worktrees(&self) -> Vec<PathBuf> {
+        let Some(dir) = &self.git_dir else { return vec![self.root.clone()] };
+        let shared = std::fs::read_to_string(dir.join("commondir")).ok().and_then(|to| dir.join(to.trim()).canonicalize().ok());
+        let shared = shared.unwrap_or_else(|| dir.clone());
+        let main = shared.parent().filter(|_| shared.file_name().is_some_and(|n| n == ".git")).map(Path::to_path_buf);
+        let notes = std::fs::read_dir(shared.join("worktrees")).into_iter().flatten().flatten().map(|e| e.path());
+        let others = notes.filter_map(|note| {
+            // It names the `.git` in the worktree.
+            let git = note.join(std::fs::read_to_string(note.join("gitdir")).ok()?.trim());
+            git.parent()?.canonicalize().ok()
+        });
+        let mut all: Vec<PathBuf> = others.collect();
+        all.sort();
+        all.splice(0..0, main);
+        if !all.contains(&self.root) {
+            all.insert(0, self.root.clone());
+        }
+        all
+    }
+
     /// One that holds `tracked`, for tests of what does not ask git.
     #[cfg(test)]
     pub fn made_up(root: &Path, git_dir: Option<PathBuf>, tracked: &[&str]) -> Self {

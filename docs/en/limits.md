@@ -31,6 +31,7 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 - A script that holdback does not know may be a test. The page asks about some of them. [Name the others](project.md#name-your-checks).
 - A command that changes files without naming them, such as a code generator, counts when it runs in the foreground for up to two minutes. holdback misses what a longer or a background one changes.
 - A subagent of Claude Code with a worktree of its own changes another copy of the code. holdback leaves it out, and it does not see when its branch is merged.
+- Codex and OpenCode do not record that they wait for a permission, so holdback shows such a session as at work.
 
 [How it was tested](../report-oversight.md)
 

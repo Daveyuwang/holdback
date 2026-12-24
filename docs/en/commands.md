@@ -6,7 +6,7 @@ Every command of the program and of the Claude Code plugin. `holdback --help` pr
 
 | Command | What it does | Options |
 | --- | --- | --- |
-| `holdback` | Opens the page with this repository's sessions | See `holdback watch` |
+| `holdback` | Opens the page at this repository | See `holdback watch` |
 | `holdback next` | Prints what the newest session left open, as a request for its agent | `--session ID`, `--repo DIR`, `--json` |
 | `holdback board` | Opens the newest session as a [board](long-tasks.md), or follows a number on it | `--session ID`. For a number: `--track NAME --command TEXT --pattern REGEX`, `--goal N`, `--list`, `--untrack NAME` |
 | `holdback demo` | Opens the page on a made-up project, with an agent that only pretends | `--port N`, `--no-open` |

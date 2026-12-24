@@ -6,7 +6,7 @@
 
 | 命令 | 作用 | 参数 |
 | --- | --- | --- |
-| `holdback` | 打开页面，列出这个仓库的会话 | 见 `holdback watch` |
+| `holdback` | 打开页面，先显示这个仓库 | 见 `holdback watch` |
 | `holdback next` | 打印最近一次会话还没做完的事，写成给 agent 的要求 | `--session ID`、`--repo DIR`、`--json` |
 | `holdback board` | 把最近一次会话打开成[看板](long-tasks.md)，或盯住一个数字 | `--session ID`。盯数字用 `--track NAME --command TEXT --pattern REGEX`、`--goal N`、`--list`、`--untrack NAME` |
 | `holdback demo` | 打开一个虚构项目的页面，里面的 agent 只是演示 | `--port N`、`--no-open` |

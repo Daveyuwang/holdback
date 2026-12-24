@@ -216,6 +216,11 @@ const FRESH = {
     await p.click(".who .btn:last-child");
     await p.until("document.querySelector('.sheet')", "the text");
   },
+  "it waits for the user": (p) => p.enter("acme-store"),
+  "another project": async (p) => {
+    await p.enter("acme-docs");
+    if (await p.has(".cur")) await p.click(".cur");
+  },
 };
 const BUSY = { "at work": (p) => p.go("discount"), "board, at work": (p) => p.go("queue") };
 const CHANGED = {

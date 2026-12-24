@@ -19,8 +19,10 @@
         {% for s, text in [
           ("review", tr("A test that has to run again, a line that no test reached, a change that the agent did not mention.", "要重跑的测试、没有测到的代码行、agent 没有提到的改动。")),
           ("send", tr("Your words go to the running session, and only when you press.", "你的话送到正在运行的会话，按了才送。")),
+          ("several-agents", tr("All projects are on one page, and your computer tells you when an agent stops or waits for you.", "所有项目都在一个页面里。有 agent 停下或在等你时，电脑会告诉你。")),
           ("long-tasks", tr("Each step of the plan has a row, with the tests behind it.", "计划里的每一步占一行，旁边是它的测试。")),
           ("privacy", tr("Names, emails and keys stay here. The agent works with placeholders.", "姓名、邮箱和密钥留在本机，agent 用占位符工作。")),
+          ("claude-code", tr("A plugin says at the end of each turn what is open, and brings your words to the session.", "插件在每一轮结束时说出还有什么没做完，并把你的话带给会话。")),
         ] %}
         <li><a href="{{ s }}/"><strong>{{ names[s] }}</strong><span>{{ text }}</span>{{ icon("right") }}</a></li>
         {% endfor %}

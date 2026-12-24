@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct EditEvent {
@@ -123,6 +123,11 @@ pub struct Marks {
     pub waiting: bool,
     /// The agent waits for an answer that only the user can give.
     pub asking: bool,
+    /// The one call without a result, in a few words: a command, a file or a question. This is what a client asks the
+    /// user about.
+    pub wants: Option<String>,
+    /// The user broke the last turn off.
+    pub halted: bool,
     /// Each time that a hook woke the agent, which is how a message from the workbench reaches one that had stopped:
     /// the step before, when, and what the hook said.
     pub wakes: Vec<(usize, Option<u64>, String)>,
@@ -1999,6 +2004,8 @@ struct ClaudeCall {
     name: String,
     command: Arc<Command>,
     file: String,
+    /// What it asks the user.
+    question: String,
     background: bool,
     /// The folder the call started in.
     dir: String,
@@ -2110,7 +2117,9 @@ impl Claude {
             _ => None,
         };
         // A hook ended the turn, as when the user stops the agent from the workbench.
-        self.stopped |= kind == "attachment" && obj.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation");
+        if kind == "attachment" && obj.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation") {
+            (self.stopped, self.marks.halted) = (true, true);
+        }
         if kind == "attachment" && !self.guarded {
             let hook = obj.get("attachment").filter(|a| a.get("hookEvent").and_then(Value::as_str) == Some("SessionStart"));
             self.guarded = hook.is_some_and(|a| a.to_string().contains(HOOK_MODE_NOTE));
@@ -2159,7 +2168,9 @@ impl Claude {
                         let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
                         if bt == "text" {
                             let txt = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                            self.stopped |= txt.starts_with("[Request interrupted");
+                            if txt.starts_with("[Request interrupted") {
+                                (self.stopped, self.marks.halted) = (true, true);
+                            }
                             if !txt.is_empty()
                                 && !txt.starts_with("<system-reminder>")
                                 && !txt.starts_with("[Request interrupted")
@@ -2271,6 +2282,7 @@ impl Claude {
             let cur_idx = self.turns.len() - 1;
             // `end_turn` and the like end the agent's turn; `tool_use` and a message still being written do not.
             self.stopped = matches!(msg.get("stop_reason").and_then(Value::as_str), Some(r) if r != "tool_use" && r != "pause_turn");
+            self.marks.halted = false;
             let Some(blocks) = msg.get("content").and_then(Value::as_array) else { return };
             for b in blocks {
                 let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2303,7 +2315,7 @@ impl Claude {
                         let said = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
                         let background = inp.get("run_in_background").and_then(Value::as_bool) == Some(true);
                         self.waiting.push(tid.clone());
-                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: command.clone(), file: said("file_path"), background, dir: self.here.clone(), code: None });
+                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: command.clone(), file: said("file_path"), question: said_first(&inp), background, dir: self.here.clone(), code: None });
                     }
                     match name.as_str() {
                         "Edit" => {
@@ -2365,6 +2377,11 @@ impl Claude {
         if let Some(call) = self.waiting.last().and_then(|w| self.tool_by_id.get(w)) {
             self.marks.asking = call.name == "AskUserQuestion" || call.name == "ExitPlanMode";
             self.marks.busy = (call.name == "Bash").then(|| call.command.text.clone());
+            let name = call.file.rsplit('/').next().unwrap_or_default();
+            let of = [&call.command.text, name, &call.question].into_iter().find(|s| !s.trim().is_empty());
+            self.marks.wants = of.filter(|_| self.waiting.len() == 1).map(|s| one_line(s, 120));
+        } else {
+            self.marks.wants = None;
         }
         self.marks.unfinished = !self.stopped && !self.marks.asking && !self.turns.is_empty();
         self.marks.waiting = !self.waiting.is_empty();
@@ -2696,6 +2713,7 @@ impl Codex {
             let pt = pl.and_then(|v| v.get("type")).and_then(Value::as_str).unwrap_or("");
             if matches!(pt, "task_complete" | "turn_aborted") {
                 self.marks.unfinished = false;
+                self.marks.halted = pt == "turn_aborted";
             }
             if pt == "task_started" {
                 self.marks.unfinished = true;
@@ -2880,6 +2898,8 @@ fn code_mode_plan(js: &str) -> Option<Value> {
 pub struct SessionInfo {
     pub path: PathBuf,
     pub harness: &'static str,
+    /// The folder that it started in. Empty when unknown.
+    pub cwd: String,
     pub label: String,
     /// What the session is about: its first typed prompt, or the title OpenCode gave it. Empty when unknown.
     pub title: String,
@@ -2899,26 +2919,48 @@ pub fn stamp_of(path: &Path) -> Stamp {
     helpers_of(path).iter().filter_map(|(p, _)| stamp(p)).fold(own, both)
 }
 
-/// Finds the sessions of a repository. The folder that a session started in and what it is about stay as they are, so
+/// Finds the sessions of this computer. The folder that a session started in and what it is about stay as they are, so
 /// each record is looked into once.
 #[derive(Default)]
 pub struct Finder {
-    folders: Heads,
-    titles: Heads,
-    opencode: Mutex<Option<Rows>>,
+    folders: Heads<(String, bool)>,
+    titles: Heads<String>,
+    opencode: Mutex<HashMap<String, Rows>>,
+    walk: Mutex<Option<Walk>>,
 }
 
-/// What OpenCode's database said about a repository, and how the database was then.
-type Rows = ((Stamp, String), Vec<Value>);
+/// A session of any folder that went on lately: its record, where it started, and how the record is now.
+#[derive(Debug, Clone)]
+pub struct Recent {
+    pub path: PathBuf,
+    pub harness: &'static str,
+    pub cwd: String,
+    /// A script started it, such as `claude -p`, so that nobody waits for it.
+    pub script: bool,
+    pub stamp: Stamp,
+}
+
+/// The records that a walk through all folders found, when that was, and how long it took.
+struct Walk {
+    at: Instant,
+    took: Duration,
+    found: Vec<(&'static str, PathBuf)>,
+}
+/// Of the time, one part in this many goes into such walks. In between, a new session goes unnoticed, unless its client
+/// notes it.
+const WALKS: u32 = 2_000;
+
+/// What OpenCode's database said to a question, and how the database was then.
+type Rows = (Stamp, Vec<Value>);
 
 /// What was found about each record, and how much of its start was there then.
-type Heads = Mutex<HashMap<PathBuf, (u64, Option<String>)>>;
+type Heads<T> = Mutex<HashMap<PathBuf, (u64, Option<T>)>>;
 
 /// This much of a record's start is read for its folder and its title.
 const START: u64 = 1024 * 1024;
 
 /// What `look` finds for `path`. It looks again only when it found nothing and the record's start has grown since.
-fn once(known: &Heads, path: &Path, look: impl FnOnce() -> Option<String>) -> Option<String> {
+fn once<T: Clone>(known: &Heads<T>, path: &Path, look: impl FnOnce() -> Option<T>) -> Option<T> {
     let start = || path.metadata().map_or(0, |m| m.len().min(START));
     if let Some((then, found)) = known.lock().expect("lock").get(path)
         && (found.is_some() || *then == start())
@@ -2932,95 +2974,139 @@ fn once(known: &Heads, path: &Path, look: impl FnOnce() -> Option<String>) -> Op
 }
 
 impl Finder {
-    /// The sessions that the clients of the user whose folder is `home` had in `repo_root`, newest first.
-    pub fn list(&self, home: &Path, repo_root: &Path) -> Vec<SessionInfo> {
-        let canonical = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
-        let repo_str = canonical.to_string_lossy().to_string();
-        let mut candidates: Vec<(SystemTime, &'static str, PathBuf, String)> = Vec::new();
+    fn title(&self, path: &Path) -> String {
+        once(&self.titles, path, || Some(session_title(path)).filter(|t| !t.is_empty())).unwrap_or_default()
+    }
+
+    /// The folder that a session of Claude Code or Codex started in, and whether a script started it.
+    fn folder(&self, path: &Path, harness: &str) -> Option<(String, bool)> {
+        once(&self.folders, path, || if harness == "codex" { codex_start(path) } else { claude_start(path) })
+    }
+
+    /// Sessions in OpenCode's database, newest first: id, folder, title, and the second of the last change.
+    fn opencode(&self, home: &Path, filter: &str) -> Vec<(String, String, String, u64)> {
+        let Some(db) = default_opencode_db().filter(|db| db.starts_with(home)) else { return Vec::new() };
+        let sql = format!(
+            "SELECT id, COALESCE(directory, '') AS directory, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
+             FROM session_v2 {filter} ORDER BY time_updated DESC LIMIT 15;"
+        );
+        let now = stamp_of(Path::new("opencode://"));
+        let mut known = self.opencode.lock().expect("lock");
+        if known.get(filter).is_none_or(|(then, _)| *then != now) {
+            match sqlite_json(&db, &sql) {
+                Ok(rows) => known.insert(filter.to_string(), (now, rows)),
+                Err(_) => known.remove(filter),
+            };
+        }
+        let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let rows = known.get(filter).into_iter().flat_map(|(_, rows)| rows).map(|r| {
+            let at = r.get("updated").and_then(Value::as_u64).unwrap_or(0);
+            // OpenCode stores milliseconds.
+            (text(r, "id"), text(r, "directory"), text(r, "title"), if at > 10_000_000_000 { at / 1000 } else { at })
+        });
+        rows.filter(|(id, ..)| valid_session_id(id)).collect()
+    }
+
+    /// The sessions that the clients of the user whose folder is `home` had in `roots` or below, newest first.
+    pub fn list(&self, home: &Path, roots: &[PathBuf]) -> Vec<SessionInfo> {
+        let roots: Vec<String> = roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()).to_string_lossy().to_string()).collect();
+        let inside = |folder: &str| roots.iter().any(|r| folder.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+        let mut found: Vec<SessionInfo> = Vec::new();
+        let mut add = |changed: SystemTime, harness, path: PathBuf, cwd: String| {
+            let label = truncate_chars(path.file_stem().and_then(|s| s.to_str()).unwrap_or("session"), 36);
+            found.push(SessionInfo { path, harness, cwd, label, title: String::new(), modified_unix: seconds(changed) });
+        };
 
         // 1. Claude Code: ~/.claude/projects/<folder>/*.jsonl, where the folder is the path the session started in with
-        // every character but letters and digits written as a dash. A session may start below the root.
-        let encoded: String = repo_str.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let below = format!("{encoded}-");
+        // every character but letters and digits written as a dash. A session may start below the root. `/work/app-2`
+        // looks like a folder below `/work/app` then, so the record has the last word.
+        let encoded: Vec<String> = roots.iter().map(|r| r.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()).collect();
         for dir in std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten() {
             let name = dir.file_name().to_string_lossy().to_string();
-            if name != encoded && !name.starts_with(&below) {
+            if !encoded.iter().any(|e| name.strip_prefix(e.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))) {
                 continue;
             }
-            for p in std::fs::read_dir(dir.path()).into_iter().flatten().flatten().map(|e| e.path()) {
-                if p.extension().is_some_and(|e| e == "jsonl")
-                    && let Ok(mt) = p.metadata().and_then(|m| m.modified())
-                {
-                    candidates.push((mt, "claude", p, String::new()));
+            for (changed, path) in records_in(&dir.path()) {
+                let cwd = self.folder(&path, "claude").map(|(cwd, _)| cwd);
+                if cwd.as_deref().is_none_or(inside) {
+                    add(changed, "claude", path, cwd.unwrap_or_default());
                 }
             }
         }
 
         // 2. Codex: newest 30 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
-        let codex_root = home.join(".codex").join("sessions");
-        let mut codex_files = Vec::new();
-        collect_jsonl_recursive(&codex_root, &mut codex_files);
-        codex_files.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (mt, p) in codex_files.into_iter().take(30) {
-            if once(&self.folders, &p, || codex_session_cwd(&p)).is_some_and(|c| c == repo_str || c.starts_with(&format!("{repo_str}/"))) {
-                candidates.push((mt, "codex", p, String::new()));
+        let mut rollouts = Vec::new();
+        collect_jsonl_recursive(&home.join(".codex").join("sessions"), &mut rollouts);
+        rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (changed, path) in rollouts.into_iter().take(30) {
+            if let Some((cwd, _)) = self.folder(&path, "codex").filter(|(c, _)| inside(c)) {
+                add(changed, "codex", path, cwd);
             }
         }
 
         // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
-        if let Some(db) = default_opencode_db().filter(|db| db.starts_with(home)) {
-            let escaped = repo_str.replace('\'', "''");
-            let sql = format!(
-                "SELECT id, COALESCE(title, id) AS title, COALESCE(time_updated, 0) AS updated \
-                 FROM session_v2 WHERE directory = '{escaped}' OR directory LIKE '{escaped}/%' \
-                 ORDER BY time_updated DESC LIMIT 15;"
-            );
-            let now = (stamp_of(Path::new("opencode://")), repo_str.clone());
-            let mut known = self.opencode.lock().expect("lock");
-            if known.as_ref().is_none_or(|(then, _)| *then != now) {
-                *known = sqlite_json(&db, &sql).ok().map(|rows| (now, rows));
-            }
-            if let Some((_, rows)) = known.as_ref() {
-                for r in rows {
-                    if let Some(id) = r.get("id").and_then(Value::as_str)
-                        && valid_session_id(id)
-                    {
-                        let upd = r.get("updated").and_then(Value::as_u64).unwrap_or(0);
-                        // OpenCode stores ms timestamps; normalize to seconds
-                        let secs = if upd > 10_000_000_000 { upd / 1000 } else { upd };
-                        let mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                        let title = r.get("title").and_then(Value::as_str).filter(|t| *t != id).unwrap_or("");
-                        candidates.push((mt, "opencode", PathBuf::from(format!("opencode://{id}")), one_line(title, 80)));
-                    }
-                }
-            }
+        let within = roots.iter().map(|r| r.replace('\'', "''")).map(|r| format!("directory = '{r}' OR directory LIKE '{r}/%'")).collect::<Vec<_>>().join(" OR ");
+        for (id, cwd, title, at) in self.opencode(home, &format!("WHERE {within}")) {
+            let title = if title == id { String::new() } else { one_line(&title, 80) };
+            found.push(SessionInfo { path: PathBuf::from(format!("opencode://{id}")), harness: "opencode", cwd, label: truncate_chars(&id, 36), title, modified_unix: at });
         }
 
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        // `/work/app-2` looks like a folder below `/work/app` once both are written with dashes.
-        let inside = |p: &Path| once(&self.folders, p, || claude_session_cwd(p)).is_none_or(|c| c == repo_str || c.starts_with(&format!("{repo_str}/")));
-        candidates
-            .into_iter()
-            .filter(|(_, harness, p, _)| *harness != "claude" || inside(p))
-            .take(25)
-            .map(|(mt, harness, path, title)| {
-                let modified_unix = mt.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                let label = if let Some(id) = path.to_string_lossy().strip_prefix("opencode://") {
-                    id.to_string()
-                } else {
-                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string()
-                };
-                let title = if harness == "opencode" { title } else { once(&self.titles, &path, || Some(session_title(&path)).filter(|t| !t.is_empty())).unwrap_or_default() };
-                SessionInfo {
-                    path,
-                    harness,
-                    label: truncate_chars(&label, 36),
-                    title,
-                    modified_unix,
-                }
-            })
-            .collect()
+        found.sort_by_key(|s| std::cmp::Reverse(s.modified_unix));
+        found.truncate(25);
+        for s in found.iter_mut().filter(|s| s.harness != "opencode") {
+            s.title = self.title(&s.path);
+        }
+        found
     }
+
+    /// Looks for new records the next time.
+    pub fn look_again(&self) {
+        *self.walk.lock().expect("lock") = None;
+    }
+
+    /// The sessions of all `wanted` folders whose records changed after the second `since`.
+    pub fn recent(&self, home: &Path, since: u64, wanted: impl Fn(&str) -> bool) -> Vec<Recent> {
+        let mut walk = self.walk.lock().expect("lock");
+        if walk.as_ref().is_none_or(|w| w.at.elapsed() > w.took * WALKS) {
+            let t = Instant::now();
+            let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten().flat_map(|dir| records_in(&dir.path())).collect();
+            let claude = files.len();
+            collect_jsonl_recursive(&home.join(".codex").join("sessions"), &mut files);
+            let found = files.into_iter().enumerate().filter(|(_, (changed, _))| seconds(*changed) > since).map(|(i, (_, path))| (if i < claude { "claude" } else { "codex" }, path)).collect();
+            *walk = Some(Walk { at: Instant::now(), took: t.elapsed(), found });
+        }
+        let files = walk.as_ref().map(|w| w.found.clone()).unwrap_or_default();
+        drop(walk);
+        let files = files.into_iter().filter_map(|(harness, path)| {
+            let (cwd, script) = self.folder(&path, harness).filter(|(cwd, _)| wanted(cwd))?;
+            Some(Recent { cwd, script, stamp: stamp_of(&path), harness, path })
+        });
+        let rows = self.opencode(home, "").into_iter().filter(|r| r.3 > since && wanted(&r.1));
+        let rows = rows.map(|(id, cwd, _, at)| Recent { path: PathBuf::from(format!("opencode://{id}")), harness: "opencode", cwd, script: false, stamp: (0, u128::from(at) * 1_000_000_000) });
+        files.chain(rows).collect()
+    }
+
+    /// What a session is about.
+    pub fn about(&self, s: &Recent) -> String {
+        if s.harness != "opencode" {
+            return self.title(&s.path);
+        }
+        let known = self.opencode.lock().expect("lock");
+        let id = s.path.to_string_lossy();
+        let mut rows = known.values().flat_map(|(_, rows)| rows);
+        let title = rows.find(|r| r["id"].as_str().is_some_and(|i| id.ends_with(i))).and_then(|r| r["title"].as_str());
+        title.map(|t| one_line(t, 80)).unwrap_or_default()
+    }
+}
+
+fn seconds(t: SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The records in one folder, each with the time of its last change.
+fn records_in(dir: &Path) -> Vec<(SystemTime, PathBuf)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
+    files.filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect()
 }
 
 /// The first prompt the user typed in a Claude Code or Codex transcript, on one line.
@@ -3046,10 +3132,18 @@ pub fn session_title(path: &Path) -> String {
     String::new()
 }
 
-/// The folder a Claude Code session started in, from its first record that names one.
-fn claude_session_cwd(path: &Path) -> Option<String> {
+/// How a Claude Code session started, from its first record that names a folder.
+fn claude_start(path: &Path) -> Option<(String, bool)> {
     let lines = BufReader::new(File::open(path).ok()?).lines().map_while(Result::ok).take(40);
-    lines.filter(|l| l.contains("\"cwd\"")).find_map(|l| serde_json::from_str::<Value>(&l).ok()?.get("cwd")?.as_str().map(str::to_string))
+    lines.filter(|l| l.contains("\"cwd\"")).find_map(|l| {
+        let row = serde_json::from_str::<Value>(&l).ok()?;
+        Some((row.get("cwd")?.as_str()?.to_string(), row["entrypoint"] == "sdk-cli"))
+    })
+}
+
+/// The first question that a call puts to the user.
+fn said_first(input: &Value) -> String {
+    input["questions"][0]["question"].as_str().unwrap_or_default().to_string()
 }
 
 /// The text a person typed in a user message. The harness sends its own context as user messages too:
@@ -3076,7 +3170,7 @@ fn one_line(s: &str, max_chars: usize) -> String {
 /// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
 pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
-    Finder::default().list(Path::new(&home), repo_root).into_iter().next().map(|s| s.path)
+    Finder::default().list(Path::new(&home), &[repo_root.to_path_buf()]).into_iter().next().map(|s| s.path)
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
@@ -3094,14 +3188,14 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
     }
 }
 
-fn codex_session_cwd(path: &Path) -> Option<String> {
+fn codex_start(path: &Path) -> Option<(String, bool)> {
     let f = File::open(path).ok()?;
     for line in BufReader::new(f).lines().take(5).map_while(Result::ok) {
         if let Ok(v) = serde_json::from_str::<Value>(&line)
             && v.get("type").and_then(Value::as_str) == Some("session_meta")
-            && let Some(c) = v.get("payload").and_then(|p| p.get("cwd")).and_then(Value::as_str)
+            && let Some(c) = v["payload"]["cwd"].as_str()
         {
-            return Some(c.to_string());
+            return Some((c.to_string(), v["payload"]["source"] == "exec"));
         }
     }
     None
@@ -3435,22 +3529,23 @@ mod tests {
         assert_eq!((stands(&busy), busy.marks.busy.as_deref()), ((true, true, false), Some("cargo test --release")));
         let asks = written("asks", |w| {
             w.user("Go");
-            w.call("AskUserQuestion", serde_json::json!({"questions": []}));
+            w.call("AskUserQuestion", serde_json::json!({"questions": [{"question": "Which  one?", "options": []}, {"question": "And then?"}]}));
         });
+        assert_eq!(asks.marks.wants.as_deref(), Some("Which one?"));
         assert_eq!(stands(&asks), (false, true, true), "it waits for the user, not for a command");
         let stopped = written("stopped", |w| {
             w.user("Go");
             w.run("ls", 0, "a");
-            w.user("[Request interrupted by user]");
+            w.row("user", serde_json::json!({"message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}));
         });
-        assert!(!stopped.marks.waiting);
+        assert_eq!((stopped.marks.waiting, stopped.marks.halted, ended.marks.halted), (false, true, false));
         // The way a hook ends a turn, which is how the workbench stops an agent.
         let halted = written("halted", |w| {
             w.user("Go");
             w.run("ls", 0, "a");
             w.raw(r#"{"type":"attachment","attachment":{"type":"hook_stopped_continuation","hookEvent":"PostToolUse"}}"#);
         });
-        assert!(!halted.marks.unfinished);
+        assert_eq!((halted.marks.unfinished, halted.marks.halted), (false, true));
         let torn = written("torn", |w| {
             w.user("Go");
             w.run("ls", 0, "a");

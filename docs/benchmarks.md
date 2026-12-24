@@ -414,19 +414,22 @@ The page tests take about a minute on an Apple M5. We also broke the page in 20 
 time, and a test failed each time.
 
 **Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions and opens it in Chrome.
-In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents have 24 MB together. CI runs it with `--check` and fails when a number passes its limit.
-Medians of three runs of each program on an Apple M5, in turn:
+In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents have 24 MB together. Beside it are two other projects and 1,000 records that scripts left. CI runs it with `--check` and fails when a number passes its limit.
+Medians of three runs of each program in turn, on an Apple M5 that did other work too:
 
-| Measure | 1.1.0, without subagents | 1.1.5 |
-| --- | --- | --- |
-| First list of 25 sessions | 637 ms | 196 ms |
-| From opening the page to the picture of the large session | 599 ms | 50 ms |
-| At the end of a turn, until the terminal says what is open | 133 ms | 100 ms |
-| From a step of the agent to the page | 3.5 s | 0.25 s |
-| Processor time per minute with the page open and nothing happening | 31.6 s | 0.45 s |
-| Processor time for one step of the agent | 2,300 ms | 52 ms |
-| Processor time of the page per minute while an agent works through three requests | 3.6 s | 0.69 s |
-| Memory of holdback | 38 MB | 36 MB |
+| Measure | 1.1.0, without subagents | 1.1.6 | 1.1.7 |
+| --- | --- | --- | --- |
+| First list of 25 sessions | 804 ms | 315 ms | 367 ms |
+| From opening the page to the picture of the large session | 759 ms | 78 ms | 80 ms |
+| At the end of a turn, until the terminal says what is open | 180 ms | 159 ms | 136 ms |
+| From a step of the agent to the page | 3.6 s | 0.31 s | 0.22 s |
+| From a click on another project to its picture | – | – | 17 ms |
+| From the question of an agent in another project to the page | – | – | 83 ms |
+| Processor time per minute with the page open and nothing happening | 27.0 s | 0.20 s | 0.20 s |
+| The same with the page out of sight | – | – | under 0.1 s |
+| Processor time for one step of the agent | 1,700 ms | 35 ms | 38 ms |
+| Processor time of the page per minute while an agent works through three requests | 2.0 s | 0.35 s | 0.34 s |
+| Memory of holdback | 38 MB | 36 MB | 39 MB |
 
 1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 33 MB and 35 ms for one step.
 
