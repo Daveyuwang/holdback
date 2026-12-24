@@ -20,6 +20,7 @@ use crate::checked_json::parse as checked_json;
 use crate::protocols::{HOOK_NOTE, Kind, NOTE, is_media_object, new_texts, redact_own_request};
 use crate::vault::{HookDelivery, PASTED, Scope, TYPED, Vault};
 use anyhow::{Context, Result, ensure};
+use memchr::memmem;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -69,32 +70,28 @@ fn givers<'a>(tool: &str, server: &'a str) -> Vec<&'a str> {
     if read_by_a_model { vec![TYPED, server] } else { vec![TYPED, PASTED, server] }
 }
 
-/// What the user typed of a prompt, and what they pasted. Claude Code puts a paste of more than three lines in tags, and a
-/// prompt that is very long without them holds one too. Where no person types, a program wrote the prompt, maybe from a file, so
-/// all of it counts as pasted. A prompt that begins with another tag comes from Claude Code itself, such as the news that a
-/// command has ended.
+/// What the user typed of a prompt, and what they pasted. Claude Code puts a paste of more than three lines in a tag, and a
+/// prompt that is very long without one holds a paste too. Where no person types, a program wrote the prompt, maybe from a
+/// file, so all of it counts as pasted. What stands in another tag comes from the client, such as the lines that are selected in
+/// an editor or the news that a command has ended, and counts as neither.
 fn from_user(event: &Value) -> (String, String) {
     const LONG: usize = 2_000;
     let prompt = event["prompt"].as_str().unwrap_or("");
-    let all_pasted = || (String::new(), prompt.to_owned());
-    let tag = |text: &str| -> String { text.chars().enumerate().take_while(|&(i, c)| c.is_alphabetic() || i > 0 && (c.is_numeric() || matches!(c, '-' | '_'))).map(|(_, c)| c).collect() };
-    if prompt.trim_start().strip_prefix('<').is_some_and(|rest| !matches!(&*tag(rest), "" | "pasted_content")) {
-        return Default::default();
-    }
-    if event["typed"] != true {
-        return all_pasted();
-    }
     let (mut typed, mut pasted, mut rest) = (String::new(), String::new(), prompt);
     while let Some(at) = rest.find('<') {
         let (before, tagged) = rest.split_at(at);
         typed.push_str(before);
-        let name = tag(&tagged[1..]);
-        let end = Some(&name).filter(|name| !name.is_empty()).and_then(|name| tagged.find(&format!("</{name}")));
+        let name: String = tagged.chars().skip(1).take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+        // The end of a paste repeats the ID of its beginning, so that the pasted text cannot end it.
+        let find = |end: &str| memmem::find(tagged.as_bytes(), end.as_bytes());
+        let whole = tagged[1..].split_once('>').map_or("", |(tag, _)| tag);
+        let end = if name.starts_with(char::is_alphabetic) { find(&format!("</{whole}>")).or_else(|| find(&format!("</{name}"))) } else { None };
         rest = match end {
             Some(end) => {
                 typed.push('\n');
-                pasted.push_str(&tagged[..end]);
-                pasted.push('\n');
+                if name == "pasted_content" {
+                    pasted += &tagged[..end];
+                }
                 tagged[end..].split_once('>').map_or("", |(_, rest)| rest)
             }
             None => {
@@ -103,11 +100,11 @@ fn from_user(event: &Value) -> (String, String) {
             }
         };
         if typed.len() > 4 * LONG {
-            return all_pasted();
+            return (String::new(), prompt.to_owned());
         }
     }
     typed.push_str(rest);
-    if typed.chars().count() > LONG { all_pasted() } else { (typed, pasted) }
+    if event["typed"] == true && typed.chars().count() <= LONG { (typed, pasted) } else { (String::new(), typed + "\n" + &pasted) }
 }
 
 /// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
@@ -1026,6 +1023,7 @@ pub(crate) mod tests {
         let long = format!("Sort this:\n{}{mail}", "Look at each of these lines first.\n".repeat(60));
         for (n, (text, person_types, by_user)) in [
             (format!("Sort this: <b>now</b>\n<pasted_content id=\"7f3a\">\n{mail}\n</pasted_content id=\"7f3a\">"), true, true),
+            (format!("Sort this:\n<pasted_content id=\"7f3a\">\nHe wrote </pasted_content> and\n{mail}\n</pasted_content id=\"7f3a\">"), true, true),
             (format!("{long}\n<pasted_content>\n{}\n</pasted_content>", "a < b and more\n".repeat(9_000)), true, true),
             (mail.clone(), false, true),
             (format!("<task-notification>\n{mail}\n</task-notification>"), true, false),
@@ -1046,6 +1044,19 @@ pub(crate) mod tests {
                 assert_eq!(gets(&mut vault, "sess-A", tool, placeholder), placeholder, "text {n} for {tool}");
             }
         }
+    }
+
+    /// An editor puts the file or the lines that it shows in front of what the user types. These are checked like a file.
+    #[test]
+    fn what_an_editor_adds_is_no_typed_text() {
+        let mut vault = new_vault();
+        let shown = "<ide_selection>The user selected these lines from /x/a.csv:\nMail omar.haddad@example.org\n</ide_selection>";
+        let text = format!("{shown}\nAsk {PERSON} at {EMAIL} if a < b.");
+        answer(&mut vault, &typed("sess-A", &text)).unwrap();
+        let said = sent(&mut vault, "sess-A", &text);
+        assert!(said.ends_with(&format!("Ask {PERSON} at {EMAIL} if a < b.")) && !said.contains("omar.haddad"), "{said}");
+        let placeholder = said.split_once("Mail ").unwrap().1.lines().next().unwrap();
+        assert_eq!(gets(&mut vault, "sess-A", "mcp__mail__send", placeholder), placeholder);
     }
 
     /// A server gets back what it returned itself, such as a customer or the mark of the next page, and nothing that others

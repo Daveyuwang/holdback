@@ -67,7 +67,7 @@ The second check takes Claude Code 2.1.328 or later. [Where it is not possible](
 What you type is sent as you typed it. You decide what to tell the model, and it can then look up the person you ask about or write to the address you name. holdback still replaces keys, passwords, the numbers of cards, bank accounts and identity documents, and everything on your [replace list](correct.md#keep-or-replace-a-value).
 
 - **It stays readable** in everything that this session reads later, so that a file matches your words. If the agent met the value in a file or a result first, it keeps the placeholder in your words too.
-- **A paste is checked like a file.** The desktop app marks what you paste, and a terminal marks a paste of more than three lines or 800 characters. A shorter one in a terminal counts as typed. If a message has more than 2,000 characters without such a mark, all of it is checked.
+- **A paste is checked like a file.** The desktop app marks what you paste, and a terminal marks a paste of more than three lines or 800 characters. A shorter one in a terminal counts as typed. If a message has more than 2,000 characters without such a mark, all of it is checked. What an editor adds to your message, such as the lines that you selected, is checked too.
 - **The prompt of a program** is checked as a whole, also that of `claude -p`, because it can hold a file.
 
 ## What hook mode does not cover
