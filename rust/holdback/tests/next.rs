@@ -16,6 +16,8 @@ fn plugin() -> PathBuf {
 struct Client {
     dir: PathBuf,
     transcript: PathBuf,
+    /// More of its environment.
+    settings: Vec<(&'static str, String)>,
 }
 
 impl Client {
@@ -28,7 +30,7 @@ impl Client {
         let folder: String = dir.join("work/acme").display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let transcript = dir.join(".claude/projects").join(folder).join("11111111-2222-3333-4444-555555555555.jsonl");
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        let client = Self { dir, transcript };
+        let client = Self { dir, transcript, settings: vec![] };
         client.install(HOLDBACK);
         client.record("Fixed. All tests pass.");
         client
@@ -87,6 +89,7 @@ impl Client {
         let mut c = Command::new(program);
         c.env_clear().env("HOME", &self.dir).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.dir.join("bin").display()));
         c.env("CLAUDE_PLUGIN_ROOT", plugin()).env("HOLDBACK_NO_BROWSER", "1").current_dir(self.dir.join("work/acme"));
+        c.envs(self.settings.iter().cloned());
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c
     }
@@ -257,6 +260,43 @@ fn a_working_agent_hears_after_its_next_step() {
     let (opening, own) = told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().split_once("\n\n").unwrap();
     assert!(own == "Mind the clock" && hello.contains(&format!("\"{opening}\"")), "{told}");
     assert!(step().stdout.is_empty(), "once only");
+}
+
+/// What the user writes on the page counts as typed in the session, for a working agent and for an idle one. So hook mode sends
+/// it as it is, and still replaces what nobody typed.
+#[test]
+fn words_sent_on_the_page_count_as_typed() {
+    let mut c = Client::new("typed");
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port().to_string();
+    let model = std::env::var("HOLDBACK_STUDENT_DIR").unwrap_or_else(|_| format!("{}/.cache/holdback/holdback-student", std::env::var("HOME").unwrap()));
+    c.settings = vec![("HOLDBACK_HOOKS", "1".into()), ("HOLDBACK_PORT", port.clone()), ("CLAUDE_CODE_ENTRYPOINT", "claude-desktop".into()), ("HOLDBACK_STUDENT_DIR", model)];
+    let mut serve = c.command(HOLDBACK);
+    serve.args(["serve", "--port", &port]).stdout(Stdio::null()).stderr(Stdio::null());
+    let proxy = Bench { child: serve.spawn().unwrap(), base: String::new(), token: String::new() };
+    within("the proxy", Duration::from_secs(20), || std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok());
+    // What becomes of a request with this text: null when it goes as it is.
+    let sent = |text: &str| {
+        let mut hook = c.command(HOLDBACK);
+        hook.arg("hook");
+        let out = c.start(hook, &c.event("Request", json!({"body": {"messages": [{"role": "user", "content": text}]}}))).wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["body"].clone()
+    };
+    c.introduction("SessionStart");
+    let bench = Bench::open(&c);
+    let say = |words: &str| bench.act(json!({"do": "send", "session": c.transcript, "text": words, "items": []}));
+
+    say("Mail omar.haddad@example.org");
+    let told: Value = serde_json::from_slice(&c.hear("PostToolUse", json!({"tool_name": "Bash"})).remove(0).stdout).unwrap();
+    assert_eq!(sent(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap()), Value::Null);
+
+    let wait = c.hooks("Stop", json!({"last_assistant_message": "Sent."})).pop().unwrap();
+    within("the hook that waits", Duration::from_secs(5), || bench.session(&c)["reach"] == "send");
+    say("Now mail lena.fischer@example.org");
+    assert_eq!(sent(&text(&wait.wait_with_output().unwrap().stderr)), Value::Null);
+
+    let other = sent("Mail tomas.novak@example.org");
+    assert!(other["messages"][0]["content"].as_str().is_some_and(|said| said.starts_with("Mail [PRIVATE_EMAIL_")), "{other}");
+    drop(proxy);
 }
 
 /// The client calls no `Stop` hook for an agent that the user stopped, and yet the user wants to go on talking to it.

@@ -485,6 +485,11 @@ async fn hook(port: u16) -> Result<()> {
         event["client"] = json!(client);
         raw = event.to_string();
     }
+    if event["hook_event_name"] == "UserPromptSubmit" {
+        // Where a person types. With `claude -p` and in programs that use Claude Code the prompt can hold a whole file.
+        event["typed"] = json!(std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|entry| matches!(&*entry, "cli" | "claude-desktop" | "claude-vscode")));
+        raw = event.to_string();
+    }
     let deadline = hook_deadline(event["hook_event_name"].as_str().unwrap_or(""));
     println!("{}", hook_answer(port, &raw, &event, deadline).await);
     Ok(())

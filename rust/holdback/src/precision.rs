@@ -495,6 +495,26 @@ impl<'a> Prose<'a> {
     }
 }
 
+/// Words in front of the number of an account, a card or a person.
+static OFFICIAL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(?:card|bank|iban|routing|ssn|social security|passport|cvv|cvc|pin)\b|银行|信用卡|卡号|身份证|护照|社保"));
+/// A US social security number, and a Chinese identity number with the date of birth in it.
+static IDENTITY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:\d{3}-\d{2}-\d{4}|\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])$"));
+
+/// Whether hook mode replaces a value even where the user typed it: a key, a password, or the number of a card, a bank account or a
+/// person. Everything else that the user types is sent as they typed it.
+pub fn guarded(text: &str, sp: &Span) -> bool {
+    let value = &text[sp.start..sp.end];
+    let card = || {
+        let digits: Vec<u32> = value.chars().filter(|c| !matches!(c, ' ' | '-')).map_while(|c| c.to_digit(10)).collect();
+        let sum: u32 = digits.iter().rev().enumerate().map(|(i, d)| if i % 2 == 0 { *d } else { d * 2 / 10 + d * 2 % 10 }).sum();
+        (13..=19).contains(&digits.len()) && (2..=6).contains(&digits[0]) && sum.is_multiple_of(10)
+    };
+    let named = || OFFICIAL.is_match(chars_before(text, sp.start, 40).rsplit('\n').next().unwrap_or_default()).unwrap_or(false);
+    sp.label == "secret" || card() || [&*IBAN, &*IDENTITY].iter().any(|shape| shape.is_match(value).unwrap_or(false)) || sp.label == "account_number" && named()
+}
+
 /// High-confidence structural secrets (known key prefixes, private keys, JWTs, URL credentials, secret assignments).
 /// Used where NER cannot rewrite text in place, such as guarding user prompts in hook mode.
 pub fn high_confidence_secrets(text: &str) -> Vec<Span> {
@@ -1048,6 +1068,33 @@ mod tests {
 
     /// Every pattern that has been compiled.
     pub static PATTERNS: parking_lot::Mutex<std::collections::BTreeSet<String>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+    /// Hook mode replaces these also where the user typed them, and leaves the user's other numbers and names.
+    #[test]
+    fn keys_and_official_numbers_are_guarded() {
+        let guarded = |before: &str, value: &str, label: &str| super::guarded(&format!("{before}{value}"), &Span { start: before.len(), end: before.len() + value.len(), label: label.into() });
+        for (before, value, label) in [
+            ("", "w7Kq9vTz", "secret"),
+            ("Pay with ", "4111 1111 1111 1111", "account_number"),
+            ("Pay with ", "4111-1111-1111-1111", "private_phone"),
+            ("Send it to ", "DE89 3704 0044 0532 0130 00", "account_number"),
+            ("I am ", "123-45-6789", "account_number"),
+            ("我是 ", "11010519491231002X", "account_number"),
+            ("My bank account is ", "12345678", "account_number"),
+            ("我的护照是", "E12345678", "account_number"),
+        ] {
+            assert!(guarded(before, value, label), "{before}{value}");
+        }
+        for (before, value, label) in [
+            ("Order ", "4111 1111 1111 1112", "account_number"),
+            ("My bank says no.\nLook up ticket ", "12345678", "account_number"),
+            ("Since ", "1712345678901", "account_number"),
+            ("Ask ", "Maya Okafor", "private_person"),
+            ("Call ", "+49 30 901820", "private_phone"),
+        ] {
+            assert!(!guarded(before, value, label), "{before}{value}");
+        }
+    }
 
     /// The search by places finds what a try at every character finds, group by group. The library calls it an experiment, and
     /// what it skipped would leave the computer.

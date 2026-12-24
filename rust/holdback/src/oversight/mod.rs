@@ -24,7 +24,9 @@ pub mod writes;
 mod contrib;
 
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// The repository to audit: an explicit `--repo`, else the directory the session ran in while it still
 /// exists, else `fallback`.
@@ -72,11 +74,17 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
             "--hook" | "--wait" => {
                 let event: serde_json::Value = serde_json::from_reader(std::io::stdin()).context("standard input is not a hook event")?;
                 if a == "--wait" {
-                    std::process::exit(mail::wait(&crate::state_dir(), &event));
+                    let Some(words) = mail::wait(&crate::state_dir(), &event) else { return Ok(()) };
+                    println!("{words}");
+                    typed_here(&event, &words);
+                    std::process::exit(mail::WAKE);
                 }
                 let hint = |session: &str, told: &str| desk::Desk::at(event["cwd"].as_str().map(PathBuf::from), None, None).hint(session, told);
                 if let Some(answer) = mail::answer(&crate::state_dir(), &event, &hint) {
                     println!("{answer}");
+                    if event["hook_event_name"] == "PostToolUse" && let Some(words) = answer["hookSpecificOutput"]["additionalContext"].as_str() {
+                        typed_here(&event, words);
+                    }
                 }
                 return Ok(());
             }
@@ -90,6 +98,18 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
         println!("{}", next["request"].as_str().filter(|r| !r.is_empty()).unwrap_or("Nothing is left open."));
     }
     Ok(())
+}
+
+/// Tells hook mode what the user typed in the workbench, as Claude Code tells it what they type in the session itself. `words`
+/// are those of `mail::from_user`, with the user's own after the first empty line.
+fn typed_here(event: &serde_json::Value, words: &str) {
+    let (Some((_, text)), true) = (words.split_once("\n\n"), std::env::var("HOLDBACK_HOOKS").is_ok_and(|on| on == "1")) else { return };
+    let said = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": event["session_id"], "prompt": text});
+    let hook = std::env::current_exe().and_then(|me| Command::new(me).arg("hook").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn());
+    if let Ok(mut hook) = hook {
+        let _ = hook.stdin.take().map(|mut to| to.write_all(said.to_string().as_bytes()));
+        let _ = hook.wait();
+    }
 }
 
 /// `holdback board`: opens the board of the newest session, or adds a number to it.

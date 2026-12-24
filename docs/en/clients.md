@@ -90,7 +90,7 @@ On Linux x86-64, build `cca7c19` passed nine proxy setups against a local server
 
 Hook mode passed its checks on Claude Code 2.1.311 with Haiku 5.5 and Sonnet 5.5, and with Sonnet also in the desktop app's mode: local files held the real values, and the resumed request held none of the planted ones. These checks call real models and are not part of every release.
 
-`bench/check_hook_tools.py` needs no model. A stand-in for the provider lets Claude Code call 18 tools. Made-up addresses lie in their results, in the prompt, `CLAUDE.md` and a skill, and in files that Claude Code attaches by itself, also after `/compact`. With 2.1.328 and with 2.1.355, the version of the desktop app on 2026-12-24, none of them reached the provider. With 2.1.311 none reached it from the results of tools, and the user was told about the rest.
+`bench/check_hook_tools.py` needs no model. A stand-in for the provider lets Claude Code call 18 tools. Made-up addresses lie in their results, in a paste, a piped text, `CLAUDE.md` and a skill, and in files that Claude Code attaches by itself, also after `/compact`. With 2.1.328 and with 2.1.355, the version of the desktop app on 2026-12-24, none of them reached the provider, and an address that the user typed did. An MCP server got the typed one, the pasted one and its own, and a placeholder for the one from a file. With 2.1.311 none reached it from the results of tools, and the user was told about the rest.
 
 ## Platforms
 

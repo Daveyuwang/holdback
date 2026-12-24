@@ -67,7 +67,7 @@ holdback
 
 The review reads files on your computer and sends nothing. There is no account and no telemetry. The privacy model comes from Hugging Face once, about 115 MB. A request that holdback cannot redact is not sent.
 
-Images and PDFs pass through unchanged. In the Claude desktop app holdback checks every request too, from Claude Code 2.1.328 on. With a Team or Enterprise account it can check there only what tools return, so your words and your instruction files reach the provider as they are. [All limits](https://daveyuwang.github.io/holdback/en/limits/)
+Images and PDFs pass through unchanged. In the Claude desktop app what you type is sent as you typed it, but for keys, passwords and the numbers of cards and bank accounts, and holdback checks the rest of every request from Claude Code 2.1.328 on. With a Team or Enterprise account it can check there only what tools return, so your instruction files reach the provider as they are too. [All limits](https://daveyuwang.github.io/holdback/en/limits/)
 
 ## Measured results
 

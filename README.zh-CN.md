@@ -67,7 +67,7 @@ holdback
 
 审查只读本机文件，不发送任何内容。没有账号，也没有遥测。隐私模型从 Hugging Face 下载一次，约 115 MB。无法脱敏的请求不会发出。
 
-图片和 PDF 会原样发出。在 Claude 桌面应用里，从 Claude Code 2.1.328 起，holdback 同样检查每个请求。用 Team 或 Enterprise 账号时，那里只能检查工具返回的内容，你说的话和你的指令文件会原样发给模型服务商。[全部局限](https://daveyuwang.github.io/holdback/zh/limits/)
+图片和 PDF 会原样发出。在 Claude 桌面应用里，你打的字原样发出，只有密钥、密码、银行卡号和银行账号会被替换；从 Claude Code 2.1.328 起，请求里的其他内容 holdback 都会检查。用 Team 或 Enterprise 账号时，那里只能检查工具返回的内容，你的指令文件也会原样发给模型服务商。[全部局限](https://daveyuwang.github.io/holdback/zh/limits/)
 
 ## 实测结果
 

@@ -17,7 +17,7 @@ holdback 会漏掉什么，哪些内容仍会离开电脑，审查又看不到�
 - 代理原样转发顶层的 `model`、`tool_choice`、`metadata`、`prompt_cache_key`、`reasoning`、`include`、`thinking`、`service_tier`、`stream_options`、`response_format`、`text` 和 `output_config`。Claude Code 会在 `metadata` 里放账号、设备和会话的 ID。工具参数以外的协议字段，如 `name`、各类 ID 和 `status`，也会原样传递。在工具定义中，代理会脱敏说明文字，保留其余 schema 和服务商工具设置。请求的 `user` 和停止序列也会脱敏。
 - 在 Claude 桌面应用里启动的会话走不了代理。桌面应用会把自己的 API 地址传给 Claude Code，settings 里的`ANTHROPIC_BASE_URL` 随即失效（在 Claude Code 2.1.325 上验证）。在桌面应用里请用[钩子模式](claude-code.md#钩子模式)，或者改从终端启动 Claude Code。
 
-钩子模式下[你的登录名](claude-code.md#钩子模式不覆盖什么)也会发出，在某些环境里还会[多得多](claude-code.md#holdback-看不到请求时)。
+钩子模式下[你打的字](claude-code.md#你打的字)和[你的登录名](claude-code.md#钩子模式不覆盖什么)也会发出，在某些环境里还会[多得多](claude-code.md#holdback-看不到请求时)。
 
 ## agent 能做到的
 

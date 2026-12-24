@@ -380,15 +380,15 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
-/// `holdback next --wait`: sits with an idle session until the user sends something. Prints it and returns `WAKE`.
+/// `holdback next --wait`: sits with an idle session until the user sends something. Returns the words for the agent.
 #[cfg(unix)]
-pub fn wait(state: &Path, event: &Value) -> i32 {
-    let Some(session) = session_of(event) else { return 0 };
+pub fn wait(state: &Path, event: &Value) -> Option<String> {
+    let session = session_of(event)?;
     let entry = std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default();
-    let Some((pid, _)) = client().filter(|(_, command)| stays_open(command, &entry)) else { return 0 };
+    let (pid, _) = client().filter(|(_, command)| stays_open(command, &entry))?;
     let mail = Mailbox::of(state, session);
     if event["hook_event_name"] == "PostToolUse" && (of_helper(event) || !mail.halted()) {
-        return 0;
+        return None;
     }
     let shell = parent();
     let mut asked = std::time::Instant::now();
@@ -403,18 +403,12 @@ pub fn wait(state: &Path, event: &Value) -> i32 {
         !alive(pid)
     };
     let mine = mail.sit();
-    match mail.hear(&mine, Duration::from_millis(200), &mut gone) {
-        Some(text) => {
-            println!("{}", from_user(&mail, &text));
-            WAKE
-        }
-        None => 0,
-    }
+    mail.hear(&mine, Duration::from_millis(200), &mut gone).map(|text| from_user(&mail, &text))
 }
 
 #[cfg(not(unix))]
-pub fn wait(_: &Path, _: &Value) -> i32 {
-    0
+pub fn wait(_: &Path, _: &Value) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

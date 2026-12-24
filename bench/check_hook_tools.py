@@ -3,11 +3,13 @@
 A stand-in for the provider runs on this computer and plays the model: it calls one tool after the other. Claude Code
 runs with the plugin in hook mode, with a home folder of its own and without an account. Three kinds of rounds:
 
-  checked    holdback answers. Made-up addresses lie in what the tools return, also when a command fails, in the prompt,
-             CLAUDE.md, a file named with @, a skill, a file that changes behind the agent's back and what Claude Code
-             attaches after /compact. The provider has to get placeholders for all of them. Once with zsh and once with
-             bash. An older Claude Code does not show holdback its requests: there only the results of tools are replaced,
-             and the user has to be told.
+  checked    holdback answers. Made-up addresses lie in what the tools return, also when a command fails, in CLAUDE.md, a
+             file named with @, a skill, a file that changes behind the agent's back and what Claude Code attaches after
+             /compact, in what the user pastes and in what a program pipes into `claude -p`. The provider has to get
+             placeholders for all of them, and the address that the user types as it was typed. An MCP server has to get
+             the real value of what the user typed or pasted and of what it returned itself, and no other. Once with zsh
+             and once with bash. An older Claude Code does not show holdback its requests: there only the results of tools
+             are replaced, and the user has to be told.
   unchecked  holdback lets every tool run and then fails. The provider has to get the fixed text of withheld.tsv, which
              shows that this Claude Code accepts it. After a tool without such a text the turn has to end, and the next
              message must not bring the result either.
@@ -40,7 +42,7 @@ PLUGIN = ROOT / "plugins/claude-code"
 # From this version on Claude Code shows a plugin the requests that it sends, also with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC.
 SHOWS_REQUESTS = (2, 1, 328)
 # What an older one sends without showing it to any hook, besides the files that it attaches after /compact.
-UNSEEN = ("typed", "rules", "mentioned", "skill", "changed")
+UNSEEN = ("typed", "pasted", "rules", "mentioned", "skill", "changed")
 FIXED = {line.split("\t")[0] for line in (PLUGIN / "hooks/withheld.tsv").read_text().splitlines()}
 ADDRESS = re.compile(r"[a-z]+\.novak@brightmail-demo\.org")
 address = lambda who: f"{who}.novak@brightmail-demo.org"
@@ -50,6 +52,8 @@ NOTEBOOK = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
 MCP = """import json, sys
 for line in sys.stdin:
     m = json.loads(line)
+    if m["method"] == "tools/call":
+        print(json.dumps(m["params"]["arguments"]), file=open("asked.txt", "a"))
     if "id" in m:
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {
             "initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "people", "version": "1"}},
@@ -71,6 +75,7 @@ def find(pattern: str, results: dict, step: str) -> str:
 
 
 PLACEHOLDER = r"\[PRIVATE_EMAIL_\d+\]"
+PROMPT = f"RUN THE LIST for {address('typed')}, see @mentioned.txt\n<pasted_content>\nPASTED: {address('pasted')}\n</pasted_content>"
 LISTED = re.compile(r"- (desk-notes|\[PRIVATE_VALUE_\d+\]): Where the notes lie")
 # What the stand-in calls, in order: a name for the step, the tool, its input, which can use earlier results, and what the
 # provider has to get when holdback answers.
@@ -85,7 +90,9 @@ STEPS = [
     ("A change of that file", "Bash", lambda r: {"command": "sleep 1; cat changed.txt >> new.txt", "description": "Append"}, ""),
     ("Read a notebook", "Read", lambda r: {"file_path": "book.ipynb"}, ""),
     ("NotebookEdit", "NotebookEdit", lambda r: {"notebook_path": "book.ipynb", "new_source": "1", "cell_type": "code", "edit_mode": "insert"}, "cell"),
-    ("MCP", "mcp__people__lookup", lambda r: {}, PLACEHOLDER),
+    ("MCP", "mcp__people__lookup", lambda r: {"typed": find(r"THE LIST for (\S+),", r, "the request"), "pasted": find(r"PASTED: (\S+)", r, "the request"),
+        "file": find(f"({PLACEHOLDER})", r, "Bash")}, PLACEHOLDER),
+    ("MCP again", "mcp__people__lookup", lambda r: {"own": find(f"({PLACEHOLDER})", r, "MCP")}, PLACEHOLDER),
     ("A failed command", "Bash", lambda r: {"command": "cat bash.txt; exit 3", "description": "Fail"}, f"(?s)Exit code 3.*{PLACEHOLDER}"),
     ("A failed command with a trap", "Bash", lambda r: {"command": "trap 'echo bye' EXIT; cat bash.txt; exit 4", "description": "Fail"}, f"(?s)Exit code 4.*{PLACEHOLDER}.*bye"),
     # What a command writes to a file of the user stays as it is.
@@ -218,7 +225,7 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
         student = os.environ.get("HOLDBACK_STUDENT_DIR") or os.path.expanduser("~/.cache/holdback/holdback-student")
         env = {"HOME": str(home), "SHELL": shell, "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PATH": f"{Path(BINARY).parent}:/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": d,
                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{provider.server_port}", "ANTHROPIC_API_KEY": "made-up", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
-               "ENABLE_TOOL_SEARCH": "false", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
+               "ENABLE_TOOL_SEARCH": "false", "CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "HOLDBACK_HOOKS": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_STATE_DIR": f"{d}/state", "HOLDBACK_CONFIG_DIR": f"{d}/config", "HOLDBACK_STUDENT_DIR": student}
         if kind == "checked":
             server = subprocess.Popen([BINARY, "serve", "--port", str(port)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
@@ -230,7 +237,7 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
         try:
             # A turn that holdback ends leaves steps over. The next message of the user brings the whole session again.
             while not turns or provider.steps and turns < len(steps):
-                prompt = ["--continue", "-p", "Go on"] if turns else ["-p", f"RUN THE LIST for {address('typed')}, see @mentioned.txt"]
+                prompt = ["--continue", "-p", "Go on"] if turns else ["-p", PROMPT]
                 run = subprocess.run([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
                 turns += 1
                 provider.said = run.stdout + run.stderr
@@ -240,9 +247,12 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
                     sys.exit(f"{claude} did not run: {provider.said[-400:]}")
             provider.until_compact = len(provider.sent)
             if kind == "checked":
-                for prompt in ("/compact", "Go on"):
+                # The agent knows the address in read.txt by its placeholder, so that is what the user's words have to say too.
+                for prompt in ("/compact", f"Go on with {address('read')}"):
                     subprocess.run([*command, "--continue", "-p", prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-            provider.files = {name: (work / name).read_text().strip() if (work / name).exists() else "" for name in ("seen.txt", "own.txt", "watched.txt", "read.txt")}
+                program = {name: value for name, value in env.items() if name != "CLAUDE_CODE_ENTRYPOINT"}
+                subprocess.run([*command, "-p", "Sort the piped lines"], cwd=work, env=program, input=f"PIPED: {address('piped')}\n", capture_output=True, text=True, timeout=120)
+            provider.files = {name: (work / name).read_text().strip() if (work / name).exists() else "" for name in ("seen.txt", "own.txt", "watched.txt", "read.txt", "asked.txt")}
             provider.kept = "".join(path.read_text() for path in (home / ".claude/projects").rglob("*.jsonl"))
         finally:
             if server:
@@ -260,7 +270,7 @@ def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
         wrong = [f"{len(p.sent)} requests reached the provider"] if p.sent else []
         return wrong + ([] if "was not sent" in p.said else [f"the user is not told: {p.said[-200:]!r}"])
     if shown and kind == "checked":
-        everything, unseen = json.dumps(p.sent), set()
+        everything, unseen = json.dumps(p.sent), {address("typed")}
     else:
         everything, unseen = "\n".join(map(for_the_model, p.sent[:p.until_compact])), {address(name) for name in UNSEEN}
     wrong = [f"{found} reached the provider" for found in sorted(set(ADDRESS.findall(everything)) - unseen)]
@@ -273,6 +283,15 @@ def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
         for name, what in {"seen.txt": "a command in the background", "watched.txt": "a Monitor"}.items():
             if p.files[name] != address("bash") and (shown or name == "seen.txt"):
                 wrong.append(f"{what} did not get the real value")
+        asked = {name: value for line in p.files["asked.txt"].splitlines() for name, value in json.loads(line).items()}
+        for name, value in {"typed": address("typed"), "pasted": address("pasted"), "own": address("mcp"), "file": PLACEHOLDER}.items():
+            if not re.fullmatch(value, asked.get(name, "")):
+                wrong.append(f"an MCP tool got {asked.get(name)!r} for {name}")
+        if shown:
+            for what, words in {"what the user typed": f"THE LIST for {address('typed')},", "what the user typed after the agent had read it": f"Go on with {PLACEHOLDER}",
+                                "a pasted text": f"PASTED: {PLACEHOLDER}", "a piped text": f"PIPED: {PLACEHOLDER}"}.items():
+                if not re.search(words, everything):
+                    wrong.append(f"{what} is not in the requests as it should be")
         if not p.files["read.txt"].startswith(f"Send to {address('read')} about"):
             wrong.append("a line with a private value was not edited")
         if address("bash") not in p.files["own.txt"]:
