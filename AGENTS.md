@@ -24,10 +24,12 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `rust/holdback/src/main.rs` | CLI: `serve`, `run claude\|codex\|opencode\|dsh`, `init`, `setup`, `service`, `doctor`, `status`, `review`, `keep`, `replace`, `prune`, `reset`, `next`, `board`, `demo`, `audit`, `watch`, `lock`, `steer`, `hook`, `spans <json>`. Without a command it opens the workbench |
 | `rust/holdback/src/oversight/` | Session review. `trace.rs` reads Claude Code, Codex and OpenCode transcripts, `checks.rs` recognizes the checks in a shell command, `outcome.rs` tells how each of them ended, `writes.rs` which files a command changes, `git.rs` and `coverage.rs` read the repository, `config.rs` reads `.holdback.toml` |
 | `oversight/open.rs`, `board.rs`, `picture.rs` | What is still open, the steps of a long task, and the rows that the page draws. The page, `next`, `audit --fail-on-issues` and the PR text share the list from `open.rs` |
-| `oversight/desk.rs`, `mail.rs`, `watch.rs`, `guard.rs` | The sessions of a repository, messages on their way to an agent, the workbench server, and the values and switches on the page about private data |
+| `oversight/desk.rs`, `mail.rs`, `watch.rs`, `guard.rs` | The sessions of a project, messages on their way to an agent, the workbench server, and the values and switches on the page about private data |
+| `oversight/live.rs`, `around.rs` | What Claude Code notes about the sessions that are open, and all projects of this computer in a few words: who works, who waits for the user, how much is open |
 | `oversight/scribe.rs`, `example.rs` | Writes transcripts for tests and for the made-up project of `holdback demo` |
 | `oversight/ledger.rs`, `steer.rs` | The finding codes `A0` to `A7` of `holdback audit`, and locks |
 | `rust/holdback/tests/next.rs` | The built program and the plugin's scripts with a pretend client |
+| `rust/holdback/src/odd.rs` | Test-only: texts with characters of several bytes. `any_text_comes_back_as_it_was` and `any_session_can_be_drawn` send thousands of them through the rules, the vault and the page |
 | `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `src/motion.ts` and `styles.css` show what just changed, within 0.3 s. `src/logo.tsx` draws the logo; `docs/logo.svg` and `docs/logo-dark.svg` are the same shapes. `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
@@ -81,11 +83,13 @@ locally before a normal push.
 - **Hook mode fails closed before a tool runs.** If `holdback hook` cannot answer, the tool call is denied.
   Claude Code drops a replacement output that does not fit the tool's own format and sends the original, so
   withholding after the fact is not reliable.
-- **The workbench speaks only for the user.** It sends the text in the box when the user presses, and only to a session
-  of this repository. It never accepts a suggestion, approves a permission or answers a question by itself. When a
+- **The workbench speaks only for the user.** It sends the text in the box when the user presses, and only to the session
+  on the page. It never accepts a suggestion, approves a permission or answers a question by itself. When a
   message does not arrive, the page says so.
 - **One list of what is open.** All judgement is in Rust, and the page only draws. What holdback cannot tell, it shows as
   unknown or asks about.
+- **A bug stays where it is.** It stops one request or one session, never the others. The log names the place in the
+  source and never the text at hand, so no panic message goes to a log or an answer.
 - **Stable placeholders.** A value keeps its placeholder for the life of the process, so resent history is
   byte-identical and prompt caching keeps working.
 - **Thinking blocks pass through untouched.** Providers sign them.

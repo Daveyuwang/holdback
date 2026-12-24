@@ -68,7 +68,10 @@ export type Session = Picture & {
   running: boolean;
   /** The session's own agent is at work, and can be told to stop. */
   stops: boolean;
-  asking: boolean;
+  /** Since when it waits for the user's answer. */
+  asking: number | null;
+  /** What it asks about: a command, a file or a question. */
+  wants: string | null;
   busy: string | null;
   reach: "send" | "copy";
   /** Part of the record could not be read. */
@@ -92,9 +95,16 @@ export type Session = Picture & {
 /** One block of the board, opened. */
 export type Part = Picture & { title: string; from: number; to: number };
 
-export type Listed = { id: string; who: string; title: string; at: number; running: boolean; long: boolean; asking: boolean; open: number; mini: [state: string, width: number][] };
+/** `tree` is the worktree, when it is not the main one. */
+export type Listed = { id: string; who: string; title: string; tree: string | null; at: number; running: boolean; long: boolean; asking: number | null; open: number; mini: [state: string, width: number][] };
 /** `example` marks the made-up project. `guarded` tells whether holdback covers any client, `null` when there is none. */
 export type List = { repo: string; name: string; version: string; example: boolean; guarded: boolean | null; sessions: Listed[] };
+
+/** Another project of this computer. `open` is `null` until its sessions are judged. */
+export type Project = { repo: string; name: string; open: number | null; asks: number; running: number };
+/** A session that calls for the user: it asks something, or it stopped a moment ago. */
+export type Call = { id: string; repo: string; name: string; title: string; kind: "asks" | "done"; at: number; wants: string | null; open: number | null; first: Both | null };
+export type Around = { projects: Project[]; calls: Call[] };
 
 /** One value that stayed here, without the value. `size` is its length, `null` when it is not known any more. */
 export type Held = { id: string; kind: "secret" | "contact" | "names"; from: string; size: number | null; through: boolean; listed: boolean };

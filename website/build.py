@@ -32,7 +32,7 @@ VERSION = re.search(r'^version = "(.+)"$', (ROOT / "rust/holdback/Cargo.toml").r
 # The order of the pages. A page that is not in docs/en and docs/zh names its file for each language.
 GROUPS = [
     ("Get started", "开始使用", ["home", "quickstart", "install"]),
-    ("Review a session", "审查会话", ["review", "send", "long-tasks", "project"]),
+    ("Review a session", "审查会话", ["review", "send", "several-agents", "long-tasks", "project"]),
     ("Private data", "隐私数据", ["privacy", "correct", "limits"]),
     ("Clients", "客户端", ["claude-code", "clients"]),
     ("Reference", "参考", ["commands", "configuration", "proxy", "troubleshooting", "stability"]),
@@ -247,7 +247,7 @@ def demo():
     shutil.copytree(kept, OUT / "demo")
     page = (kept / "index.html").read_text()
     assert page.count("<head>") == 1
-    # There is no other project here that the visitor could go back to.
+    # There is no project of the visitor's own that the page could go back to.
     first = f"<head>\n<script>\n{(HERE / 'demo.js').read_text()}</script>\n<style>.rail .chip {{ display: none }}</style>"
     put(OUT / "demo/index.html", page.replace("<head>", first))
     return True

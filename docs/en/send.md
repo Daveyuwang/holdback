@@ -23,7 +23,7 @@ A `claude -p` run can take a message while it works. It ends when it is done, so
 
 - **Only when you press.** holdback does not send, accept a suggestion, approve a permission or answer the agent's questions on its own.
 - **Only what you see.** Before your words, Claude reads one more line: "The user sent this message from the holdback workbench, code", with a code that the plugin gave it when the session began. This is how the agent tells your message from other text.
-- **Only here.** The page reaches the sessions of this repository. It refuses to send text with a key or password in it.
+- **Only to this session.** Your words go to the session on the page and to no other. holdback refuses to send text with a key or password in it.
 - **If it does not arrive,** the page says so, copies the text and leaves it in the box.
 
 ## Connect Claude Code

@@ -21,8 +21,10 @@ export const Sign = ({ open }: { open: boolean }) => (
   </svg>
 );
 
-/** The `h` for the tab of the browser. */
-export const icon = (open: boolean) =>
-  `data:image/svg+xml,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-17 0 150 150"><style>path{fill:#101216}@media(prefers-color-scheme:dark){path{fill:#f3f5f7}}.o{fill:#ffdf3a}</style><path d="${h(116)}"/>${open ? '<path class="o" d="M27 77h39a23 23 0 0 1 23 23v50H27z"/>' : ""}</svg>`,
-  )}`;
+/** The `h` for the tab of the browser. When something calls the user, it stands on yellow. */
+export const icon = (open: boolean, calls: boolean) => {
+  const night = calls ? "" : "@media(prefers-color-scheme:dark){path{fill:#f3f5f7}}";
+  const door = open && !calls ? '<path class="o" d="M27 77h39a23 23 0 0 1 23 23v50H27z"/>' : "";
+  const drawn = `<style>path{fill:#101216}${night}.o{fill:#ffdf3a}</style>${calls ? '<rect class="o" x="-62" y="-45" width="240" height="240" rx="56"/>' : ""}<path d="${h(116)}"/>${door}`;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${calls ? "-62 -45 240 240" : "-17 0 150 150"}">${drawn}</svg>`)}`;
+};

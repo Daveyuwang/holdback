@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Icon } from "./icons";
+import { useLeave } from "./motion";
 import type { Item, Session } from "./types";
 import { L } from "./words";
 
@@ -23,6 +24,14 @@ function Marked({ text, names }: { text: string; names: string[] }) {
     </>
   );
 }
+
+/** What the agent wants to do or to know. Its client takes the answer. */
+const Asked = ({ s }: { s: Session }) => (
+  <p ref={useLeave<HTMLParagraphElement>()} className="wants">
+    {s.wants && <b>{s.wants}</b>}
+    <span>{L(`Answer it in ${s.who}`, `在 ${s.who} 里回答`)}</span>
+  </p>
+);
 
 /** The line that goes back to the session. What stands in it is exactly what is sent. Dark text is ready to go: a request
  * for everything yellow, or what the user wrote. Grey text is the agent's own suggestion, and only Tab takes it. */
@@ -74,6 +83,7 @@ export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; 
         go();
       }}
     >
+      {s.asking && <Asked s={s} />}
       {picks.length > 0 && (
         <div className="picks">
           {picks.map((n) => (
@@ -106,7 +116,7 @@ export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; 
             value={text}
             aria-label={L("Next step", "下一步")}
             aria-describedby={ghost ? hint : undefined}
-            placeholder={ghost ? "" : s.asking ? L("It is waiting for your answer there", "它在等你回去回答") : going(s) ? L("Add a word", "插一句") : L("Next step", "下一步")}
+            placeholder={ghost ? "" : going(s) ? L("Add a word", "插一句") : L("Next step", "下一步")}
             onChange={(e) => write(e.target.value)}
             onKeyDown={keys}
           />

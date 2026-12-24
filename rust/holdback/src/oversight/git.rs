@@ -1,13 +1,14 @@
 //! Git ground-truth path verification, file hashing, and symbol-level semantic clustering.
 use aws_lc_rs::digest;
 use fancy_regex::Regex;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// A repository. Starting git costs more than anything else that the workbench does, so what git said is kept for as
@@ -84,7 +85,7 @@ impl Repos {
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         // It is the same as before while the nearest `.git` above the folder is.
         let mark = dir.ancestors().map(|d| d.join(".git")).find(|g| g.exists());
-        let mut known = self.0.lock().expect("lock");
+        let mut known = self.0.lock();
         if let Some((m, repo)) = known.get(&dir)
             && *m == mark
         {
@@ -121,6 +122,27 @@ impl RepoContext {
         Self { canon_root: root.canonicalize().ok(), root, git_dir, ..Self::default() }
     }
 
+    /// The folders of all worktrees of this repository, the main one first, as git's own files name them.
+    pub fn worktrees(&self) -> Vec<PathBuf> {
+        let Some(dir) = &self.git_dir else { return vec![self.root.clone()] };
+        let shared = std::fs::read_to_string(dir.join("commondir")).ok().and_then(|to| dir.join(to.trim()).canonicalize().ok());
+        let shared = shared.unwrap_or_else(|| dir.clone());
+        let main = shared.parent().filter(|_| shared.file_name().is_some_and(|n| n == ".git")).map(Path::to_path_buf);
+        let notes = std::fs::read_dir(shared.join("worktrees")).into_iter().flatten().flatten().map(|e| e.path());
+        let others = notes.filter_map(|note| {
+            // It names the `.git` in the worktree.
+            let git = note.join(std::fs::read_to_string(note.join("gitdir")).ok()?.trim());
+            git.parent()?.canonicalize().ok()
+        });
+        let mut all: Vec<PathBuf> = others.collect();
+        all.sort();
+        all.splice(0..0, main);
+        if !all.contains(&self.root) {
+            all.insert(0, self.root.clone());
+        }
+        all
+    }
+
     /// One that holds `tracked`, for tests of what does not ask git.
     #[cfg(test)]
     pub fn made_up(root: &Path, git_dir: Option<PathBuf>, tracked: &[&str]) -> Self {
@@ -132,7 +154,7 @@ impl RepoContext {
     /// The files in the index.
     pub fn tracked(&self) -> Arc<HashSet<String>> {
         let now = self.git_dir.as_ref().and_then(|d| stamp(&d.join("index"))).unwrap_or_default();
-        let mut said = self.said.lock().expect("lock");
+        let mut said = self.said.lock();
         if let Some((_, files)) = said.tracked.as_ref().filter(|(then, _)| *then == now) {
             return files.clone();
         }
@@ -144,7 +166,7 @@ impl RepoContext {
 
     /// The files that differ from the last commit, and those that git does not know.
     pub fn dirty(&self) -> Arc<HashSet<String>> {
-        let mut said = self.said.lock().expect("lock");
+        let mut said = self.said.lock();
         if let Some((_, files)) = said.dirty.as_ref().filter(|(at, _)| at.elapsed() < DIRTY) {
             return files.clone();
         }
@@ -165,11 +187,11 @@ impl RepoContext {
     /// The answer to a question that was asked before, or a new one. `rests` is the question and all it rests on.
     fn once(&self, rests: impl Hash, ask: impl FnOnce() -> Option<Answer>) -> Option<Answer> {
         let key = hash(rests);
-        if let Some(a) = self.said.lock().expect("lock").rest.get(&key) {
+        if let Some(a) = self.said.lock().rest.get(&key) {
             return Some(a.clone());
         }
         let answer = ask()?;
-        let mut said = self.said.lock().expect("lock");
+        let mut said = self.said.lock();
         if said.rest.len() >= ANSWERS {
             said.rest.clear();
         }
@@ -180,7 +202,7 @@ impl RepoContext {
     /// Where an absolute path leads when links are followed, such as from /var to /private/var. A file that is gone is
     /// found by its folder.
     fn leads_to(&self, path: &str) -> Option<String> {
-        let mut leads = self.leads.lock().expect("lock");
+        let mut leads = self.leads.lock();
         if leads.0.is_none_or(|at| at.elapsed() > LEADS) {
             *leads = (Some(Instant::now()), HashMap::new());
         }
@@ -337,7 +359,7 @@ impl RepoContext {
     /// All sessions ask about the same commits, so git is asked once and the others wait for that.
     fn line(&self) -> Arc<Vec<(u64, String)>> {
         let head = self.head();
-        let mut line = self.line.lock().expect("lock");
+        let mut line = self.line.lock();
         if line.0 != head {
             let said = git_out(&self.root, &["rev-list", "--timestamp", "-n", &LINE.to_string(), "HEAD"]).unwrap_or_default();
             let commits = said.lines().filter_map(|l| l.split_once(' ').and_then(|(at, c)| Some((at.parse().ok()?, c.to_string())))).collect();

@@ -6,6 +6,7 @@ use crate::oversight::config::OversightConfig;
 use crate::oversight::coverage::{self, FileCoverage};
 use crate::oversight::git::{RepoContext, Row, boundary_kind};
 use crate::oversight::ledger::boundary_mentioned;
+use crate::oversight::live::Live;
 use crate::oversight::open::{self, Item, Lane, Later, Log, Outcome, Sent, Standing, State, Text, Tree, What};
 use crate::oversight::steer;
 use crate::oversight::trace::{EditEvent, Marks, SessionTrace, Subagent};
@@ -23,27 +24,57 @@ const DENSE: usize = 40;
 const MOST_LINES: usize = 60;
 const LONGEST_LINE: usize = 400;
 
+/// After this many seconds without a sign of life, an agent is gone.
+pub const SILENT: u64 = 45 * 60;
+
 /// A record that stops in the middle of the work may also be from an agent that is gone, so that counts only for a while
 /// after the last sign of life.
 fn lives(waiting: bool, last: u64, now: u64) -> bool {
-    now.saturating_sub(last) < if waiting { 45 * 60 } else { 6 * 60 }
+    now.saturating_sub(last) < if waiting { SILENT } else { 6 * 60 }
 }
 
 pub fn is_at_work(a: &Subagent, now: u64) -> bool {
     a.unfinished && lives(a.waiting, a.ended, now)
 }
 
-/// Whether the session's own agent is at work, and how many of its subagents are. While the user is asked something,
-/// the session waits for the answer.
-pub fn at_work(marks: &Marks, touched: u64, now: u64, sent: &[Sent]) -> (bool, usize) {
-    if marks.asking {
-        return (false, 0);
+/// What the agents of a session do now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Hash)]
+pub struct Doing {
+    /// The session's own agent is at work.
+    pub own: bool,
+    /// How many of its subagents are.
+    pub helpers: usize,
+    /// It waits for an answer of the user since then.
+    pub asks: Option<u64>,
+}
+
+impl Doing {
+    pub fn running(&self) -> bool {
+        self.own || self.helpers > 0
     }
+}
+
+/// `live` is the client's own word, where it gives one. Otherwise a record that stops in the middle of the work speaks.
+pub fn at_work(marks: &Marks, live: Option<Live>, touched: u64, now: u64, sent: &[Sent]) -> Doing {
     let ended = marks.ended.unwrap_or(0);
+    let asks = match live {
+        Some(Live::Asks(since)) => Some(since),
+        Some(_) => None,
+        None => (marks.asking && lives(true, touched, now)).then_some(ended),
+    };
+    if asks.is_some() {
+        return Doing { asks, ..Doing::default() };
+    }
     // A message was taken, and the record does not show it yet.
     let woken = sent.iter().rev().find(|s| s.woke).is_some_and(|s| s.taken.is_some_and(|t| now.saturating_sub(t) < 45 && t + 1 >= ended && marks.wakes.last().and_then(|w| w.1).is_none_or(|w| w < t)));
-    let own = woken || (marks.unfinished && lives(marks.waiting, touched, now));
-    (own, marks.agents.iter().filter(|a| is_at_work(a, now)).count())
+    let helpers = marks.agents.iter().filter(|a| is_at_work(a, now)).count();
+    let own = match live {
+        // An agent that has said its last word is busy for as long as its subagents are.
+        Some(Live::Busy) => marks.unfinished || helpers == 0,
+        Some(_) => false,
+        None => marks.unfinished && lives(marks.waiting, touched, now),
+    };
+    Doing { own: own || woken, helpers, asks: None }
 }
 
 pub struct View {
@@ -53,9 +84,9 @@ pub struct View {
     pub items: Vec<Item>,
     pub standing: Vec<Standing>,
     pub sent: Vec<Sent>,
-    /// The session's own agent or a subagent is at work, and whether it is its own.
+    pub doing: Doing,
+    /// The session's own agent or a subagent is at work.
     pub running: bool,
-    pub own: bool,
     /// The subagents that are at work, by their place in the record.
     helping: Vec<bool>,
     pub long: bool,
@@ -142,9 +173,10 @@ impl Scale {
 
 impl View {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, report: Option<&Path>, later: &Later, sent: Vec<Sent>, touched: u64, now: u64) -> Self {
-        let (own, helpers) = at_work(&trace.marks, touched, now, &sent);
-        let running = own || helpers > 0;
+    pub fn new(trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, report: Option<&Path>, later: &Later, sent: Vec<Sent>, doing: Doing, now: u64) -> Self {
+        #[cfg(test)]
+        trace.turns.iter().flat_map(|t| &t.assistant_texts).for_each(|text| crate::odd::trap("the picture", text));
+        let running = doing.running();
         let helping = trace.marks.agents.iter().map(|a| is_at_work(a, now)).collect();
         let log = Log::new(&trace, repo, running, &sent);
         let (tree, measured) = tree(&trace, &log, repo, cfg, report, later);
@@ -166,7 +198,7 @@ impl View {
             boundary_kind(rel).map(|kind| (rel.clone(), boundary_mentioned(kind, rel, &words, &added)))
         });
         let ci = ci.collect();
-        Self { trace, log, tree, items, standing, sent, running, own, helping, long, board, numbers, loose, measured, ci }
+        Self { trace, log, tree, items, standing, sent, doing, running, helping, long, board, numbers, loose, measured, ci }
     }
 
     /// What the agent said last.
@@ -225,8 +257,8 @@ impl View {
             "started": self.trace.marks.started,
             "ended": self.trace.marks.ended,
             "running": self.running,
-            "stops": self.own && self.trace.harness == "claude",
-            "asking": self.trace.marks.asking,
+            "stops": self.doing.own && self.trace.harness == "claude",
+            "asking": self.doing.asks, "wants": self.trace.marks.wants.as_ref().filter(|_| self.doing.asks.is_some()),
             "busy": self.trace.marks.busy.as_deref().filter(|_| self.running).map(command_label),
             "reach": shown.reach,
             "partial": !self.trace.evidence.is_complete(),
@@ -628,7 +660,9 @@ mod tests {
     use std::time::Instant;
 
     use crate::oversight::open::tests::{folder, play};
-    use crate::oversight::scribe::Scribe;
+    use crate::odd::{Odd, quoted};
+    use crate::oversight::scribe::{Scribe, iso};
+    use rayon::prelude::*;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -636,8 +670,8 @@ mod tests {
 
     fn view(dir: &Path, trace: SessionTrace, now: u64, sent: Vec<Sent>) -> View {
         let repo = RepoContext::discover(dir);
-        let touched = trace.marks.ended.unwrap_or(START);
-        View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &Later::default(), sent, touched, now)
+        let doing = at_work(&trace.marks, None, trace.marks.ended.unwrap_or(START), now, &sent);
+        View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &Later::default(), sent.clone(), doing, now)
     }
 
     fn git(dir: &Path, at: u64, args: &[&str]) {
@@ -741,7 +775,7 @@ mod tests {
             let trace = play(&dir, script);
             let end = trace.marks.ended.unwrap();
             let sent: Vec<Sent> = sent.into_iter().map(|s| Sent { at: end + 20, taken: s.taken.map(|t| end + t), ..s }).collect();
-            assert_eq!(at_work(&trace.marks, end, end + later, &sent).0, want, "{script} after {later} s {sent:?}");
+            assert_eq!(at_work(&trace.marks, None, end, end + later, &sent).own, want, "{script} after {later} s {sent:?}");
         }
         // A subagent works until the session is told that it has ended, or shows no sign of life.
         for (script, later, want) in [
@@ -755,12 +789,34 @@ mod tests {
         ] {
             let trace = play(&dir, script);
             let end = trace.marks.ended.unwrap();
-            assert_eq!(at_work(&trace.marks, end, end + later, &[]).1, want, "{script} after {later} s");
+            assert_eq!(at_work(&trace.marks, None, end, end + later, &[]).helpers, want, "{script} after {later} s");
             let v = view(&dir, trace, end + later, vec![]);
             let j = v.json(&Shown::default(), None);
-            assert_eq!((v.running, j["stops"] == true), (want > 0 || v.own, v.own), "{script}");
+            assert_eq!((v.running, j["stops"] == true), (want > 0 || v.doing.own, v.doing.own), "{script}");
             assert_eq!(j["agents"].as_array().unwrap().iter().filter(|a| a[3] == true && a[1] == 1.0).count(), want, "{script} {}", j["agents"]);
         }
+        // Where the client tells how a session stands, that is so.
+        let doing = |own, helpers, asks| Doing { own, helpers, asks };
+        for (script, later, live, want) in [
+            ("e a.rs; > cargo test", 5 * 3600, Live::Busy, doing(true, 0, None)),
+            ("e a.rs; > cargo test", 1, Live::Idle, doing(false, 0, None)),
+            ("e a.rs; > cargo test", 1, Live::Asks(7), doing(false, 0, Some(7))),
+            ("e a.rs; s Done.", 1, Live::Busy, doing(true, 0, None)),
+            ("A; ^e a.rs; s I started it.", 60, Live::Busy, doing(false, 1, None)),
+            ("A; ^e a.rs; s I started it.", 60, Live::Idle, doing(false, 1, None)),
+        ] {
+            let trace = play(&dir, script);
+            let end = trace.marks.ended.unwrap();
+            assert_eq!(at_work(&trace.marks, Some(live), end, end + later, &[]), want, "{script} {live:?}");
+        }
+        // A question counts for as long as somebody may sit there.
+        let mut w = Scribe::new(&dir.join("asks.jsonl"), &dir, START, 9);
+        w.user("Go");
+        w.call("AskUserQuestion", json!({"questions": []}));
+        let marks = crate::oversight::trace::parse_session(&dir.join("asks.jsonl")).unwrap().marks;
+        let end = marks.ended.unwrap();
+        let asks = |live, later| at_work(&marks, live, end, end + later, &[]).asks;
+        assert_eq!((asks(None, 60), asks(None, 5 * 3600), asks(Some(Live::Idle), 60), asks(Some(Live::Busy), 60)), (Some(end), None, None, None));
         // Once the message is in the record, the record tells how it went.
         let trace = play(&dir, "e a.rs; s Done.");
         let end = trace.marks.ended.unwrap();
@@ -773,7 +829,7 @@ mod tests {
                 _ => {}
             }
             let marks = crate::oversight::trace::parse_session(&trace.path).unwrap().marks;
-            assert_eq!(at_work(&marks, end, end + 1, &sent), (want, 0), "step {step}");
+            assert_eq!(at_work(&marks, None, end, end + 1, &sent), Doing { own: want, ..Doing::default() }, "step {step}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -817,7 +873,7 @@ mod tests {
         git(&dir, START + 50_000, &["commit", "-qam", "By hand"]);
         let repo = RepoContext::discover(&dir);
         let later = Later { commits: repo.commits().iter().filter(|c| c.at >= START + 40).flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
-        let v = View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &later, vec![], START, START + 90_000);
+        let v = View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &later, vec![], Doing::default(), START + 90_000);
         assert!(v.lines("src/total.rs", true)["lines"].as_array().unwrap().iter().any(|l| l[2].as_str().unwrap().contains("min(900)")));
         assert!(v.items.is_empty(), "{:?}", v.items);
         let _ = std::fs::remove_dir_all(&dir);
@@ -900,6 +956,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whatever characters a session and its repository hold, everything that a page asks for can be drawn.
+    #[test]
+    fn any_session_can_be_drawn() {
+        let texts = quoted(concat!(include_str!("open.rs"), include_str!("trace.rs"), include_str!("board.rs"), include_str!("ledger.rs")), false);
+        let commands = quoted(concat!(include_str!("checks.rs"), include_str!("outcome.rs"), include_str!("writes.rs")), false);
+        let files = ["src/a.rs", "web/é b.ts", "tests/test_文.py", ".github/workflows/ci.yml", "docs/a\u{3000}b.md"];
+        let start: Vec<(&str, &str)> = files.iter().map(|f| (*f, "one\ntwo\nthree\n")).collect();
+        let dir = repo("picture-odd", &start);
+        let play = |case: u64, codex: bool| {
+            let mut odd = Odd::new(case);
+            let path = dir.join(format!("{}-{case}.jsonl", if codex { "rollout" } else { "own" }));
+            let mut w = Scribe::new(&path, &dir, START + case * 1000, 0);
+            if codex {
+                w.raw(&json!({"timestamp": iso(w.now), "type": "session_meta", "payload": {"id": "s1", "cwd": dir, "originator": "codex_cli_rs"}}).to_string());
+            }
+            for call in 0..3 + odd.draw(12) {
+                let (exit, kind) = (odd.draw(3) as i64 % 2, odd.draw(9));
+                let a = odd.text(if kind > 4 { &commands } else { &texts });
+                let (file, b, c) = (files[odd.draw(files.len())], odd.text(&commands), odd.text(&texts));
+                if !codex {
+                    match kind {
+                        0 => w.edit(file, &a, &b),
+                        1 => w.write(file, &a),
+                        2 => w.says(&a),
+                        3 => w.user(&a),
+                        4 => w.plan(&[("done", &a), ("now", &b), ("later", &c)]),
+                        5 => {
+                            let id = w.behind(&a);
+                            w.ended(&id, &b);
+                        }
+                        _ => w.run(&a, exit, &format!("{b}\n{c}")),
+                    }
+                    continue;
+                }
+                let id = format!("call_{call}");
+                let patch = format!("*** Begin Patch\n*** Update File: {file}\n@@\n-{a}\n+{b}\n*** End Patch");
+                let out = format!("Exit code: {exit}\nWall time: 0 seconds\nOutput:\n{b}\n{c}");
+                let (kind, own) = match kind {
+                    0 => ("custom_tool_call", json!({"name": "apply_patch", "input": patch})),
+                    1 => ("custom_tool_call", json!({"name": "exec", "input": format!("text(await tools.apply_patch(`{patch}`))")})),
+                    2 => ("custom_tool_call", json!({"name": "exec", "input": a})),
+                    3 => ("message", json!({"role": "assistant", "content": [{"type": "output_text", "text": a}]})),
+                    4 => ("message", json!({"role": "user", "content": [{"type": "input_text", "text": a}]})),
+                    5 => ("custom_tool_call", json!({"name": "exec", "input": format!("text(await tools.exec_command({{cmd: {}}}))", json!(a))})),
+                    6 => ("function_call", json!({"name": "shell", "arguments": json!({"command": ["bash", "-lc", a]}).to_string()})),
+                    _ => ("function_call", json!({"name": "exec_command", "arguments": json!({"cmd": a}).to_string()})),
+                };
+                for (kind, mut row) in [(kind.to_string(), own), (format!("{kind}_output"), json!({"output": out}))] {
+                    (row["type"], row["call_id"]) = (json!(kind), json!(id));
+                    w.raw(&json!({"timestamp": iso(w.now), "type": "response_item", "payload": row}).to_string());
+                    w.now += 1;
+                }
+            }
+            path
+        };
+        let none = HashSet::new();
+        for round in 0..5 {
+            let mut odd = Odd::new(9_000 + round);
+            for f in files {
+                std::fs::write(dir.join(f), format!("one\n{}\n{}\nthree\n", odd.text(&texts), odd.text(&texts))).unwrap();
+            }
+            (round * 60..(round + 1) * 60).into_par_iter().for_each(|case| {
+                let path = play(case + 1, case % 3 == 0);
+                assert!(!crate::oversight::trace::session_title(&path).contains('\n'), "case {case}");
+                let trace = crate::oversight::trace::parse_session(&path).unwrap();
+                let v = view(&dir, trace, START + 999_999, vec![]);
+                for far in [false, true] {
+                    assert!(v.json(&Shown::default(), Some(far))["id"].is_string(), "case {case}");
+                }
+                assert!((0..v.board.jobs.len()).all(|k| v.part(k).is_some()), "case {case}");
+                for rel in &v.log.files {
+                    assert!(v.lines(rel, case % 2 == 0)["lines"].is_array(), "case {case}");
+                }
+                assert!(!v.pr(&none, case % 2 == 0).is_empty(), "case {case}");
+                std::fs::remove_file(path).unwrap();
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Prints counts and times for this computer's own sessions. Run by hand:
     /// `cargo test --release own_sessions -- --ignored --nocapture`
     #[test]
@@ -909,7 +1045,7 @@ mod tests {
         let repo = RepoContext::discover(Path::new(&dir));
         let cfg = OversightConfig::load(&repo.root);
         let t = Instant::now();
-        let list = crate::oversight::trace::Finder::default().list(Path::new(&std::env::var("HOME").unwrap()), &repo.root);
+        let list = crate::oversight::trace::Finder::default().list(Path::new(&std::env::var("HOME").unwrap()), std::slice::from_ref(&repo.root));
         eprintln!("{} sessions listed in {:?}", list.len(), t.elapsed());
         let all = Instant::now();
         for s in &list {
@@ -918,7 +1054,7 @@ mod tests {
             let read = t.elapsed();
             let trace = Arc::new(trace);
             let t = Instant::now();
-            let v = View::new(trace.clone(), &repo, &cfg, None, &Later::default(), Vec::new(), s.modified_unix, s.modified_unix + 100_000);
+            let v = View::new(trace.clone(), &repo, &cfg, None, &Later::default(), Vec::new(), Doing::default(), s.modified_unix + 100_000);
             let judged = t.elapsed();
             let t = Instant::now();
             let json = v.json(&Shown::default(), None).to_string().len();

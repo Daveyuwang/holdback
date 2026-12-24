@@ -9,7 +9,7 @@ import { sleep } from "../web/oversight/tests/chrome.mjs";
 import { workbench } from "../web/oversight/tests/workbench.mjs";
 
 /** The sessions whose agent listens. */
-const AGENTS = ["11110000", "22220000", "33330000", "44440000"];
+const AGENTS = ["11110000", "22220000", "33330000", "44440000", "88880000"];
 /** What the agent of the long task goes on with when nobody asks for anything. */
 const GOES_ON = "npm run test:load";
 /** How many programs run at a time. */
@@ -19,6 +19,7 @@ const [QUIET, SAME] = [250, 14];
 
 const q = encodeURIComponent;
 const short = (id) => id.match(/(\d{8})-0000-/)[1];
+const name = (path) => path.split("/").at(-1);
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /** What a visitor can do about a session at rest: ask for everything, or for one thing after the other. */
@@ -46,12 +47,15 @@ async function record(lang) {
   async function start() {
     const bench = await workbench({ lang, pace: 60 });
     const { repo, session } = await bench.ask("/api/do", { do: "example", session: "", lang });
-    const list = () => bench.ask(`/api/sessions?repo=${q(repo)}`);
-    const ids = Object.fromEntries((await list()).sessions.map((s) => [short(s.id), s.id]));
+    const list = (at) => bench.ask(`/api/sessions?repo=${q(at)}`);
+    const repos = [repo, ...(await bench.ask(`/api/projects?repo=${q(repo)}`)).projects.map((p) => p.repo)];
+    const all = (await Promise.all(repos.map(async (at) => (await list(at)).sessions.map((s) => [short(s.id), s.id, at])))).flat();
+    const [ids, home] = [1, 2].map((i) => Object.fromEntries(all.map((s) => [s[0], s[i]])));
     const { started } = await bench.ask(`/api/session?session=${q(session)}`);
     zero ??= { now: Date.now(), started };
     const neat = (answer) => {
-      let text = JSON.stringify(answer).replaceAll(repo, `/${lang}/acme-billing`);
+      let text = JSON.stringify(answer);
+      for (const at of repos) text = text.replaceAll(at, `/${lang}/${name(at)}`);
       for (const [id, path] of Object.entries(ids)) text = text.replaceAll(path, `/${lang}/${id}`);
       if (text.includes("holdback-page")) throw new Error(`this names a folder of this computer: ${text.slice(0, 200)}`);
       return text.replace(/\b1[7-9]\d{8}\b/g, (t) => +t - started + zero.started);
@@ -63,9 +67,9 @@ async function record(lang) {
       act: (id, body) => bench.ask("/api/do", { ...body, session: ids[id] }),
       see: (id, more = "") => bench.ask(`/api/session?session=${q(ids[id])}${more}`),
       file: (id, path) => bench.ask(`/api/file?session=${q(ids[id])}&path=${q(path)}`),
-      row: async (id) => (await list()).sessions.find((s) => s.id === ids[id]),
-      list: async () => JSON.parse(neat(await list())),
-      kept: (id) => bench.ask(`/api/kept?repo=${q(repo)}${id ? `&session=${q(ids[id])}` : ""}`),
+      row: async (id) => (await list(home[id])).sessions.find((s) => s.id === ids[id]),
+      lists: async () => Object.fromEntries(await Promise.all(repos.map(async (at) => [name(at), JSON.parse(neat(await list(at)))]))),
+      kept: (id) => bench.ask(`/api/kept?repo=${q(home[id] ?? repo)}${id ? `&session=${q(ids[id])}` : ""}`),
       value: async (id, item) => (await bench.ask(`/api/value?session=${q(ids[id])}&item=${q(item)}`)).value,
       /** Keeps an answer about a session once, and gives its number. */
       keep: (id, answer) => {
@@ -152,7 +156,7 @@ async function record(lang) {
 
   const b = await start();
   const page = await b.page();
-  const files = { list: { now: zero.now, list: await b.list(), guard: await b.kept() } };
+  const files = { list: { now: zero.now, lists: await b.lists(), guard: await b.kept() } };
   for (const id in b.ids) {
     const guard = await b.kept(id);
     files[id] = { guard, values: {} };

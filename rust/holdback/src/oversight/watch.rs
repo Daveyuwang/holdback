@@ -12,10 +12,11 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,8 @@ const MARK: &str = "x-holdback-mark";
 const PATIENCE: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 const SLOW: Duration = Duration::from_secs(1);
+/// The same two for a page that is out of sight. It only waits for what calls the user.
+const AWAY: (Duration, Duration) = (Duration::from_secs(120), Duration::from_secs(4));
 /// A workbench in the background ends when no page asked for anything for this many seconds.
 const IDLE: u64 = 30 * 60;
 
@@ -44,13 +47,13 @@ struct Bench {
 impl Bench {
     /// Runs `f` at the desk that `name`, a repository or a session, belongs to.
     fn at<T>(&self, name: &str, f: impl FnOnce(&Desk) -> T) -> T {
-        let example = self.examples.lock().expect("lock").iter().find(|e| e.holds(name)).cloned();
+        let example = self.examples.lock().iter().find(|e| e.holds(name)).cloned();
         f(example.as_ref().map_or(&self.desk, |e| &e.desk))
     }
 
     /// The made-up project, which is made when someone asks for it first.
     fn example(&self, zh: bool) -> Result<Value> {
-        let mut made = self.examples.lock().expect("lock");
+        let mut made = self.examples.lock();
         if let Some(e) = made.iter().find(|e| e.zh == zh) {
             return Ok(e.show());
         }
@@ -96,28 +99,50 @@ async fn session(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
     .await
 }
 
-/// Answers with the marks of the list of `repo` and of `session`, as soon as one of them is not the one that the page
-/// has. A page that asked again and again instead would show news later and keep the computer busy.
+/// The projects of this computer, and the sessions that call for the user.
+async fn projects(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
+    let repo = q.get("repo").cloned();
+    answer(st, move |b| Ok(b.at(repo.as_deref().unwrap_or(""), |d| d.around(repo.as_deref()).0))).await
+}
+
+/// Answers with the marks of what the page has, the `list` of a repository, `one` session and what is `around`, as soon
+/// as one of them is not the one that the page brought. A page that asked again and again instead would show news later
+/// and keep the computer busy.
 async fn news(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
     let q = Arc::new(q);
-    let until = Instant::now() + PATIENCE;
-    let (mut eye, mut rest) = (Eye::default(), TICK);
+    let away = q.contains_key("away");
+    let (patience, tick) = if away { AWAY } else { (PATIENCE, TICK) };
+    let until = Instant::now() + patience;
+    let (mut eye, mut rest) = (Eye::default(), tick);
     loop {
         let (b, asked) = (st.clone(), q.clone());
         let looked = tokio::task::spawn_blocking(move || {
             let of = |k: &str| asked.get(k).map(String::as_str);
-            let (list, one) = b.at(of("session").or(of("repo")).unwrap_or(""), |d| d.news(of("repo"), of("session"), &mut eye));
-            let answer = json!({"list": list.to_string(), "one": one.to_string()});
-            let same = ["list", "one"].iter().all(|k| of(k).is_none_or(|had| answer[k] == had));
-            (eye, answer, same)
+            let (mut answer, mut stale) = (json!({}), false);
+            b.at(of("session").or(of("repo")).unwrap_or(""), |d| {
+                if of("list").or(of("one")).is_some() {
+                    let (list, one) = d.news(of("repo"), of("session"), &mut eye);
+                    (answer["list"], answer["one"]) = (json!(list.to_string()), json!(one.to_string()));
+                }
+                if of("around").is_some() {
+                    let (mark, behind) = d.news_around(of("repo"), &mut eye);
+                    (answer["around"], stale) = (json!(mark.to_string()), behind);
+                }
+            });
+            let same = ["list", "one", "around"].iter().all(|k| of(k).is_none_or(|had| answer[k] == had));
+            (eye, answer, same, stale)
         });
-        let Ok((seen, answer, same)) = looked.await else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        let Ok((seen, answer, same, stale)) = looked.await else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
         eye = seen;
+        if stale {
+            let (b, repo) = (st.clone(), q.get("repo").cloned());
+            tokio::task::spawn_blocking(move || b.at(repo.as_deref().unwrap_or(""), |d| d.catch_up(repo.as_deref())));
+        }
         if !same || Instant::now() > until {
             return Json(answer).into_response();
         }
         tokio::time::sleep(rest).await;
-        rest = (rest * 6 / 5).min(SLOW);
+        rest = if away { tick } else { (rest * 6 / 5).min(SLOW) };
     }
 }
 
@@ -235,6 +260,7 @@ fn router_noting(desk: Desk, token: String, pace: Duration, asked: Arc<AtomicU64
         .route("/api/sessions", get(sessions))
         .route("/api/session", get(session))
         .route("/api/news", get(news))
+        .route("/api/projects", get(projects))
         .route("/api/file", get(file))
         .route("/api/kept", get(kept))
         .route("/api/value", get(value))
@@ -377,7 +403,10 @@ pub async fn watch_cmd(args: &[String]) -> Result<()> {
     eprintln!("holdback watch ready at {url} (Ctrl-C to stop)");
     show(&url, port);
     let pinned = session.map(PathBuf::from).filter(|_| !plain);
-    let desk = Desk::at(o.repo, pinned, o.report);
+    let foreign = pinned.is_some();
+    let mut desk = Desk::at(o.repo, pinned, o.report);
+    // The folder says where to look first. Only a record from elsewhere is judged by it.
+    desk.explicit &= foreign;
     let asked = Arc::new(AtomicU64::new(crate::oversight::mail::now_ms()));
     let app = router_noting(desk, token, o.pace.unwrap_or(example::PACE), asked.clone());
     let idle = async move {

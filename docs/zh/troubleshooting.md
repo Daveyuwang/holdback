@@ -49,6 +49,10 @@ doctor 最后给出一条 `next:`。加 `--json` 时，stdout 仍是可解析的
 
 钩子模式无法检查时就会拒绝工具调用。先运行 `holdback doctor`。如果 `holdback` 命令已经不在，重新安装它，或在 `~/.claude/settings.json` 里关掉钩子模式。
 
+## 回答里说 holdback 有 bug
+
+holdback 只在这一个请求或会话上停了下来。这个请求没有发出任何内容，其余照常工作。`holdback serve` 或工作台的输出会写明出错的源码位置，不含你的文字。请[把那一行报告给我们](https://github.com/Daveyuwang/holdback/issues)。后台服务的日志在哪里，`holdback service status` 会告诉你。
+
 ## 漏掉或误替换了一个值
 
 先[纠正它](correct.md)，再用虚构的样例[报告](correct.md#报告错误)。

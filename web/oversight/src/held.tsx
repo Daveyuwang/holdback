@@ -124,7 +124,7 @@ export function HeldPage({ session, repo, changed }: { session: string; repo: st
     }
     setBusy("");
   };
-  const through = (v: Held, on: boolean) => void change("let", { item: v.id, on }, () => tell(on ? L("The agent may see it now", "agent 现在能看到它了") : L("Kept here again", "重新留在本机"), { undo: () => through(v, !on) }));
+  const through = (v: Held, on: boolean) => void change("let", { item: v.id, on }, () => tell(on ? L("The agent may see it now", "agent 现在能看到它了") : L("Kept here again", "重新留在本机"), { more: [L("Undo", "撤销"), () => through(v, !on)] }));
 
   return (
     <div className="page">

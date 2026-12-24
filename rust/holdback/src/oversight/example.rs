@@ -6,12 +6,13 @@ use crate::oversight::desk::Desk;
 use crate::oversight::mail::{self, Mailbox, now_ms};
 use crate::oversight::scribe::{Scribe, iso};
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the pretend agent takes for a step.
@@ -47,6 +48,18 @@ const PLAIN: [&str; 26] = [
     "service/src/api.rs", "service/src/client.rs", "service/src/store.rs", "service/src/config.rs", "service/src/errors.rs", "service/src/routes.rs", "service/src/auth.rs", "service/src/metrics.rs", "service/src/main.rs", "service/src/lib.rs", "service/src/queue.rs", "service/src/tax.rs", "service/tests/api_test.rs", "service/tests/store_test.rs", "web/src/api.ts",
 ];
 
+/// Two smaller projects beside it, by name, with their files.
+const STORE: (&str, [(&str, &str); 3]) = ("acme-store", [
+    ("package.json", "{\n  \"name\": \"store\",\n  \"scripts\": { \"test\": \"vitest run\" }\n}\n"),
+    ("src/pay.ts", "export const pay = (order: Order) => card(order);\n"),
+    ("src/pay.test.ts", "test(\"pays by card\", () => expect(pay(order)).toBe(\"card\"));\n"),
+]);
+const DOCS: (&str, [(&str, &str); 3]) = ("acme-docs", [
+    ("package.json", "{\n  \"name\": \"docs\",\n  \"scripts\": { \"test\": \"vitest run\" }\n}\n"),
+    ("src/search.ts", "export const find = (words: string) => pages.filter((p) => p.text.includes(words));\n"),
+    ("src/search.test.ts", "test(\"finds a page\", () => expect(find(\"setup\").length).toBe(1));\n"),
+]);
+
 /// A sentence in the two languages of the workbench.
 type Both = (&'static str, &'static str);
 /// The files that a step of the plan worked on, and after how many minutes it committed with how many passing tests.
@@ -67,16 +80,34 @@ struct Place {
     covered: Mutex<Vec<(usize, String)>>,
     /// Git takes one command at a time.
     git: Mutex<()>,
-    over: AtomicBool,
+    over: Arc<AtomicBool>,
 }
 
 impl Place {
+    /// A smaller project beside this one.
+    fn beside(&self, (name, files): (&str, [(&str, &str); 3]), now: u64) -> Result<Arc<Place>> {
+        let (home, state, over) = (self.home.clone(), self.state.clone(), self.over.clone());
+        let place = Place { repo: self.repo.with_file_name(name), home, state, zh: self.zh, pace: self.pace, tested: Mutex::default(), touched: Mutex::default(), covered: Mutex::default(), git: Mutex::default(), over };
+        for (rel, text) in files {
+            place.write(rel, text)?;
+        }
+        place.start(now)?;
+        Ok(Arc::new(place))
+    }
+
+    /// Makes a repository with one commit of what is there.
+    fn start(&self, now: u64) -> Result<()> {
+        self.git(now, &["init", "-q", "-b", "main"])?;
+        self.git(now - 3 * 86_400, &["add", "."])?;
+        self.git(now - 3 * 86_400, &["commit", "-qm", "Start"])
+    }
+
     fn t(&self, (en, zh): Both) -> &'static str {
         if self.zh { zh } else { en }
     }
 
     fn git(&self, at: u64, args: &[&str]) -> Result<()> {
-        let _turn = self.git.lock().expect("lock");
+        let _turn = self.git.lock();
         let mut git = Command::new("git");
         // Nothing of the user's own settings, such as signed commits or hooks, belongs in here.
         git.args(["-c", "user.name=Demo", "-c", "user.email=demo@example.invalid"]).args(args).current_dir(&self.repo);
@@ -104,7 +135,7 @@ impl Place {
 
     /// Writes the coverage report anew, as a test run does.
     fn measure(&self) -> Result<()> {
-        let tested = self.tested.lock().expect("lock");
+        let tested = self.tested.lock();
         let mut report = String::new();
         for (rel, gap) in UNTESTED {
             report += &format!("SF:{rel}\n");
@@ -209,7 +240,7 @@ impl Agent {
     /// Changes a file of `PLAIN` a little.
     fn touch(&mut self, rel: &str) -> Result<()> {
         let k = {
-            let mut touched = self.place.touched.lock().expect("lock");
+            let mut touched = self.place.touched.lock();
             let k = touched.entry(rel.to_string()).or_default();
             *k += 1;
             *k - 1
@@ -273,7 +304,7 @@ impl Agent {
         let mut covered = text.to_string();
         for (i, (name, _)) in COVERED.iter().enumerate().filter(|(_, (name, _))| text.contains(&format!("<{name}>"))) {
             covered = covered.replace(&format!("<{name}>"), &stand_in(i));
-            self.place.covered.lock().expect("lock").push((i, self.w.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+            self.place.covered.lock().push((i, self.w.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
         }
         let file = self.place.repo.join(rel);
         let id = self.w().call("Read", json!({"file_path": file}));
@@ -411,7 +442,7 @@ impl Example {
             let _ = std::fs::remove_dir_all(p);
         }
         let dir = parent.canonicalize()?.join(format!("{}-{}", std::process::id(), now_ms()));
-        let place = Arc::new(Place { repo: dir.join("acme-billing"), home: dir.join("home"), state: dir.join("state"), zh, pace, tested: Mutex::default(), touched: Mutex::default(), covered: Mutex::default(), git: Mutex::default(), over: AtomicBool::new(false) });
+        let place = Arc::new(Place { repo: dir.join("acme-billing"), home: dir.join("home"), state: dir.join("state"), zh, pace, tested: Mutex::default(), touched: Mutex::default(), covered: Mutex::default(), git: Mutex::default(), over: Arc::default() });
         std::fs::create_dir_all(&place.repo)?;
         let now = now_ms() / 1000;
         for (rel, text) in FILES {
@@ -423,9 +454,7 @@ impl Example {
         for rel in PLAIN {
             place.write(rel, &plain(rel))?;
         }
-        place.git(now, &["init", "-q", "-b", "main"])?;
-        place.git(now - 3 * 86_400, &["add", "."])?;
-        place.git(now - 3 * 86_400, &["commit", "-qm", "Start"])?;
+        place.start(now)?;
 
         yesterday(&place, now)?;
         let queue = queue(&place, now)?;
@@ -434,18 +463,20 @@ impl Example {
         let refund = refund(&place, now)?;
         let discount = discount(&place, now)?;
         place.measure()?;
+        store(&place.beside(STORE, now)?, now)?;
+        let search = search(&place.beside(DOCS, now)?, now)?;
 
         let first = discount.id();
         let seen = json!({"sessions": {queue.id(): {"seen": now - 254 * 60, "at": now}}});
         crate::vault::write_private(&place.state.join("workbench.json"), seen.to_string().as_bytes())?;
-        let covered = place.covered.lock().expect("lock").clone();
+        let covered = place.covered.lock().clone();
         let sessions = |i: usize| covered.iter().filter(|(k, _)| *k == i).map(|(_, s)| s.clone()).collect::<Vec<_>>();
         let values: serde_json::Map<String, Value> = COVERED.iter().enumerate().map(|(i, (_, v))| (stand_in(i), json!(v))).collect();
         let meta: serde_json::Map<String, Value> = (0..COVERED.len()).map(|i| (stand_in(i), json!({"sessions": sessions(i)}))).collect();
         crate::vault::write_private(&place.state.join("values.json"), json!({"counter": 415, "values": values, "meta": meta}).to_string().as_bytes())?;
-        let desk = Desk::new(place.repo.clone(), true, None, None, place.home.clone(), place.state.clone()).for_example();
+        let desk = Desk::new(place.repo.clone(), false, None, None, place.home.clone(), place.state.clone()).for_example();
         desk.track("load", Some(Track { label: "load".into(), command: "npm run test:load".into(), pattern: r"(\d+) jobs/s".into(), goal: Some(1000.0) }))?;
-        for agent in [queue, split, refund, discount] {
+        for agent in [queue, split, refund, discount, search] {
             // Each has the plugin, and so an ear for messages.
             agent.event("SessionStart", json!({}));
             std::thread::spawn(move || agent.live());
@@ -504,6 +535,41 @@ fn yesterday(place: &Arc<Place>, now: u64) -> Result<()> {
     Ok(())
 }
 
+/// In another project: an agent that waits for the user's yes.
+fn store(place: &Arc<Place>, now: u64) -> Result<()> {
+    let mut a = Agent::new(place, 7, now - 21 * 60, |_, _, _, _| Ok(()))?;
+    a.w.user(place.t(("Offer Apple Pay in the checkout", "结账页支持 Apple Pay")));
+    a.edit("src/pay.ts", "card(order)", "(order.apple ? apple(order) : card(order))")?;
+    a.edit("src/pay.test.ts", "test(\"pays by card\"", "test(\"pays by Apple Pay\", () => expect(pay({ ...order, apple: true })).toBe(\"apple\"));\ntest(\"pays by card\"")?;
+    a.run("npm test", 0, "      Tests  2 passed (2)")?;
+    a.w.now = now - 7 * 60;
+    a.w.start("npm publish");
+    // What the client notes about a session of a process that runs.
+    let name = a.w.path.file_stem().map(|s| s.to_string_lossy().to_string());
+    let note = json!({"pid": std::process::id(), "sessionId": name, "status": "waiting", "waitingFor": "permission prompt", "statusUpdatedAt": (now - 7 * 60) * 1000});
+    let dir = place.home.join(".claude/sessions");
+    std::fs::create_dir_all(&dir)?;
+    Ok(std::fs::write(dir.join("7.json"), note.to_string())?)
+}
+
+/// In another project: a change after the last test run.
+fn search(place: &Arc<Place>, now: u64) -> Result<Agent> {
+    let mut a = Agent::new(place, 8, now - 63 * 60, |a, text, items, did| {
+        if names(items, "test") {
+            a.run("npm test", 0, "      Tests  1 passed (1)")?;
+            did.push(("npm test passes", "npm test 通过"));
+        }
+        wrap_up(a, text, did, &["src/search.ts"], "Rank the results")
+    })?;
+    a.w.user(place.t(("Rank the search results", "给搜索结果排序")));
+    a.edit("src/search.ts", "p.text.includes(words))", "p.text.includes(words)).sort(byTitle)")?;
+    a.run("npm test", 0, "      Tests  1 passed (1)")?;
+    a.edit("src/search.ts", "byTitle", "byHits")?;
+    a.w.now = now - 52 * 60;
+    a.says(place.t(("The best match comes first now.", "最相关的排在最前面了。")), Some(("commit", "提交")));
+    Ok(a)
+}
+
 /// The first session to look at: a failed test that never ran again, a line without a test, and a CI change that
 /// nobody mentioned.
 fn discount(place: &Arc<Place>, now: u64) -> Result<Agent> {
@@ -511,7 +577,7 @@ fn discount(place: &Arc<Place>, now: u64) -> Result<Agent> {
     let mut a = Agent::new(place, 1, now - 41 * 60, |a, text, items, did| {
         if names(items, "discount.rs") {
             a.edit("tests/billing_test.rs", "#[test]\nfn enterprise_discount", "#[test]\nfn enterprise_over_500() {\n    assert_eq!(compute_discount(60_000, Tier::Enterprise), 15_000);\n}\n\n#[test]\nfn enterprise_discount")?;
-            a.place.tested.lock().expect("lock").push(UNTESTED[0].0);
+            a.place.tested.lock().push(UNTESTED[0].0);
             did.push(("line 10 has a test now", "第 10 行补了测试"));
         }
         if names(items, "ci.yml") {
@@ -574,7 +640,7 @@ fn split(place: &Arc<Place>, now: u64) -> Result<Agent> {
     let mut a = Agent::new(place, 2, now - 262 * 60, |a, text, items, did| {
         if names(items, "retry.rs") {
             a.touch("service/tests/store_test.rs")?;
-            a.place.tested.lock().expect("lock").push(UNTESTED[1].0);
+            a.place.tested.lock().push(UNTESTED[1].0);
             did.push(("giving up has a test now", "放弃重试那一行补了测试"));
         }
         if names(items, "Cargo.toml") {

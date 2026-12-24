@@ -1341,6 +1341,7 @@ mod tests {
     use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
     use crate::detect::Span;
     use crate::models::DISTILLED;
+    use crate::odd::{Odd, quoted};
     use serde_json::{Value, json};
     use std::collections::{HashMap, HashSet};
 
@@ -1348,6 +1349,43 @@ mod tests {
     fn restore_all(vault: &Vault, text: &str) -> String {
         let all: HashSet<String> = vault.to_val.keys().cloned().collect();
         vault.restore(text, false, &Scope::Request(&all)).0
+    }
+
+    /// Whatever the detector says about whatever text, the rules answer, and the text comes back as it was: whole, inside a
+    /// JSON string and in pieces.
+    #[test]
+    fn any_text_comes_back_as_it_was() {
+        const LABELS: &[&str] = &["private_person", "private_email", "private_phone", "private_address", "private_url", "private_date", "account_number", "secret"];
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        // The tests of the rules hold what the rules look for.
+        let mut texts = quoted(concat!(include_str!("precision.rs"), include_str!("vault.rs"), include_str!("testdata/unchanged.json")), true);
+        texts.retain(|t| !PLACEHOLDER.is_match(t).unwrap());
+        let mut replaced = 0;
+        for n in 1..=20_000 {
+            let mut odd = Odd::new(n);
+            let text = odd.text(&texts);
+            let mut cuts: Vec<usize> = (0..2 * odd.draw(5)).map(|_| odd.place(&text)).collect();
+            cuts.sort_unstable();
+            let found: Vec<Span> = cuts.chunks(2).filter(|c| c[0] < c[1]).map(|c| Span { start: c[0], end: c[1], label: LABELS[odd.draw(LABELS.len())].into() }).collect();
+            let spans = crate::precision::refine_with(&text, &found, crate::precision::TextRules::of(&text));
+            assert!(spans.iter().all(|s| s.start < s.end && text.get(s.start..s.end).is_some()) && spans.windows(2).all(|w| w[0].end <= w[1].start), "case {n}");
+            vault.remember(&text, spans);
+            let (session, mut wrote) = (format!("s{}", n / 40), HashSet::new());
+            let sent = vault.redact_proxy(&text, &session, "test", None, true, &mut wrote).unwrap();
+            let scope = Scope::Request(&wrote);
+            assert_eq!(vault.restore(&sent, false, &scope).0, text, "case {n}");
+            assert_eq!(vault.restore(&json!(sent).to_string(), true, &scope).0, json!(text).to_string(), "case {n}");
+            let (mut pieces, mut back) = (StreamRestorer::default(), String::new());
+            let mut rest = sent.as_str();
+            while let Some(c) = rest.char_indices().map(|(i, c)| i + c.len_utf8()).nth(n as usize % 7) {
+                back += &pieces.feed(&rest[..c], &vault, &scope, &mut 0);
+                rest = &rest[c..];
+            }
+            back += &pieces.feed(rest, &vault, &scope, &mut 0);
+            assert_eq!(back + &pieces.flush(&vault, &scope, &mut 0), text, "case {n}");
+            replaced += wrote.len();
+        }
+        assert!(replaced > 20_000, "only {replaced} values were replaced");
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

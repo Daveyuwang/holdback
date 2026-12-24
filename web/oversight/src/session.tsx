@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { type Problem, act, get, useFeed } from "./api";
+import { useBell } from "./bell";
 import { Board } from "./board";
 import { Dock, going, named } from "./dock";
 import { Files } from "./files";
@@ -9,7 +10,7 @@ import { leave, still, useChange, useNew } from "./motion";
 import { Trouble, Wait, copy, land, tell } from "./notes";
 import { Foot, Tape } from "./picture";
 import type { Item, Lines, Session } from "./types";
-import { L, say, span, when } from "./words";
+import { L, clock, say, span, when } from "./words";
 
 /** An idle agent takes a message at once. One that is still there after this long will not. */
 const TAKES = 5_000;
@@ -98,6 +99,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   const [more, setMore] = useState(false);
   const [opened, setOpened] = useState<Record<string, boolean>>({});
   const [sheet, setSheet] = useState<string | null>(null);
+  const bell = useBell();
   const waiting = useRef<{ id: string; text: string; at: number } | null>(null);
   // What stands in the box by the time an answer comes.
   const box = useRef(draft);
@@ -176,7 +178,8 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
           leave(document.querySelector<HTMLElement>(".mirror > span"), "sent");
           setDraft(undefined);
         }
-        tell(L("Sent", "已送出"));
+        // Now the user may turn to something else. Whoever answered once is not asked again.
+        tell(L("Sent", "已送出"), bell.able && !bell.asked ? { more: [L("Tell me when it stops", "停下时叫我"), () => void bell.set(true)] } : {});
       } else if (r.unsent === "secret") tell(L("Not sent. There is a key or password in it", "没有送出，里面有密钥或密码"), { bad: true });
       else if (r.unsent === "away") missed(text);
       await hurry();
@@ -195,10 +198,10 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
     },
     dismiss: (item, off) => {
       const back = () => void run("reopen", { item: item.id });
-      if (off) void run("accept", { item: item.id }, () => tell(L("Dismissed", "已忽略"), { undo: back }));
+      if (off) void run("accept", { item: item.id }, () => tell(L("Dismissed", "已忽略"), { more: [L("Undo", "撤销"), back] }));
       else back();
     },
-    answer: (item, test) => void run("answer", { command: item.name.en, test }, () => tell(L("Remembered", "已记住"), { undo: () => void run("unanswer", {}) })),
+    answer: (item, test) => void run("answer", { command: item.name.en, test }, () => tell(L("Remembered", "已记住"), { more: [L("Undo", "撤销"), () => void run("unanswer", {})] })),
     show: (path) => {
       setOpened((o) => ({ ...o, [path]: true }));
       requestAnimationFrame(() => {
@@ -210,7 +213,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
     },
   };
   const stop = () => void act<Sent>("stop", id).then((r) => (r.unsent ? tell(L("Couldn't stop it from here", "没能从这里停下"), { bad: true }) : tell(L("It stops after this step", "这一步做完就停")), hurry()), failed);
-  const time = !s.ended ? "" : s.long && s.started ? span(s.ended - s.started) : when(s.ended);
+  const time = s.asking ? clock(s.asking) : !s.ended ? "" : s.long && s.started ? span(s.ended - s.started) : when(s.ended);
   const any = s.files.length > 0 || s.checks.length > 0;
   const foot = <Foot p={s} n={s.kept_n} guard={guard} open={showKept} />;
 
@@ -242,7 +245,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
             <Icon name={s.far ? "near" : "far"} />
           </button>
         )}
-        {s.files.length > 0 && !going(s) && (
+        {s.files.length > 0 && !going(s) && !s.asking && (
           <button className="btn" onClick={() => void hand(say(s.pr), L("Copied", "已复制"))}>
             <Icon name="copy" />
             PR

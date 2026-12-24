@@ -1,5 +1,6 @@
 //! Inbound oversight subsystem: deterministic session auditing, semantic unit clustering,
 //! claim-to-evidence verification, and lock-and-steer regression guards.
+pub mod around;
 pub mod board;
 pub mod checks;
 pub mod config;
@@ -9,6 +10,7 @@ pub mod example;
 pub mod git;
 pub mod guard;
 pub mod ledger;
+pub mod live;
 pub mod mail;
 pub mod open;
 pub mod outcome;

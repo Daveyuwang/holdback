@@ -1,6 +1,6 @@
 // Makes the pictures of the workbench in docs/, in both languages: `oversight-demo.gif`, in which the user sends what is
-// open and the agent of `holdback demo` closes it, and `oversight-board.png`. Needs the release build, Chrome, and
-// ffmpeg on PATH or in FFMPEG.
+// open and the agent of `holdback demo` closes it, `oversight-board.png`, and `oversight-asks.png` with an agent that
+// waits for the user. Needs the release build, Chrome, and ffmpeg on PATH or in FFMPEG.
 //
 //     node record.mjs
 import { execFileSync } from "node:child_process";
@@ -21,11 +21,16 @@ async function record(chrome, lang, end) {
   const file = `oversight-demo${end}.gif`;
   try {
     // As wide as the text of a page on GitHub, so that nothing is scaled.
-    const look = (height) => visit(chrome, bench, { width: 820, height, scale: 2, lang: lang === "zh" ? "zh-CN" : "en-US" });
+    const look = (height, width = 820) => visit(chrome, bench, { width, height, scale: 2, lang: lang === "zh" ? "zh-CN" : "en-US" });
     const board = await look(850);
     await board.go("queue");
     await sleep(1500);
     await board.shot(join(DOCS, `oversight-board${end}.png`));
+    const asks = await look(540, 960);
+    await asks.enter("acme-store");
+    await asks.until("document.querySelectorAll('.others .n').length === 2", "the other projects");
+    await sleep(1500);
+    await asks.shot(join(DOCS, `oversight-asks${end}.png`));
     const p = await look(640);
     await p.go("discount");
     await sleep(1500);

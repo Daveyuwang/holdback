@@ -8,7 +8,7 @@ holdback compares what the agent said with what it ran and changed. Whatever doe
 holdback
 ```
 
-Run it in a Git repository. The page lists the sessions that Claude Code, Codex and OpenCode saved for this repository, and opens the one that needs you most. This needs neither the proxy nor hook mode, and it covers Codex with a ChatGPT sign-in too.
+Run it in a Git repository. The page lists the sessions that Claude Code, Codex and OpenCode saved for this repository, and opens the one that needs you most. This needs neither the proxy nor hook mode, and it covers Codex with a ChatGPT sign-in too. The bottom left corner leads to [your other projects](several-agents.md).
 
 ![The agent says that all tests pass. Yellow marks npm test, which has to run again, line 10 of discount.rs, which no test reaches, and ci.yml, which the agent did not mention.](../oversight-demo.gif)
 

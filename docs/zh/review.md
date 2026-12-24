@@ -8,7 +8,7 @@ holdback 把 agent 说的话，和它运行过的、改过的逐一对照。对�
 holdback
 ```
 
-在 Git 仓库里运行。页面列出 Claude Code、Codex 和 OpenCode 为这个仓库保存的会话，并打开最需要你看的那个。这不需要代理，也不需要钩子模式，用 ChatGPT 登录的 Codex 同样能看。
+在 Git 仓库里运行。页面列出 Claude Code、Codex 和 OpenCode 为这个仓库保存的会话，并打开最需要你看的那个。这不需要代理，也不需要钩子模式，用 ChatGPT 登录的 Codex 同样能看。左下角可以切换到[其他项目](several-agents.md)。
 
 ![agent 说全部测试通过。黄色标出需要重跑的 npm test、discount.rs 里没有测试执行到的第 10 行，以及 agent 没有提到的 ci.yml。](../oversight-demo.zh-CN.gif)
 

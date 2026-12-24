@@ -6,16 +6,16 @@ import { useLeave } from "./motion";
 import { L } from "./words";
 
 /* What the page says after an action: one line at the bottom, read out as well. */
-type Note = { text: string; undo?: () => void; bad?: boolean; n: number };
+type Note = { text: string; more?: [name: string, go: () => void]; bad?: boolean; n: number };
 let note: Note | null = null;
 let said = 0;
 let timer = 0;
 let listen = () => {};
 
-export function tell(text: string, more: Omit<Note, "text" | "n"> = {}) {
+export function tell(text: string, how: Omit<Note, "text" | "n"> = {}) {
   clearTimeout(timer);
-  note = { text, ...more, n: ++said };
-  timer = window.setTimeout(quiet, more.undo ? 6000 : 4200);
+  note = { text, ...how, n: ++said };
+  timer = window.setTimeout(quiet, how.more ? 6000 : 4200);
   listen();
 }
 
@@ -31,20 +31,20 @@ const subscribe = (f: () => void) => {
   };
 };
 
-function Toast({ text, bad, undo }: Note) {
+function Toast({ text, bad, more }: Note) {
   const ref = useLeave<HTMLDivElement>();
   return (
     <div ref={ref} className="toast">
       <Icon name={bad ? "cross" : "check"} />
       <span>{text}</span>
-      {undo && (
+      {more && (
         <button
           onClick={() => {
             quiet();
-            undo();
+            more[1]();
           }}
         >
-          {L("Undo", "撤销")}
+          {more[0]}
         </button>
       )}
     </div>
