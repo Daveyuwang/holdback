@@ -1623,6 +1623,14 @@ mod tests {
         }
     }
 
+    /// How long this thread has run, in seconds.
+    fn processor_time() -> f64 {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the clock of the calling thread is always there, and `time` is a place for one time.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+        time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
+    }
+
     /// A minified file is one line with thousands of fields. The rules read each of them once, and not the whole line again for each.
     #[test]
     fn a_long_line_takes_time_in_proportion() {
@@ -1640,15 +1648,15 @@ mod tests {
             |_| "a::b1::".into(),
         ];
         for kind in kinds {
-            // other work takes the processor too, so the fastest of five looks at each length counts
+            // Other work takes the processor too, so only the time that this thread had it counts, in the fastest of five looks.
             let looks = [750, 6_000].map(|fields| {
                 let text: String = (0..fields).map(kind).collect();
                 let word = |(at, word): (usize, &str)| Span { start: at, end: at + word.len(), label: "secret".into() };
                 let words: Vec<Span> = text.match_indices(char::is_numeric).map(word).step_by(3).collect();
                 let look = |_| {
-                    let began = std::time::Instant::now();
+                    let began = processor_time();
                     super::refine(&text, &words);
-                    began.elapsed().as_secs_f64()
+                    processor_time() - began
                 };
                 (0..5).map(look).fold(f64::MAX, f64::min)
             });
