@@ -350,12 +350,15 @@ fn a_waiting_hook_leaves_when_it_is_no_longer_needed() {
     c.hear("SessionEnd", json!({}));
 }
 
+/// The hook runs as `hooks.json` lists it, because on Linux a process that runs a script has the name of the script.
 /// `claude -p` waits for its hooks before it exits, so there the hook that waits must not.
 #[test]
 fn a_run_that_answers_one_prompt_ends_at_once() {
     let c = Client::new("oneshot");
     let mut run = c.command("perl");
-    run.args(["-e", "exit(system(@ARGV[1..$#ARGV]) >> 8)", "--", "-p", "/bin/sh"]).arg(plugin().join("hooks/next.sh")).arg("wait");
+    let hooks = listed("Stop");
+    let wait = hooks.iter().filter_map(|hook| hook["command"].as_str()).find(|command| command.ends_with("wait")).unwrap();
+    run.args(["-e", "exit(system(@ARGV[1..$#ARGV]) >> 8)", "--", "-p", "/bin/sh", "-c", wait]);
     let mut child = c.start(run, &c.event("Stop", json!({})));
     within("a single run", Duration::from_secs(5), || child.try_wait().unwrap().is_some());
     assert_eq!(child.wait().unwrap().code(), Some(0));

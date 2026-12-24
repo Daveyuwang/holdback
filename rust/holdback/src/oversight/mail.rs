@@ -352,17 +352,19 @@ fn stays_open(command: &str, entry: &str) -> bool {
     matches!(entry, "claude-desktop" | "claude-vscode") && has("--input-format") && command.contains("stream-json")
 }
 
-/// The process that runs the hook, past the shells in between, with its command line.
+/// The process that runs the hook, past the shells in between, with its command line. Linux names a process that runs a
+/// script after the script, so a shell shows only in the command line.
 fn client() -> Option<(i32, String)> {
     let ask = |pid: i32, what: &str| {
-        let out = std::process::Command::new("ps").args(["-o", what, "-p", &pid.to_string()]).output().ok()?;
+        let out = std::process::Command::new("ps").args(["-ww", "-o", what, "-p", &pid.to_string()]).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
     let mut pid = parent();
     for _ in 0..5 {
-        let name = ask(pid, "comm=")?;
-        if !matches!(name.rsplit('/').next().unwrap_or("").trim_start_matches('-'), "sh" | "bash" | "zsh" | "dash") {
-            return Some((pid, ask(pid, "command=")?));
+        let command = ask(pid, "command=")?;
+        let program = command.split_whitespace().next().unwrap_or("");
+        if !matches!(program.rsplit('/').next().unwrap_or("").trim_start_matches('-'), "sh" | "bash" | "zsh" | "dash") {
+            return Some((pid, command));
         }
         pid = ask(pid, "ppid=")?.parse().ok()?;
     }

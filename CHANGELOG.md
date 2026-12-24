@@ -15,6 +15,8 @@ Hook mode, the protection in the Claude desktop app, no longer stands between yo
   [Tools in hook mode](docs/en/claude-code.md#tools-in-hook-mode)
 - **Checked with the newest Claude Code every day.** Hook mode depends on how Claude Code calls it, and a new version comes
   almost every day. The check runs every tool with a made-up provider and needs no account.
+- **Fix: on Linux `claude -p` ends again.** With the plugin installed it did its work and then waited forever, since 1.1.0. The
+  new daily check found this on its first run.
 - **Fix:** `holdback doctor` no longer asks for a newer Claude Code in a terminal that goes through the proxy.
 
 ## 1.2.0
