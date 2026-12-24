@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.1
+
+Hook mode, the protection in the Claude desktop app, no longer stands between you and your tools.
+
+- **What you type is sent as you typed it.** 1.2.0 replaced names and addresses in your own words too. The agent could not look
+  up the person you asked about, and a mail or calendar tool got `[PRIVATE_EMAIL_2]` as the address. Of 5,808 messages of its
+  maintainer it would have changed 758, most of them for a name. Now it replaces only keys, passwords, the numbers of cards,
+  bank accounts and identity documents, and what is on your replace list. What you paste is still checked like a file, and so is
+  the prompt of a program. [What you type](docs/en/claude-code.md#what-you-type)
+- **MCP tools get the values that they need.** In hook mode they always got placeholders, so the agent could not find a customer
+  whom the same server had listed a moment ago. Now a server gets what you typed or pasted and what it returned itself in the
+  session. A value from a file on your computer stays there until you name it.
+  [Tools in hook mode](docs/en/claude-code.md#tools-in-hook-mode)
+- **Checked with the newest Claude Code every day.** Hook mode depends on how Claude Code calls it, and a new version comes
+  almost every day. The check runs every tool with a made-up provider and needs no account.
+- **Fix:** `holdback doctor` no longer asks for a newer Claude Code in a terminal that goes through the proxy.
+
 ## 1.2.0
 
 A milestone. In the Claude desktop app holdback now checks each request as a whole, not only what tools return, and its list of
