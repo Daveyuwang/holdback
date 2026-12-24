@@ -1005,7 +1005,7 @@ fn grep(tool: &str, words: &[String]) -> Option<Grep> {
                         'i' => any_case = "(?i)",
                         'E' | 'P' => extended = true,
                         'F' => fixed = true,
-                        'A' | 'B' | 'C' => around = true,
+                        'A'..='C' => around = true,
                         'c' | 'q' | 'l' | 'L' | 'o' | 'n' | 'm' => return None,
                         _ => {}
                     }
