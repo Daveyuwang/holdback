@@ -17,6 +17,7 @@ pub mod scribe;
 pub mod steer;
 pub mod trace;
 pub mod watch;
+pub mod writes;
 #[cfg(test)]
 mod contrib;
 

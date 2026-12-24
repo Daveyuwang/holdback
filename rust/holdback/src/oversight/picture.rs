@@ -803,7 +803,7 @@ mod tests {
         std::fs::write(dir.join("src/total.rs"), code.replace("items.iter().sum()", "0 // rewritten by hand")).unwrap();
         git(&dir, START + 50_000, &["commit", "-qam", "By hand"]);
         let repo = RepoContext::discover(&dir);
-        let later = Later { commits: repo.commits_since(START + 40).iter().flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
+        let later = Later { commits: repo.commits().iter().filter(|c| c.at >= START + 40).flat_map(|c| c.files.iter().map(|f| (f.clone(), c.at))).collect(), ..Default::default() };
         let v = View::new(Arc::new(trace), &repo, &OversightConfig::default(), None, &later, vec![], START, START + 90_000);
         assert!(v.lines("src/total.rs", true)["lines"].as_array().unwrap().iter().any(|l| l[2].as_str().unwrap().contains("min(900)")));
         assert!(v.items.is_empty(), "{:?}", v.items);

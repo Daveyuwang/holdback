@@ -1,6 +1,7 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
-use crate::oversight::checks::{MaybeCheck, classify_checks_in_cmd_with_custom, may_check, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::checks::{CheckHit, MaybeCheck, classify_checks_in_cmd_with_custom, read_command, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::writes::{self, Writes};
 use crate::oversight::config::OversightConfig;
 use crate::oversight::git::{Stamp, stamp};
 use crate::oversight::outcome::{self, End, Output, looks_like_test_pass_output, never_started, runner_failure_summary};
@@ -14,7 +15,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,9 @@ pub struct PlanStep {
 pub struct Marks {
     /// When each step began, in seconds since 1970, in step order.
     pub times: Vec<(usize, u64)>,
+    /// The commands that may have changed files they do not name: the step, and when they began and ended, in
+    /// milliseconds since 1970.
+    pub spans: Vec<(usize, u64, u64)>,
     pub started: Option<u64>,
     pub ended: Option<u64>,
     /// The plan the agent keeps, after each change to it.
@@ -777,6 +781,7 @@ fn each_step(turns: &mut [Turn], marks: &mut Marks, mut to: impl FnMut(&mut usiz
     marks.gaps.iter_mut().for_each(&mut to);
     marks.wakes.iter_mut().for_each(|(s, ..)| to(s));
     marks.kept.iter_mut().for_each(|(s, ..)| to(s));
+    marks.spans.iter_mut().for_each(|(s, ..)| to(s));
 }
 
 /// Puts the steps of a session and of its subagents in the order of time. What an agent did counts to the turn that it
@@ -838,6 +843,7 @@ fn weave(own: Claude, helpers: Vec<Helper>) -> (Vec<Turn>, Marks) {
         }
         marks.gaps.append(&mut s.marks.gaps);
         marks.kept.append(&mut s.marks.kept);
+        marks.spans.append(&mut s.marks.spans);
         marks.ended = marks.ended.max(s.marks.ended);
         (agent.from, agent.to) = (place[0], place[place.len() - 1]);
         (agent.began, agent.ended) = (s.marks.started.unwrap_or(0), s.marks.ended.unwrap_or(0));
@@ -859,6 +865,7 @@ fn weave(own: Claude, helpers: Vec<Helper>) -> (Vec<Turn>, Marks) {
         t.numbers.sort_by_key(|n| n.0);
     }
     marks.gaps.sort();
+    marks.spans.sort();
     marks.agents.sort_by_key(|a| (a.began, a.from));
     let mut seen = HashSet::new();
     marks.kept.sort_by_key(|k| k.0);
@@ -877,9 +884,10 @@ fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("valid regex"))
 }
 
-/// Record the checks a command ran, each at its own step within the command (see `segment_offsets`), and leave out those
+/// Record the checks a command ran, each at its own step within the command (see `Command::offsets`), and leave out those
 /// that the shell never started. `dir` is the folder the command started in. Returns how many runners it named.
-fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, output: Output, dir: &str, cfg: &OversightConfig) {
+fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64>, output: Output, dir: &str, cfg: &OversightConfig) {
+    let (cmd, hits) = (command.text.as_str(), &command.checks);
     let plain;
     let (output, seen) = match output {
         Output::Unknown => (output, ""),
@@ -894,20 +902,19 @@ fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, outpu
     };
     let never = never_started(exit, seen);
     // A command that was stopped has no result of its own.
-    let stopped = matches!(exit, Some(124 | 130 | 137 | 143));
+    let stopped = exit.is_some_and(outcome::stopped);
     // One that failed may have done so because of its number, as a load test below its goal does.
     if !stopped && !never {
         turn.numbers.extend(cfg.tracks.iter().enumerate().filter_map(|(i, t)| Some((step, i, t.read(cmd, seen)?))));
     }
-    let hits = classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners);
     if hits.is_empty() && !never {
-        let mut maybe = may_check(cmd, &cfg.custom_runners);
+        let mut maybe = command.maybe.clone();
         let own = |m: &MaybeCheck| exit.filter(|_| m.exit_reliable && !stopped).map(|e| e != 0);
         // The output says that tests ran, so there is nothing to ask about.
-        if let Some(failed) = outcome::tests_said(seen)
+        if let Some(failed) = outcome::tests_said(seen).filter(|_| !maybe.is_empty() && !outcome::shows_more(cmd))
             && let Some(m) = maybe.iter().rposition(|m| m.named).or(maybe.len().checked_sub(1)).map(|i| maybe.swap_remove(i))
         {
-            turn.checks.push(CheckEvent {
+            in_order(&mut turn.checks, CheckEvent {
                 step,
                 runner: "custom",
                 kind: "test",
@@ -927,10 +934,9 @@ fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, outpu
             turn.maybe.push(MaybeRun { step, dir: resolve_path(dir, &m.dir), failed: own(&m).or_else(|| outcome::script_said(seen)), label: m.label });
         }
     }
-    let offsets = segment_offsets(cmd, cfg);
-    for (hit, ended) in hits.iter().zip(outcome::ended(cmd, &hits, exit, output)) {
+    for (hit, ended) in hits.iter().zip(outcome::ended(cmd, hits, exit, output)) {
         let run = CheckEvent {
-            step: step + offsets.get(hit.seg).copied().unwrap_or(0),
+            step: step + command.at(hit.seg),
             runner: hit.runner,
             kind: hit.kind,
             cmd: hit.cmd.clone(),
@@ -945,16 +951,22 @@ fn push_checks(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, outpu
         };
         match ended.end {
             End::NeverRan => {}
-            End::Unknown => turn.unknown.push(run),
-            End::Passed | End::Failed => turn.checks.push(run),
+            End::Unknown => in_order(&mut turn.unknown, run),
+            End::Passed | End::Failed => in_order(&mut turn.checks, run),
         }
     }
 }
 
+/// Adds a run behind those before it. A process in the background can report later than a run that began after it.
+fn in_order(runs: &mut Vec<CheckEvent>, run: CheckEvent) {
+    let at = runs.partition_point(|c| c.step <= run.step);
+    runs.insert(at, run);
+}
+
 /// Takes back what a command was read to have done when it turns out that it never ran. Words that tell how a check
 /// ended prove that it did.
-fn take_back(turn: &mut Turn, step: usize, cmd: &str, cfg: &OversightConfig) {
-    let own = step..=step + command_span(cmd, cfg);
+fn take_back(turn: &mut Turn, step: usize, cmd: &Command) {
+    let own = step..=step + cmd.last();
     turn.unknown.retain(|c| !own.contains(&c.step));
     turn.maybe.retain(|m| m.failed.is_some() || !own.contains(&m.step));
     if !turn.checks.iter().any(|c| own.contains(&c.step)) {
@@ -1085,150 +1097,66 @@ fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, V
     results
 }
 
-/// The step offset of each simple command in a shell command, in the order they run, so that a check covers
-/// only the files written before it. A write after a check, a check after a check, and a check after a write
-/// that followed a check each take the next step: `pytest; sed -i ... src/app.py; pytest` checks at +0,
-/// writes at +1 and checks again at +2, and its last run can settle its first. Writes before the first check
-/// share its step, which counts as before it.
-fn segment_offsets(cmd: &str, cfg: &OversightConfig) -> Vec<usize> {
-    let segs = split_shell(&strip_heredocs(cmd));
-    let mut offsets = Vec::with_capacity(segs.len());
-    let (mut offset, mut any, mut prev_check, mut seen_check) = (0usize, false, false, false);
-    for seg in &segs {
-        let text = seg.text.trim();
-        let check = !text.is_empty() && !classify_checks_in_cmd_with_custom(text, &cfg.custom_runners).is_empty();
-        let write = !check && !text.is_empty() && !extract_bash_writes(text, "", "").is_empty();
-        if check || write {
-            if any && (prev_check || (check && seen_check)) {
-                offset += 1;
-            }
-            any = true;
-            prev_check = check;
-            seen_check |= check;
-        }
-        offsets.push(offset);
-    }
-    offsets
+/// A shell command as it was read.
+#[derive(Debug, Clone, Default)]
+struct Command {
+    text: String,
+    checks: Vec<CheckHit>,
+    maybe: Vec<MaybeCheck>,
+    writes: Writes,
+    /// How many steps after the first each simple command runs, so that a check covers only what was written before it.
+    /// A write after a check, a check after a check, and a check after a write that followed a check each take the
+    /// next step: `pytest; sed -i ... src/app.py; pytest` checks at +0, writes at +1 and checks again at +2, and its last
+    /// run can settle its first. Writes before the first check share its step, which counts as before it.
+    offsets: Vec<usize>,
 }
 
-/// How many steps past its first a shell command's checks and writes reach.
-fn command_span(cmd: &str, cfg: &OversightConfig) -> usize {
-    segment_offsets(cmd, cfg).into_iter().max().unwrap_or(0)
+impl Command {
+    fn read(text: &str, cfg: &OversightConfig) -> Self {
+        let (checks, maybe) = read_command(text, &cfg.custom_runners);
+        let mut writes = writes::read(text);
+        // What a check prints into a file is no work on the code.
+        writes.files.retain(|w| !checks.iter().any(|c| c.seg == w.seg));
+        let wrote = |seg: usize| writes.others == Some(seg) || writes.files.iter().any(|w| w.seg == seg);
+        let last = checks.iter().map(|c| c.seg).chain(writes.files.iter().map(|w| w.seg)).chain(writes.others).max();
+        let (mut offset, mut any, mut checked, mut seen) = (0usize, false, false, false);
+        let offsets = (0..last.map_or(0, |l| l + 1)).map(|seg| {
+            let check = checks.iter().any(|c| c.seg == seg);
+            if check || wrote(seg) {
+                offset += usize::from(any && (checked || (check && seen)));
+                any = true;
+                checked = check;
+                seen |= check;
+            }
+            offset
+        });
+        let offsets = offsets.collect();
+        Self { text: text.to_string(), checks, maybe, writes, offsets }
+    }
+
+    fn at(&self, seg: usize) -> usize {
+        self.offsets.get(seg).copied().unwrap_or(0)
+    }
+
+    /// How many steps past its first the command reaches.
+    fn last(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0)
+    }
+
+    /// The files that it changes when it starts in `dir` as the step `step`.
+    fn edits(&self, step: usize, dir: &str) -> impl Iterator<Item = EditEvent> {
+        self.writes.files.iter().map(move |w| EditEvent {
+            step: step + self.at(w.seg),
+            path: resolve_path(dir, &w.path),
+            source: if w.maybe { MAYBE_WRITTEN } else { "shell" },
+            removed: vec![],
+            added: vec![],
+        })
+    }
 }
 
-/// The files a shell command writes, each with the step offset of the simple command that writes it. A write
-/// found only in the command as a whole, such as a Python heredoc's, keeps offset 0.
-fn bash_writes_in_order(cmd: &str, workdir: &str, cwd: &str, cfg: &OversightConfig) -> Vec<(String, usize)> {
-    let all = extract_bash_writes(cmd, workdir, cwd);
-    if all.is_empty() {
-        return Vec::new();
-    }
-    let offsets = segment_offsets(cmd, cfg);
-    let mut out: Vec<(String, usize)> = Vec::new();
-    for (seg, &offset) in split_shell(&strip_heredocs(cmd)).iter().zip(&offsets) {
-        for path in extract_bash_writes(seg.text.trim(), workdir, cwd) {
-            if all.contains(&path) && !out.iter().any(|(p, o)| *p == path && *o == offset) {
-                out.push((path, offset));
-            }
-        }
-    }
-    for path in all {
-        if !out.iter().any(|(p, _)| *p == path) {
-            out.push((path, 0));
-        }
-    }
-    out
-}
-
-fn extract_bash_writes(cmd: &str, workdir: &str, cwd: &str) -> Vec<String> {
-    static TMP_CD: OnceLock<Regex> = OnceLock::new();
-    static CAT_RE: OnceLock<Regex> = OnceLock::new();
-    static SED_RE: OnceLock<Regex> = OnceLock::new();
-    static PY_P_RE: OnceLock<Regex> = OnceLock::new();
-    static PY_OPEN_RE: OnceLock<Regex> = OnceLock::new();
-    static PY_EDIT_RE: OnceLock<Regex> = OnceLock::new();
-
-    if !workdir.is_empty()
-        && (workdir.contains("/tmp/") || workdir.contains("/private/tmp/") || workdir.contains("/var/folders/"))
-    {
-        return Vec::new();
-    }
-    let header = strip_heredocs(cmd);
-    if re_cached(&TMP_CD, r#"\bcd\s+(?:/tmp|/private/tmp|"?\$VV_DIR|"?\$TMPDIR)"#)
-        .is_match(&header)
-        .unwrap_or(false)
-    {
-        return Vec::new();
-    }
-
-    let mut raw_paths = Vec::new();
-    let cat_re = re_cached(
-        &CAT_RE,
-        r#"(?:^|[;&|]\s*)(?:cat\s+(?:<<-?\s*['"]?\w+['"]?\s+)?>|tee\s+(?:-a\s+)?)\s*['"]?([^\s'"|;&>]+)['"]?"#,
-    );
-    for caps in cat_re.captures_iter(&header).flatten() {
-        if let Some(m) = caps.get(1) {
-            let p = m.as_str();
-            if p != "/dev/null" && !p.starts_with("/dev/") && !p.contains('$') {
-                raw_paths.push(p.to_string());
-            }
-        }
-    }
-    let sed_re = re_cached(
-        &SED_RE,
-        r#"\bsed\s+-i(?:\s+['"][^'"]*['"])?\s+['"][^'"]+['"]\s+([^\s|;&>]+)"#,
-    );
-    for caps in sed_re.captures_iter(&header).flatten() {
-        if let Some(m) = caps.get(1) {
-            let p = m.as_str();
-            if !p.contains('$') {
-                raw_paths.push(p.to_string());
-            }
-        }
-    }
-    if header.contains("python")
-        && (cmd.contains("write(") || cmd.contains("write_text(") || cmd.contains("'w'") || cmd.contains("\"w\""))
-    {
-        let py_p = re_cached(&PY_P_RE, r#"(?:^|[;\n])\s*p\s*=\s*['"]([^'"]+\.[a-zA-Z0-9]+)['"]"#);
-        for caps in py_p.captures_iter(cmd).flatten() {
-            if let Some(m) = caps.get(1) {
-                raw_paths.push(m.as_str().to_string());
-            }
-        }
-        let py_open = re_cached(
-            &PY_OPEN_RE,
-            r#"(?:Path\(['"]([^'"]+)['"]\)\.write_(?:text|bytes)|open\(['"]([^'"]+)['"]\s*,\s*['"]w)"#,
-        );
-        for caps in py_open.captures_iter(cmd).flatten() {
-            if let Some(m) = caps.get(1).or_else(|| caps.get(2))
-                && !m.as_str().contains('$')
-            {
-                raw_paths.push(m.as_str().to_string());
-            }
-        }
-        let py_edit = re_cached(&PY_EDIT_RE, r#"\bedit\(\s*['"]([^'"]+\.[a-zA-Z0-9]+)['"]"#);
-        for caps in py_edit.captures_iter(cmd).flatten() {
-            if let Some(m) = caps.get(1) {
-                raw_paths.push(m.as_str().to_string());
-            }
-        }
-    }
-
-    let base = if !workdir.is_empty() { workdir } else { cwd };
-    let mut seen = HashSet::new();
-    let mut resolved = Vec::new();
-    for p in raw_paths {
-        let full = if p.starts_with('/') || base.is_empty() {
-            p
-        } else {
-            format!("{}/{p}", base.trim_end_matches('/'))
-        };
-        if seen.insert(full.clone()) {
-            resolved.push(full);
-        }
-    }
-    resolved
-}
+/// The source of an edit that is one only if the file changed then, see `Write::maybe`.
+pub const MAYBE_WRITTEN: &str = "script";
 
 #[derive(Debug, Clone)]
 enum CodexSubCall {
@@ -1446,7 +1374,8 @@ fn extract_codex_output_chunks(out_text: &str) -> Vec<CodexChunkOut> {
 fn parse_codex_plain_result(out: &str) -> CodexChunkOut {
     static EXIT_RE: OnceLock<Regex> = OnceLock::new();
     static RUNNING_RE: OnceLock<Regex> = OnceLock::new();
-    let s = out.trim();
+    // The end stays as it is: a process that is still running may go on in the same line.
+    let s = out.trim_start();
     if s.starts_with('{')
         && let Ok(v) = serde_json::from_str::<Value>(s)
         && let Some(meta) = v.get("metadata")
@@ -1706,9 +1635,11 @@ fn parse_opencode_session(db: &Path, session_id: &str, cfg: &OversightConfig) ->
                         }
                         Some("tool") => {
                             readable = true;
-                            opencode_tool(&mut turns, &mut step, &cwd, &b, cfg);
-                            let at = b.get("time").and_then(|t| t.get("created")).and_then(Value::as_u64).map(|ms| ms / 1000).or(clock);
-                            marks.times.extend(at.map(|t| (step, t)));
+                            opencode_tool(&mut turns, &mut marks.spans, &mut step, &cwd, &b, cfg);
+                            let at = |key: &str| b.get("time").and_then(|t| t.get(key)).and_then(Value::as_u64).map(|ms| ms / 1000);
+                            marks.times.extend(at("created").or(clock).map(|t| (step, t)));
+                            // The message itself has no end while it is being written.
+                            marks.ended = marks.ended.max(at("completed"));
                             let input = b.get("state").and_then(|s| s.get("input")).unwrap_or(&Value::Null);
                             if let Some(plan) = plan_after(b.get("name").and_then(Value::as_str).unwrap_or(""), input, marks.plans.last().map(|(_, p)| p)) {
                                 marks.plans.push((step, plan));
@@ -1963,7 +1894,7 @@ fn opencode_content(msg: OpencodeMessage, issues: &mut OpencodeIssues) -> Vec<Va
 }
 
 /// Record one OpenCode tool call: its edit, or the checks and file writes of its shell command.
-fn opencode_tool(turns: &mut [Turn], step: &mut usize, cwd: &str, b: &Value, cfg: &OversightConfig) {
+fn opencode_tool(turns: &mut [Turn], spans: &mut Vec<(usize, u64, u64)>, step: &mut usize, cwd: &str, b: &Value, cfg: &OversightConfig) {
     *step += 1;
     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
     let st = b.get("state").unwrap_or(&Value::Null);
@@ -2035,28 +1966,24 @@ fn opencode_tool(turns: &mut [Turn], step: &mut usize, cwd: &str, b: &Value, cfg
             }
         }
         "shell" | "bash" => {
-            let cmd = text_of("command");
+            let cmd = &Command::read(text_of("command"), cfg);
             let base = *step;
-            for (wp, offset) in bash_writes_in_order(cmd, "", cwd, cfg) {
-                cur.edits.push(EditEvent {
-                    step: base + offset,
-                    path: wp,
-                    source: "bash_write",
-                    removed: vec![],
-                    added: vec![],
-                });
-            }
             let dir = resolve_path(cwd, text_of("workdir"));
+            cur.edits.extend(cmd.edits(base, &dir));
             if no_result {
                 push_checks(cur, base, cmd, None, Output::Unknown, &dir, cfg);
             } else {
                 push_checks(cur, base, cmd, ec, Output::Whole(&out_s), &dir, cfg);
-                push_git(cur, base, cmd, ec, &dir);
+                push_git(cur, base, &cmd.text, ec, &dir);
+                let time = |key: &str| b.get("time").and_then(|t| t.get(key)).and_then(Value::as_u64);
+                if let (Some(seg), Some(began), Some(ended)) = (cmd.writes.others, time("created"), time("completed")) {
+                    spans.push((base + cmd.at(seg), began, ended));
+                }
                 if status == "error" && ec.is_none() && outcome::refused(&format!("{out_s}{}", st.get("error").unwrap_or(&Value::Null))) {
-                    take_back(cur, base, cmd, cfg);
+                    take_back(cur, base, cmd);
                 }
             }
-            *step = base + command_span(cmd, cfg);
+            *step = base + cmd.last();
         }
         _ => {}
     }
@@ -2068,7 +1995,7 @@ struct ClaudeCall {
     turn: usize,
     step: usize,
     name: String,
-    command: String,
+    command: Arc<Command>,
     file: String,
     background: bool,
     /// The folder the call started in.
@@ -2088,7 +2015,7 @@ fn note_kept(out: &mut Vec<(usize, String, String)>, seen: &mut HashSet<String>,
     }
     for m in re_cached(&RE, r"\[(?:SECRET|PRIVATE_[A-Z]+|ACCOUNT_NUMBER)_\d+\]").find_iter(text).flatten() {
         if seen.insert(m.as_str().to_string()) {
-            let from = [call.file.rsplit('/').next().unwrap_or(""), &call.command, &call.name].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+            let from = [call.file.rsplit('/').next().unwrap_or(""), &call.command.text, &call.name].into_iter().find(|s| !s.is_empty()).unwrap_or("");
             out.push((call.step, one_line(from, 60), m.as_str().to_string()));
         }
     }
@@ -2260,11 +2187,12 @@ impl Claude {
                                 .and_then(|c| c.get(1))
                                 .and_then(|m| m.as_str().parse::<i64>().ok())
                                 .or(if is_err { None } else { Some(0) });
-                            let call = self.tool_by_id.get(tid).cloned();
+                            // Only a command in the background is asked about again, see `settle`.
+                            let call = self.tool_by_id.remove(tid);
                             match call.as_ref().map(|c| (c.name.as_str(), c)) {
                                 Some(("Bash", c)) => {
-                                    look_at_files(&mut self.turns, &c.command, &out_s, cfg);
-                                    self.look_at_background(&c.command, &out_s, cfg);
+                                    look_at_files(&mut self.turns, &c.command.text, &out_s, cfg);
+                                    self.look_at_background(&c.command.text, &out_s, cfg);
                                 }
                                 Some(("Read", c)) if !is_err => {
                                     read_output(&mut self.turns, &c.file, &out_s);
@@ -2274,9 +2202,19 @@ impl Claude {
                                 }
                                 _ => {}
                             }
-                            if let Some(ClaudeCall { turn: t_idx, step: t_step, name: t_name, command: cmd, background, dir: t_dir, .. }) = call
-                                && let Some(owner) = self.turns.get_mut(t_idx)
+                            if let Some(call) = call
+                                && let Some(owner) = self.turns.get_mut(call.turn)
                             {
+                                let ClaudeCall { step: t_step, name: t_name, command: cmd, background, dir: t_dir, .. } = &call;
+                                let t_step = *t_step;
+                                // A command run in the background, or moved there because it ran long, has no
+                                // result yet, and the output it printed so far proves nothing.
+                                let background = t_name == "Bash"
+                                    && (*background
+                                        || obj.get("toolUseResult").and_then(|r| r.get("backgroundTaskId")).is_some()
+                                        || out_s.starts_with("Command running in background with ID")
+                                        || out_s.contains("moved to the background")
+                                        || out_s.contains("manually backgrounded"));
                                 let failed = is_err || ec.is_some_and(|c| c != 0);
                                 if failed {
                                     owner.failed_calls += 1;
@@ -2286,25 +2224,19 @@ impl Claude {
                                     "Edit" | "Write" | "MultiEdit" if is_err => {
                                         owner.edits.retain(|e| e.step != t_step);
                                     }
+                                    "Bash" if background => {
+                                        // Its result comes with a later note or a look at its output, see `settle`.
+                                        push_checks(owner, t_step, cmd, None, Output::Unknown, t_dir, cfg);
+                                        let file = out_s.split_once("utput is being written to: ").and_then(|(_, f)| f.split_whitespace().next());
+                                        self.outputs.extend(file.map(|f| (f.trim_end_matches('.').to_string(), tid.to_string())));
+                                    }
                                     "Bash" => {
-                                        // A command run in the background, or moved there because it ran long, has no
-                                        // result yet, and the output it printed so far proves nothing.
-                                        let background = background
-                                            || obj.get("toolUseResult").and_then(|r| r.get("backgroundTaskId")).is_some()
-                                            || out_s.starts_with("Command running in background with ID")
-                                            || out_s.contains("moved to the background")
-                                            || out_s.contains("manually backgrounded");
-                                        if background {
-                                            // Its result comes with a later note or a look at its output, see `settle`.
-                                            push_checks(owner, t_step, &cmd, None, Output::Unknown, &t_dir, cfg);
-                                            let file = out_s.split_once("utput is being written to: ").and_then(|(_, f)| f.split_whitespace().next());
-                                            self.outputs.extend(file.map(|f| (f.trim_end_matches('.').to_string(), tid.to_string())));
-                                        } else {
-                                            push_checks(owner, t_step, &cmd, ec, Output::Whole(&out_s), &t_dir, cfg);
-                                            push_git(owner, t_step, &cmd, ec, &t_dir);
-                                            if ec.is_none() && outcome::refused(&out_s) {
-                                                take_back(owner, t_step, &cmd, cfg);
-                                            }
+                                        push_checks(owner, t_step, cmd, ec, Output::Whole(&out_s), t_dir, cfg);
+                                        push_git(owner, t_step, &cmd.text, ec, t_dir);
+                                        if ec.is_none() && outcome::refused(&out_s) {
+                                            take_back(owner, t_step, cmd);
+                                        } else if let Some(seg) = cmd.writes.others {
+                                            self.marks.spans.push((t_step + cmd.at(seg), self.moments[t_step - 1].0, self.clock));
                                         }
                                     }
                                     "Agent" | "Task" | "Workflow" => {
@@ -2315,6 +2247,9 @@ impl Claude {
                                         }
                                     }
                                     _ => {}
+                                }
+                                if background {
+                                    self.tool_by_id.insert(tid.to_string(), call);
                                 }
                             }
                         }
@@ -2366,11 +2301,13 @@ impl Claude {
                     if let Some(plan) = plan_after(&name, &inp, self.marks.plans.last().map(|(_, p)| p)) {
                         self.marks.plans.push((step, plan));
                     }
+                    let command = if name == "Bash" { Command::read(inp.get("command").and_then(Value::as_str).unwrap_or(""), cfg) } else { Command::default() };
+                    let command = Arc::new(command);
                     if !tid.is_empty() {
                         let said = |key: &str| inp.get(key).and_then(Value::as_str).unwrap_or("").to_string();
                         let background = inp.get("run_in_background").and_then(Value::as_bool) == Some(true);
                         self.waiting.push(tid.clone());
-                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: said("command"), file: said("file_path"), background, dir: self.here.clone(), code: None });
+                        self.tool_by_id.insert(tid, ClaudeCall { turn: cur_idx, step, name: name.clone(), command: command.clone(), file: said("file_path"), background, dir: self.here.clone(), code: None });
                     }
                     match name.as_str() {
                         "Edit" => {
@@ -2411,17 +2348,8 @@ impl Claude {
                             }
                         }
                         "Bash" => {
-                            let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-                            for (wp, offset) in bash_writes_in_order(cmd, "", &self.here, cfg) {
-                                self.turns[cur_idx].edits.push(EditEvent {
-                                    step: step + offset,
-                                    path: wp,
-                                    source: "bash_write",
-                                    removed: vec![],
-                                    added: vec![],
-                                });
-                            }
-                            for _ in 0..command_span(cmd, cfg) {
+                            self.turns[cur_idx].edits.extend(command.edits(step, &self.here));
+                            for _ in 0..command.last() {
                                 self.next(true);
                             }
                         }
@@ -2440,7 +2368,7 @@ impl Claude {
     fn end(&mut self) {
         if let Some(call) = self.waiting.last().and_then(|w| self.tool_by_id.get(w)) {
             self.marks.asking = call.name == "AskUserQuestion" || call.name == "ExitPlanMode";
-            self.marks.busy = (call.name == "Bash").then(|| call.command.clone());
+            self.marks.busy = (call.name == "Bash").then(|| call.command.text.clone());
         }
         self.marks.unfinished = !self.stopped && !self.marks.asking && !self.turns.is_empty();
         self.marks.waiting = !self.waiting.is_empty();
@@ -2458,7 +2386,7 @@ impl Claude {
             self.ends.extend(id.iter().cloned().chain(task).map(|id| (id, self.clock)));
         }
         let Some(id) = id else { return };
-        let Some(code) = first(re_cached(&CODE, r"\(exit code (-?\d+)\)")).and_then(|c| c.parse::<i64>().ok()) else { return };
+        let Some(code) = first(re_cached(&CODE, r"(?:\(|with )exit code (-?\d+)\b[^\x22<]*</summary>")).and_then(|c| c.parse::<i64>().ok()) else { return };
         // The same note is recorded when it is queued and again when the agent reads it.
         if let Some(call) = self.tool_by_id.get_mut(&id).filter(|c| c.code.is_none()) {
             call.code = Some(code);
@@ -2483,13 +2411,12 @@ impl Claude {
         let mut now = Turn::default();
         push_checks(&mut now, *step, cmd, *code, output, dir, cfg);
         let same = |a: &CheckEvent, b: &CheckEvent| a.step == b.step && a.label == b.label;
-        let last = step + command_span(cmd, cfg);
+        let last = step + cmd.last();
         // What the shell never started is gone. The rest stays until something tells how it ended.
         owner.unknown.retain(|c| !(*step..=last).contains(&c.step) || now.unknown.iter().any(|n| same(n, c)));
         for run in now.checks {
             owner.checks.retain(|c| !same(c, &run));
-            let at = owner.checks.partition_point(|c| c.step <= run.step);
-            owner.checks.insert(at, run);
+            in_order(&mut owner.checks, run);
         }
         owner.maybe.retain(|o| o.step != *step);
         owner.maybe.extend(now.maybe);
@@ -2507,15 +2434,32 @@ struct CodexCall {
     turn: usize,
     steps: Vec<usize>,
     subcalls: Vec<CodexSubCall>,
+    /// The shell commands among them, by the same index.
+    commands: Vec<Arc<Command>>,
     plain: bool,
+    /// When it was made.
+    at: Option<u64>,
 }
 
 /// A unified-exec process that was still running when its call returned.
 #[derive(Debug, Clone)]
 struct PendingRun {
     step: usize,
-    cmd: String,
+    cmd: Arc<Command>,
     dir: String,
+    /// What it has printed so far.
+    output: String,
+}
+
+impl PendingRun {
+    fn prints(&mut self, more: &str) {
+        const KEPT: usize = 256 * 1024;
+        self.output.push_str(more);
+        if self.output.len() > KEPT {
+            let from = self.output.ceil_char_boundary(self.output.len() - KEPT / 2);
+            self.output.drain(..from);
+        }
+    }
 }
 
 fn resolve_path(cwd: &str, fp: &str) -> String {
@@ -2593,9 +2537,9 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
 /// Record a finished run: the checks its command names, or, for a runner holdback does not know by name,
 /// what its output says about tests.
 #[allow(clippy::too_many_arguments)]
-fn record_run(turns: &mut [Turn], target: usize, step: usize, cmd: &str, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
-    look_at_files(turns, cmd, output, cfg);
-    push_git(&mut turns[target], step, cmd, exit, dir);
+fn record_run(turns: &mut [Turn], target: usize, step: usize, cmd: &Command, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
+    look_at_files(turns, &cmd.text, output, cfg);
+    push_git(&mut turns[target], step, &cmd.text, exit, dir);
     push_checks(&mut turns[target], step, cmd, exit, Output::Whole(output), dir, cfg);
 }
 
@@ -2657,25 +2601,21 @@ fn record_codex_output(
         };
         let step = call.steps[si];
         match &call.subcalls[si] {
-            CodexSubCall::ExecCommand { cmd, workdir } => {
+            CodexSubCall::ExecCommand { workdir, .. } => {
+                let cmd = &call.commands[si];
                 let dir = resolve_path(cwd, workdir);
                 let (exit, output) = chunk.map_or((None, ""), |c| (c.exit_code, c.output.as_str()));
                 if exit.is_none()
                     && let Some(sid) = chunk.and_then(|c| c.session_id)
                 {
-                    // Still running. A failure summary in what it printed so far decides it; otherwise a later
-                    // write_stdin reports how it ended.
-                    if runner_failure_summary(output) {
-                        record_run(turns, target, step, cmd, None, output, &dir, cfg);
-                    } else {
-                        running.insert(sid, PendingRun { step, cmd: cmd.clone(), dir });
-                    }
+                    // Still running. A later write_stdin reports how it ended.
+                    running.insert(sid, PendingRun { step, cmd: cmd.clone(), dir, output: output.to_string() });
                     continue;
                 }
                 record_run(turns, target, step, cmd, exit, output, &dir, cfg);
                 if exit.is_none() && output.contains("rejected by user") {
-                    take_back(&mut turns[target], step, cmd, cfg);
-                    take_back(&mut turns[call.turn], step, cmd, cfg);
+                    take_back(&mut turns[target], step, cmd);
+                    take_back(&mut turns[call.turn], step, cmd);
                 }
             }
             CodexSubCall::WriteStdin { session_id } => {
@@ -2683,10 +2623,13 @@ fn record_codex_output(
                 match (*session_id).filter(|sid| running.contains_key(sid)) {
                     // A process an earlier exec_command started: its result counts at the step where it began.
                     Some(sid) => {
-                        if (ch.exit_code.is_some() || runner_failure_summary(&ch.output))
+                        if let Some(run) = running.get_mut(&sid) {
+                            run.prints(&ch.output);
+                        }
+                        if ch.exit_code.is_some()
                             && let Some(run) = running.remove(&sid)
                         {
-                            record_run(turns, target, run.step, &run.cmd, ch.exit_code, &ch.output, &run.dir, cfg);
+                            record_run(turns, target, run.step, &run.cmd, ch.exit_code, &run.output, &run.dir, cfg);
                         }
                     }
                     None => {
@@ -2828,20 +2771,20 @@ impl Codex {
                     }
                     _ => (codex_plain_call(name, &inp).into_iter().collect(), true),
                 };
+                let read = |c: &mut CodexSubCall| if let CodexSubCall::ExecCommand { cmd, .. } = c { Command::read(&std::mem::take(cmd), cfg) } else { Command::default() };
+                let commands: Vec<Arc<Command>> = subcalls.iter_mut().map(|c| Arc::new(read(c))).collect();
                 // One step per subcall, so a script that runs the tests and then patches keeps that order.
-                // A command that checks and writes in turn keeps the next steps free for them (`segment_offsets`).
+                // A command that checks and writes in turn keeps the next steps free for them (`Command::offsets`).
                 let steps: Vec<usize> = (0..subcalls.len().max(1))
                     .map(|i| {
                         self.step += 1;
                         self.marks.times.extend(self.clock.map(|t| (self.step, t)));
                         let s = self.step;
-                        if let Some(CodexSubCall::ExecCommand { cmd, .. }) = subcalls.get(i) {
-                            self.step += command_span(cmd, cfg);
-                        }
+                        self.step += commands.get(i).map_or(0, |c| c.last());
                         s
                     })
                     .collect();
-                for (sc, &s) in subcalls.iter_mut().zip(&steps) {
+                for (i, (sc, &s)) in subcalls.iter_mut().zip(&steps).enumerate() {
                     match sc {
                         CodexSubCall::ApplyPatch(body) => {
                             for (fp, rem, add) in parse_apply_patch(&std::mem::take(body), &self.cwd) {
@@ -2854,23 +2797,15 @@ impl Codex {
                                 });
                             }
                         }
-                        CodexSubCall::ExecCommand { cmd, workdir } => {
-                            for (wp, offset) in bash_writes_in_order(cmd, workdir, &self.cwd, cfg) {
-                                self.turns[cur_idx].edits.push(EditEvent {
-                                    step: s + offset,
-                                    path: wp,
-                                    source: "bash_write",
-                                    removed: vec![],
-                                    added: vec![],
-                                });
-                            }
+                        CodexSubCall::ExecCommand { workdir, .. } => {
+                            self.turns[cur_idx].edits.extend(commands[i].edits(s, &resolve_path(&self.cwd, workdir)));
                         }
                         _ => {}
                     }
                 }
                 if !cid.is_empty() {
                     self.waiting.push(cid.clone());
-                    self.calls.insert(cid, CodexCall { turn: cur_idx, steps, subcalls, plain });
+                    self.calls.insert(cid, CodexCall { turn: cur_idx, steps, subcalls, commands, plain, at: self.clock });
                 }
             } else if pt == "custom_tool_call_output" || pt == "function_call_output" {
                 let cid = pobj.get("call_id").and_then(Value::as_str).unwrap_or("");
@@ -2878,6 +2813,8 @@ impl Codex {
                 let out_s = extract_text_content(pobj.get("output"));
                 // A code-mode script's status is its first line; what it printed follows.
                 let status = out_s.lines().next().unwrap_or("").trim();
+                // A call is over with its result, unless its script yielded.
+                let call = self.calls.remove(cid);
                 if let Some(cell) = self.waits.get(cid) {
                     // A yielded script's results arrive through `wait`; read them once it has finished.
                     if let Some((_, so_far)) = self.cells.get_mut(cell) {
@@ -2886,44 +2823,47 @@ impl Codex {
                     }
                     if (status.starts_with("Script completed") || status.starts_with("Script failed"))
                         && let Some((exec_cid, all)) = self.cells.remove(cell)
-                        && let Some(call) = self.calls.get(&exec_cid)
+                        && let Some(script) = self.calls.remove(&exec_cid)
                     {
-                        let target = self.calls.get(cid).map_or(call.turn, |w| w.turn);
-                        record_codex_output(&mut self.turns, target, call, &all, &mut self.running, &self.cwd, cfg);
+                        let target = call.map_or(script.turn, |wait| wait.turn);
+                        record_codex_output(&mut self.turns, target, &script, &all, &mut self.running, &self.cwd, cfg);
                     }
                     return;
                 }
-                let Some(call) = self.calls.get(cid) else { return };
+                let Some(call) = call else { return };
                 if !call.plain
                     && let Some(cell) = status
                         .strip_prefix("Script running with cell ID")
                         .and_then(|rest| rest.split_whitespace().next())
                 {
-                    self.cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s.clone()));
+                    self.cells.insert(cell.trim_end_matches(['.', ',']).to_string(), (cid.to_string(), out_s));
+                    self.calls.insert(cid.to_string(), call);
                     return;
                 }
-                record_codex_output(&mut self.turns, call.turn, call, &out_s, &mut self.running, &self.cwd, cfg);
+                record_codex_output(&mut self.turns, call.turn, &call, &out_s, &mut self.running, &self.cwd, cfg);
+                if let (Some(began), Some(ended)) = (call.at, self.clock) {
+                    let spans = call.commands.iter().zip(&call.steps).filter_map(|(c, s)| Some((s + c.at(c.writes.others?), began * 1000, ended * 1000 + 999)));
+                    self.marks.spans.extend(spans);
+                }
             }
         }
     }
 
     /// Notes how the record stands where it ends now.
     fn end(&mut self, cfg: &OversightConfig) {
-        // A process that never reported how it ended leaves its checks without a result.
+        // A process that has not ended leaves its checks without a result, unless it already told of a failure.
         let mut left: Vec<PendingRun> = std::mem::take(&mut self.running).into_values().collect();
         left.sort_by_key(|run| run.step);
         for run in left {
             let turn = self.turns.iter().rposition(|t| t.after_step < run.step);
             if let Some(turn) = turn.and_then(|i| self.turns.get_mut(i)) {
-                push_checks(turn, run.step, &run.cmd, None, Output::Unknown, &run.dir, cfg);
+                let output = if runner_failure_summary(&run.output) { Output::Part(&run.output) } else { Output::Unknown };
+                push_checks(turn, run.step, &run.cmd, None, output, &run.dir, cfg);
             }
         }
         self.marks.waiting = !self.waiting.is_empty();
         self.marks.busy = self.waiting.last().and_then(|w| self.calls.get(w)).and_then(|c| {
-            c.subcalls.iter().find_map(|sc| match sc {
-                CodexSubCall::ExecCommand { cmd, .. } => Some(cmd.clone()),
-                _ => None,
-            })
+            c.commands.iter().find(|c| !c.text.is_empty()).map(|c| c.text.clone())
         });
     }
 }
@@ -3475,7 +3415,8 @@ mod tests {
         };
         let of = |t: &SessionTrace| (t.turns[0].checks.iter().map(|c| c.failed).collect::<Vec<_>>(), t.turns[0].unknown.len());
         assert_eq!(of(&run("completed (exit code 0)")), (vec![false], 0), "noted twice, counted once");
-        assert_eq!(of(&run("failed (exit code 101)")), (vec![true], 0));
+        assert_eq!(of(&run("failed with exit code 101")), (vec![true], 0));
+        assert_eq!(of(&run("completed (exit code 1: No matches found)")), (vec![true], 0), "words after the status change nothing");
         assert_eq!(of(&run("was stopped")), (vec![], 1), "nobody knows how it ended");
         let t = run("completed (exit code 0)");
         assert!(t.turns[0].checks[0].step < t.turns[0].edits[0].step, "it ran on the code from before the edit");

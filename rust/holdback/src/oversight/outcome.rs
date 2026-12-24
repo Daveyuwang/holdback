@@ -2,7 +2,7 @@
 //! things in one call or send the output to a file, and then the exit status belongs to something else. What the
 //! command printed has to tell: an exit status that an `echo` shows, the line that a tool ends with, or the silence of
 //! a tool that only speaks when something is wrong. What cannot be told stays unknown.
-use crate::oversight::checks::{CheckHit, Group, Sep, ShellSegment, classify_checks_in_cmd_with_custom, groups, split_shell, started, strip_heredocs, tests_ran};
+use crate::oversight::checks::{CheckHit, Group, Sep, ShellSegment, after_keyword, classify_checks_in_cmd_with_custom, groups, split_shell, started, strip_heredocs, tests_ran};
 use fancy_regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -88,18 +88,34 @@ const fn quiet(runner: &'static str, good: &'static str, bad: &'static str, also
     Tool { runner, good, bad, also, quiet: true }
 }
 
-/// How the last line of a run looks that passed, and of one that failed, to see what `grep` leaves of it.
+/// The last lines of a run that passed, and of one that failed, to see what filters leave of them.
 const SAMPLES: &[(&str, &str, &str)] = &[
     ("cargo", "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.50s", "error: could not compile `demo` (lib) due to 1 previous error"),
-    ("cargo test", "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"),
+    (
+        "cargo test",
+        "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n",
+        "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n\nerror: test failed, to rerun pass `--lib`",
+    ),
     ("pytest", "===== 4 passed in 0.10s =====", "===== 1 failed, 3 passed in 0.10s ====="),
     ("unittest", "OK", "FAILED (failures=1)"),
-    ("js test", "      Tests  4 passed (4)", "      Tests  1 failed | 3 passed (4)"),
-    ("js test", "Tests:       4 passed, 4 total", "Tests:       1 failed, 3 passed, 4 total"),
-    ("js test", "# fail 0", "# fail 1"),
-    ("js test", "ℹ fail 0", "ℹ fail 1"),
-    ("go test", "ok  \tdemo/cap\t0.10s", "FAIL\tdemo/cap\t0.10s"),
-    ("ruff", "All checks passed!", "Found 2 errors."),
+    (
+        "js test",
+        " Test Files  2 passed (2)\n      Tests  4 passed (4)\n   Start at  10:12:31\n   Duration  412ms\n\n",
+        " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 3 passed (4)\n   Start at  10:12:31\n   Duration  412ms\n\n",
+    ),
+    (
+        "js test",
+        "Tests:       4 passed, 4 total\nSnapshots:   0 total\nTime:        0.5 s\nRan all test suites.",
+        "Tests:       1 failed, 3 passed, 4 total\nSnapshots:   0 total\nTime:        0.5 s\nRan all test suites.",
+    ),
+    ("js test", "# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 33", "# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 33"),
+    (
+        "js test",
+        "ℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 33",
+        "ℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 33\n\n✖ failing tests:\n\n✖ caps\n  AssertionError [ERR_ASSERTION]: 2 !== 1\n    code: 'ERR_ASSERTION',\n    actual: 2,\n    expected: 1,\n    operator: 'strictEqual'\n  }",
+    ),
+    ("go test", "ok  \tdemo/cap\t0.10s", "FAIL\tdemo/cap\t0.10s\nFAIL"),
+    ("ruff", "All checks passed!", "Found 2 errors.\n[*] 1 fixable with the `--fix` option."),
     ("mypy", "Success: no issues found in 3 source files", "Found 1 error in 1 file (checked 3 source files)"),
     ("pyright", "0 errors, 0 warnings, 0 informations", "1 error, 0 warnings, 0 informations"),
     ("tsc", "", "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'."),
@@ -107,14 +123,21 @@ const SAMPLES: &[(&str, &str, &str)] = &[
     ("js build", "✓ built in 1.20s", "error during build:"),
     ("go build", "", "./cap.go:3:5: undefined: cap"),
     ("go vet", "", "./cap.go:3:5: unreachable code"),
-    ("gradle", "BUILD SUCCESSFUL in 4s", "BUILD FAILED in 4s"),
-    ("maven", "[INFO] BUILD SUCCESS", "[INFO] BUILD FAILURE"),
-    ("xcodebuild", "** BUILD SUCCEEDED **", "** BUILD FAILED **"),
+    ("gradle", "BUILD SUCCESSFUL in 4s\n7 actionable tasks: 7 executed", "BUILD FAILED in 4s\n7 actionable tasks: 7 executed"),
+    (
+        "maven",
+        "[INFO] BUILD SUCCESS\n[INFO] ---\n[INFO] Total time:  2.1 s\n[INFO] Finished at: 10:12:31\n[INFO] ---",
+        "[INFO] BUILD FAILURE\n[INFO] ---\n[INFO] Total time:  2.1 s\n[INFO] Finished at: 10:12:31\n[INFO] ---\n[ERROR] Failed to execute goal",
+    ),
+    ("xcodebuild", "** BUILD SUCCEEDED **\n\n", "** BUILD FAILED **\n\n"),
     ("swift build", "Build complete! (2.31s)", "error: fatalError"),
     ("make", "", "make: *** [lint] Error 1"),
     ("pnpm", "", " ELIFECYCLE  Command failed with exit code 1."),
     ("bun", "", "error: script \"lint\" exited with code 1"),
 ];
+
+/// `# demo/cap` stands above the errors of a package. A headline of a text looks much the same.
+const GO_ERRORS: &str = r"^# \S+/\S+(?: \[\S+\])?$|^# \S+\n\S*(?:\.go:\d+|/link:)|^(?:vet: )?\S+\.go:\d+:\d+: |^go: (?!downloading |finding |extracting )";
 
 const TOOLS: &[Tool] = &[
     says("cargo", r"^\s*Finished (?:`[^`\n]+` profile|dev |release )", r"^error: could not compile ", r"^error(?:\[E\d+\])?: |: error(?:\[E\d+\])?: "),
@@ -122,7 +145,7 @@ const TOOLS: &[Tool] = &[
         "cargo test",
         r"\bresult: ok\. \d+ passed|^\s*Summary \[[^\]\n]*\]\s+\d+ tests? run: \d+ passed",
         r"\bresult: FAILED\b|^\s*Summary \[[^\]\n]*\][^\n]*\b\d+ (?:failed|timed out)",
-        r"\berror: test failed, to rerun\b|\berror: \d+ targets? failed\b",
+        r"\berror: test failed, to rerun\b|\berror: \d+ targets? failed\b|^test \S[^\n]* \.\.\. FAILED\b",
     ),
     says(
         "pytest",
@@ -135,7 +158,7 @@ const TOOLS: &[Tool] = &[
         "js test",
         r"^\s*Tests:?\s+[^\n]*\b\d+ passed\b|^(?:#|ℹ) fail 0$|^\s*\d+ passing\b|^\s*0 fail$",
         r"^\s*Tests:?\s+[^\n]*\b[1-9]\d* failed\b|^(?:#|ℹ) fail [1-9]|^\s*[1-9]\d* failing\b|^\s*[1-9]\d* fail$",
-        r"^\s*FAIL\s+\S+(?:/\S+|\.(?:[cm]?[jt]sx?)\b)|^\s*Test (?:Suites|Files):?\s+[^\n]*\b[1-9]\d* failed\b",
+        r"^\s*FAIL\s+\S+(?:/\S+|\.(?:[cm]?[jt]sx?)\b)|^\s*Test (?:Suites|Files):?\s+[^\n]*\b[1-9]\d* failed\b|^✖ failing tests:|^\s*code: 'ERR_(?:ASSERTION|TEST_FAILURE)'|^\s+at [^\n]*\(node:internal/test_runner/",
     ),
     says("go test", r"^ok\s+\S+\s+(?:[\d.]+s|\(cached\))|^PASS$", r"^FAIL(?:\t\S+[^\n]*)?$", r"^\s*--- FAIL: "),
     says("ruff", r"^All checks passed!|^Found \d+ errors? \(\d+ fixed, 0 remaining\)", r"^Found \d+ errors?(?:\.| \(\d+ fixed, [1-9]\d* remaining\))", ""),
@@ -158,15 +181,15 @@ const TOOLS: &[Tool] = &[
     ),
     says("gradle", r"^BUILD SUCCESSFUL\b", r"^BUILD FAILED\b", ""),
     says("maven", r"\bBUILD SUCCESS$", r"\bBUILD FAILURE$", ""),
-    quiet("go build", "", "", r"^# \S+|^(?:vet: )?\S+\.go:\d+:\d+: |^go: "),
-    quiet("go vet", "", "", r"^# \S+|^(?:vet: )?\S+\.go:\d+:\d+: |^go: "),
+    quiet("go build", "", "", GO_ERRORS),
+    quiet("go vet", "", "", GO_ERRORS),
     quiet("golangci-lint", r"^0 issues\.", r"^[1-9]\d* issues?:", r"^\S+\.go:\d+:\d+: "),
     quiet("staticcheck", "", "", r"^\S+\.go:\d+:\d+: "),
     quiet("flake8", "", "", r"^\S+:\d+:\d+: [A-Z]+\d+ "),
     quiet("compileall", "", "", r"^\*\*\* (?:Error|Sorry)|^\w*SyntaxError: "),
     quiet("node --check", "", "", r"^\w*SyntaxError: "),
     quiet("shellcheck", "", "", r"^In \S+ line \d+:|^\S+:\d+:\d+: (?:error|warning|note|style): "),
-    quiet("actionlint", "", "", r"^\S+:\d+:\d+: "),
+    quiet("actionlint", "", "", r"^\S+\.ya?ml:\d+:\d+: "),
     says("pylint", r"\brated at 10\.00/10", r"\brated at -?\d\.\d+/10", ""),
     says("swift build", r"^Build complete!", r"^error: |: error: ", ""),
     says("xcodebuild", r"^\*\* (?:BUILD|TEST) SUCCEEDED \*\*", r"^\*\* (?:BUILD|TEST) FAILED \*\*", ""),
@@ -206,7 +229,7 @@ impl Words {
         for (found, bad) in [(find(&self.bad), true), (find(&self.good), false), (if all { find(&self.also) } else { Vec::new() }, true)] {
             for at in found {
                 if !lines.iter().any(|l| at.0 < l.at.1 && l.at.0 < at.1) {
-                    lines.push(Line { at, bad, build });
+                    lines.push(Line { at, bad, build, of: None });
                 }
             }
         }
@@ -222,6 +245,15 @@ struct Line {
     bad: bool,
     /// It is about what cargo built, not about its tests.
     build: bool,
+    /// The run that it names.
+    of: Option<usize>,
+}
+
+/// The target or script that a line of `make` or `bun` says has failed.
+fn blamed(line: &str) -> Option<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = re_cached(&RE, r"\*\*\* \[(?:[^\]\n]*: )?([^\]\s:]+)\] |^error: script \x22([^\x22\n]+)\x22");
+    re.captures(line).ok().flatten().and_then(|c| c.get(1).or_else(|| c.get(2))).map(|m| m.as_str())
 }
 
 /// The tools that share their last lines.
@@ -252,6 +284,12 @@ fn tool_of(runner: &str) -> Option<(&'static Tool, &'static Words)> {
     Some((t, WORDS[i].get_or_init(|| Words::new(t.good, t.bad, t.also))))
 }
 
+/// Node lists the tests that failed behind its last number.
+fn nothing_failed(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    is(re_cached(&RE, r"(?m)^ℹ duration_ms [\d.]+$(?!\s*✖)"), text)
+}
+
 /// How the tests ended that a command ran of which nothing else is known. None when its output does not show any.
 pub fn tests_said(text: &str) -> Option<bool> {
     if runner_failure_summary(text) { Some(true) } else { looks_like_test_pass_output(text).filter(|passed| *passed).map(|_| false) }
@@ -259,13 +297,13 @@ pub fn tests_said(text: &str) -> Option<bool> {
 
 /// Whether a script failed that may have run anything, by the last lines of the tools that it ran.
 pub fn script_said(text: &str) -> Option<bool> {
-    said_by_parts(text, false).or_else(|| said_by_script(text, &[], true))
+    said_by_parts(text, false, "", &[]).or_else(|| said_by_script(text, &[], true))
 }
 
 /// What a script says that may run any of the tools. `others` are the tools that printed in the same place by
 /// themselves, and `last` is false when more commands follow, which can fail with the same words as this one.
-fn said_by_script(text: &str, others: &[&str], last: bool) -> Option<bool> {
-    let lines: Vec<Line> = TOOLS.iter().filter(|t| !others.contains(&t.runner)).filter_map(|t| tool_of(t.runner)).flat_map(|(t, w)| w.ends(text, t.quiet, false)).collect();
+fn said_by_script(text: &str, others: &[&CheckHit], last: bool) -> Option<bool> {
+    let lines: Vec<Line> = TOOLS.iter().filter(|t| !others.iter().any(|h| voice(h) == t.runner)).flat_map(|t| own_lines(t, text, t.quiet, others)).collect();
     if lines.iter().any(|l| l.bad) || (script_failed(text) && (last || lines.is_empty())) {
         return Some(true);
     }
@@ -274,14 +312,74 @@ fn said_by_script(text: &str, others: &[&str], last: bool) -> Option<bool> {
     (text[last..].lines().filter(|l| !l.trim().is_empty()).count() < 8).then_some(false)
 }
 
-/// How a script ended, by what npm and its kin print of it: the commands that it runs, each before its output.
-fn said_by_parts(text: &str, whole: bool) -> Option<bool> {
-    static BODY: OnceLock<Regex> = OnceLock::new();
-    let bodies: Vec<_> = re_cached(&BODY, r"(?m)^(?:> |\$ )(?!\S+@\d\S* \S+(?: \S+)?$)(\S[^\n]*)$").captures_iter(text).flatten().filter_map(|c| c.get(1)).collect();
+/// Whether all that is known of a check is the name of the script that it runs.
+fn by_name(h: &CheckHit) -> bool {
+    matches!(h.runner, "script" | "target")
+}
+
+/// The lines of a tool in `text` that no other tool ends with. `others` are the checks that printed in the same place.
+fn own_lines(t: &Tool, text: &str, all: bool, others: &[&CheckHit]) -> Vec<Line> {
+    let ends = |runner: &str, all: bool| tool_of(runner).map(|(_, w)| w.ends(text, all, false)).unwrap_or_default();
+    let mut lines = ends(t.runner, all);
+    if !lines.is_empty() {
+        let theirs: Vec<Line> = others.iter().flat_map(|h| ends(voice(h), true)).collect();
+        lines.retain(|l| !theirs.iter().any(|o| o.at.0 < l.at.1 && l.at.0 < o.at.1));
+    }
+    lines
+}
+
+/// How a script ended whose name tells what it does, by the lines of the tools that do it. `others` are the checks that
+/// printed in the same place.
+fn said_by_kind(text: &str, kind: &str, others: &[&CheckHit]) -> Option<bool> {
+    if others.iter().any(|h| h.kind == kind && (kind == "test" || by_name(h))) {
+        return None;
+    }
+    if kind == "test" {
+        return tests_said(text);
+    }
+    let does = |t: &Tool, kind: &str| super::checks::does(kind, |r| family(r) == t.runner);
+    let mut failed = None;
+    for t in TOOLS.iter().filter(|t| !matches!(t.runner, "make" | "cmake" | "pnpm" | "bun") && !others.iter().any(|h| voice(h) == t.runner)) {
+        let (own, foreign) = (does(t, kind), others.iter().any(|h| by_name(h) && does(t, h.kind)));
+        if foreign && !own {
+            continue;
+        }
+        let lines = own_lines(t, text, true, others);
+        if lines.is_empty() {
+            continue;
+        }
+        if foreign {
+            return None;
+        }
+        failed = Some(failed == Some(true) || lines.iter().any(|l| l.bad));
+    }
+    failed
+}
+
+/// The script or target that a check runs.
+fn script_name(h: &CheckHit) -> &str {
+    h.label.split(' ').skip(1).find(|w| *w != "run").unwrap_or("")
+}
+
+/// How the script `name` ended, by what npm and its kin print of it: the commands that it runs, each before its output.
+/// `others` are the scripts that printed in the same place.
+fn said_by_parts(text: &str, whole: bool, name: &str, others: &[&str]) -> Option<bool> {
+    static PART: OnceLock<Regex> = OnceLock::new();
+    let mut mine = others.is_empty();
+    // `> demo@1.0.0 lint` names the script whose commands follow.
+    let parts = re_cached(&PART, r"(?m)^(?:> \S+@\d\S* (\S+)(?: \S+)?|(?:> |\$ )(\S[^\n]*))$").captures_iter(text).flatten();
+    let bodies: Vec<_> = parts
+        .filter_map(|c| {
+            if let Some(head) = c.get(1) {
+                mine = others.is_empty() || head.as_str() == name || (mine && !others.contains(&head.as_str()));
+            }
+            c.get(2).map(|body| (body, mine))
+        })
+        .collect();
     let mut passed = None;
-    for (n, body) in bodies.iter().enumerate() {
+    for (n, (body, _)) in bodies.iter().enumerate().filter(|(_, (_, mine))| *mine) {
         let hits = classify_checks_in_cmd_with_custom(body.as_str(), &[]);
-        let after = &text[body.end()..bodies.get(n + 1).map_or(text.len(), |b| b.start() - 2)];
+        let after = &text[body.end()..bodies.get(n + 1).map_or(text.len(), |(b, _)| b.start() - 2)];
         // One script calls another, whose own line comes next.
         let calls = hits.iter().all(|h| h.runner == "script") && n + 1 < bodies.len();
         if calls {
@@ -330,7 +428,8 @@ fn said(runner: &str, kind: &str, text: &str, alone: bool) -> Option<bool> {
         }
     });
     match own {
-        None if test && (alone || known.is_none()) => looks_like_test_pass_output(text).map(|passed| !passed),
+        None if test && alone => looks_like_test_pass_output(text).map(|passed| !passed),
+        None if test && known.is_none() => tests_said(text),
         None if runner == "cargo test" && text.contains("error: could not compile") => Some(true),
         // Some runners say in more than one way that a test failed.
         Some(false) if test && alone && runner_failure_summary(text) => Some(true),
@@ -509,15 +608,6 @@ fn expansion(chars: &[char], at: usize) -> (String, usize) {
     }
 }
 
-/// A command behind `then`, `do` or an opening bracket.
-fn after_keyword(text: &str) -> &str {
-    let mut text = text.trim();
-    while let Some(rest) = ["(", "{ ", "then ", "else ", "do ", "if ", "elif ", "while ", "until ", "! "].iter().find_map(|k| text.strip_prefix(k)) {
-        text = rest.trim_start();
-    }
-    text
-}
-
 /// A command and what it printed, taken apart.
 struct Printed<'a> {
     segs: Vec<ShellSegment>,
@@ -540,7 +630,7 @@ impl<'a> Printed<'a> {
         let cleaned = strip_heredocs(cmd);
         let pipefail = cleaned.contains("pipefail");
         // A client leaves out the middle of a long output.
-        let whole = exit.is_some() && matches!(output, Output::Whole(text) if !text.contains("truncated"));
+        let whole = exit.is_some() && matches!(output, Output::Whole(text) if !text.contains("truncated") && !text.contains("<persisted-output>"));
         let output = output.text();
         let segs = split_shell(&cleaned);
         let mut p = Self { groups: groups(&segs), segs, output, cuts: Vec::new(), told: Vec::new(), again: Vec::new(), pipefail, whole };
@@ -688,6 +778,13 @@ impl<'a> Printed<'a> {
         self.segs.get(hit.seg).is_some_and(|s| !s.background && (self.pipefail || s.pipes.len() == hit.stage))
     }
 
+    /// Whether the status of its pipeline is that of the check. With `pipefail`, 1 is also what a `grep` behind it
+    /// ends with that found nothing.
+    fn own(&self, hit: &CheckHit, code: i64) -> bool {
+        let finds = |words: &[String]| words.first().is_some_and(|w| matches!(w.as_str(), "grep" | "egrep" | "rg"));
+        code != 1 || !self.segs.get(hit.seg).is_some_and(|s| stages(s, hit.stage + 1).iter().any(|w| finds(w)))
+    }
+
     /// Whether `b` runs only when everything from `a` on has passed.
     fn chained(&self, a: usize, b: usize) -> bool {
         // `(a) | tail && b` goes on whatever became of `a`.
@@ -706,7 +803,7 @@ impl<'a> Printed<'a> {
             return own;
         }
         // `check && other; echo $?`: a zero at the end speaks for all of it.
-        told(hit.seg, None).or_else(|| (hit.seg + 1..self.segs.len()).take_while(|k| self.chained(hit.seg, *k)).any(|k| told(k, None) == Some(0)).then_some(0))
+        told(hit.seg, None).filter(|code| self.own(hit, *code)).or_else(|| (hit.seg + 1..self.segs.len()).take_while(|k| self.chained(hit.seg, *k)).any(|k| told(k, None) == Some(0)).then_some(0))
     }
 }
 
@@ -751,9 +848,11 @@ struct Through {
     bad: Sees,
     /// The end of the output may be missing.
     cut: bool,
+    /// All lines are there from some line on.
+    end: bool,
 }
 
-const UNSURE: Through = Through { good: Sees::Maybe, bad: Sees::Maybe, cut: true };
+const UNSURE: Through = Through { good: Sees::Maybe, bad: Sees::Maybe, cut: true, end: false };
 
 /// Where a stage of a pipeline stands in its simple command.
 fn stage(seg: &ShellSegment, n: usize) -> std::ops::Range<usize> {
@@ -768,10 +867,14 @@ fn stages(seg: &ShellSegment, from: usize) -> Vec<Vec<String>> {
 
 /// What the stages of a pipeline let through of the output of `tool`. `text` is what stands where they print.
 fn through(stages: &[Vec<String>], tool: &str, text: &str) -> Through {
-    let quiet = tool_of(tool).is_some_and(|(t, _)| t.quiet);
-    let mut left = Through { good: if quiet { Sees::Maybe } else { Sees::Yes }, bad: Sees::Yes, cut: false };
-    // Fewer lines than `tail` or `head` let through: they cut nothing off.
+    let found = tool_of(tool);
+    let quiet = found.is_some_and(|(t, _)| t.quiet);
+    // The last lines of its runs, and whether it is sure that they are still there.
+    type Ends = Vec<(&'static str, bool)>;
+    let mut runs: Vec<[Ends; 2]> = SAMPLES.iter().filter(|s| s.0 == tool).map(|s| [s.1, s.2].map(|end| end.lines().map(|l| (l, true)).collect())).collect();
+    let (mut sure, mut cut, mut end) = (true, false, true);
     let mut filters: Vec<Grep> = Vec::new();
+    // Fewer lines than `tail` or `head` let through: they cut nothing off.
     let fits = |words: &[String], filters: &[Grep]| {
         let mine = |line: &str| filters.iter().all(|g| g.around || is(&g.pattern, line) == g.keeps);
         count(words).is_some_and(|n| text.lines().filter(|l| mine(l)).count() < n)
@@ -782,26 +885,45 @@ fn through(stages: &[Vec<String>], tool: &str, text: &str) -> Through {
             "cut" if words.iter().any(|w| w.starts_with("-c1-") || w.starts_with("-c-") || w.starts_with("1-")) => {}
             "sed" if words.iter().skip(1).find(|w| !w.starts_with('-')).is_some_and(|w| w.starts_with("s/") || w.starts_with("s|")) => {}
             "tail" | "head" if fits(words, &filters) => {}
-            // The last line of all is there. What only prints errors may end with something else.
-            "tail" if !quiet => {}
-            "tail" | "head" => left = Through { good: left.good.min(Sees::Maybe), bad: left.bad.min(Sees::Maybe), cut: true },
+            // What only prints errors may end with something else.
+            "tail" if !quiet => {
+                let n = count(words).unwrap_or(usize::MAX);
+                for lines in runs.iter_mut().flatten() {
+                    let first = lines.len().saturating_sub(n);
+                    lines[..first].iter_mut().for_each(|l| l.1 = false);
+                }
+                cut = true;
+            }
+            name @ ("tail" | "head") => (sure, cut, end) = (false, true, end && name == "tail"),
             name @ ("grep" | "egrep" | "rg") => {
-                let samples = || SAMPLES.iter().filter(|(t, _, _)| *t == tool);
-                let Some(filter) = grep(name, &words[1..]).filter(|_| samples().next().is_some()) else { return UNSURE };
-                let kept = |line: &str| !line.is_empty() && is(&filter.pattern, line) == filter.keeps;
-                // It is not known which of its kinds a runner of JavaScript is.
-                let both = samples().any(|(_, good, bad)| kept(good) && kept(bad));
-                let of = |all: bool, any: bool| if both || all { Sees::Yes } else if any { Sees::Maybe } else { Sees::No };
-                left.good = left.good.min(of(samples().all(|s| kept(s.1)), samples().any(|s| kept(s.1))));
-                left.bad = left.bad.min(of(samples().all(|s| kept(s.2)), samples().any(|s| kept(s.2))));
+                let Some(filter) = grep(name, &words[1..]).filter(|_| !runs.is_empty()) else { return UNSURE };
+                for lines in runs.iter_mut().flatten() {
+                    lines.retain_mut(|(line, sure)| {
+                        let fits = !line.is_empty() && is(&filter.pattern, line) == filter.keeps;
+                        *sure &= fits;
+                        fits || filter.around
+                    });
+                }
+                end = false;
                 filters.push(filter);
             }
             // Whatever else a filter does, it treats both kinds of last lines alike.
-            "awk" | "sed" | "perl" | "sort" => left = Through { good: left.good.min(Sees::Maybe), bad: left.bad.min(Sees::Maybe), ..left },
+            "awk" | "sed" | "perl" | "sort" => (sure, end) = (false, false),
             _ => return UNSURE,
         }
     }
-    left
+    let known = |res: &[&Option<Regex>], lines: &Ends| lines.iter().filter(|(l, _)| res.iter().any(|re| Words::has(re, l))).map(|(_, s)| if *s && sure { Sees::Yes } else { Sees::Maybe }).max().unwrap_or(Sees::No);
+    let seen = |(_, signs): (&Tool, &Words)| runs.iter().map(|[good, bad]| [known(&[&signs.good], good), known(&[&signs.bad, &signs.also], bad)]).collect();
+    let mut seen: Vec<[Sees; 2]> = found.map(seen).unwrap_or_default();
+    // It is not known which of its kinds a runner of JavaScript is. A `grep` that keeps both ends of one is meant for it.
+    if seen.iter().any(|s| !s.contains(&Sees::No)) {
+        seen.retain(|s| !s.contains(&Sees::No));
+    }
+    let of = |i: usize| match (seen.iter().map(|s| s[i]).min(), seen.iter().map(|s| s[i]).max()) {
+        (Some(least), Some(most)) => if least == most { least } else { Sees::Maybe },
+        _ => if sure { Sees::Yes } else { Sees::Maybe },
+    };
+    Through { good: if quiet && filters.is_empty() { Sees::Maybe } else { of(0) }, bad: of(1), cut, end }
 }
 
 /// How many lines `head` or `tail` lets through.
@@ -959,23 +1081,38 @@ fn spot(p: &Printed, h: &CheckHit, known: bool) -> Spot {
     Spot { at, left, into }
 }
 
+/// Whether a command prints a file that it did not write, which may hold the results of another run.
+pub fn shows_more(cmd: &str) -> bool {
+    let p = Printed::of(cmd, None, Output::Unknown);
+    let wrote = |i: usize, by: usize| target(&p.segs[by], 0).is_some_and(|(t, _)| name_of(&t).is_some_and(|n| names(&p.segs[i].text, n)));
+    (0..p.segs.len()).any(|i| p.prints(i) && !(0..i).any(|by| wrote(i, by)))
+}
+
+/// Whether an exit status says that something stopped the command: a time limit, the user, or a `head` that had read
+/// enough.
+pub fn stopped(code: i64) -> bool {
+    matches!(code, 124 | 130 | 137 | 141..=143)
+}
+
 /// How each check in `hits` ended, for a command that has ended with `exit`. Without `exit` it is still running, or
 /// its record does not hold how it ended.
 pub fn ended(cmd: &str, hits: &[CheckHit], exit: Option<i64>, output: Output) -> Vec<Ended> {
     let p = Printed::of(cmd, exit, output);
     let known = !matches!(output, Output::Unknown);
-    let stopped = |code: i64| matches!(code, 124 | 130 | 137 | 143);
     let spots: Vec<Spot> = hits.iter().map(|h| spot(&p, h, known)).collect();
-    let words: Vec<Said> = (0..hits.len()).map(|i| say(&p, hits, &spots, i)).collect();
+    let followed = |h: &CheckHit| (h.seg + 1..p.segs.len()).any(|k| !p.segs[k].text.trim().is_empty() && p.chained(h.seg, k));
+    let codes: Vec<Option<i64>> = hits.iter().map(|h| p.status(h).or(exit.filter(|code| h.exit_reliable && p.own(h, *code)))).collect();
+    let failed: Vec<Option<bool>> = hits.iter().zip(&codes).map(|(h, code)| code.filter(|c| *c == 0 || !(stopped(*c) || matches!(c, 126 | 127) || followed(h))).map(|c| c != 0)).collect();
+    let words: Vec<Said> = (0..hits.len()).map(|i| say(&p, hits, &spots, &failed, i)).collect();
     let mut out: Vec<Ended> = Vec::with_capacity(hits.len());
     for (i, h) in hits.iter().enumerate() {
         let Said { failed, still, kept, text, alone } = words[i];
-        let after = (h.seg + 1..p.segs.len()).any(|k| !p.segs[k].text.trim().is_empty() && p.chained(h.seg, k));
+        let after = followed(h);
         // `a && b`: `b` does not run when `a` failed, and has something to say only when `a` passed.
         let cut_off = (0..i).any(|j| out[j].end == End::Failed && p.decides(&hits[j]) && p.chained(hits[j].seg, h.seg));
         let went_on = || p.decides(h) && (i + 1..hits.len()).any(|j| words[j].failed.is_some() && spots[j].at == spots[i].at && p.chained(h.seg, hits[j].seg));
         let absent = |code: Option<i64>| p.segs.get(h.seg).is_some_and(|s| absent(s, h.stage, code.filter(|_| !after), text));
-        let end = match (p.status(h).or(exit.filter(|_| h.exit_reliable)), failed) {
+        let end = match (codes[i], failed) {
             _ if cut_off || kept => End::NeverRan,
             // A runner's own failure summary always counts.
             (Some(0), Some(true)) if h.kind == "test" && alone => End::Failed,
@@ -1017,7 +1154,8 @@ struct Said<'a> {
     alone: bool,
 }
 
-fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], i: usize) -> Said<'a> {
+/// `known` is what the exit status of each check says, where it is its own.
+fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], known: &[Option<bool>], i: usize) -> Said<'a> {
     // cargo tells in the same words what it built, whatever for.
     let group = |j: usize| if hits[j].runner == "cargo test" { "cargo" } else { voice(&hits[j]) };
     let (h, at) = (&hits[i], spots[i].at);
@@ -1026,15 +1164,23 @@ fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], i: usize) -> Said
     let peers: Vec<usize> = near.iter().copied().filter(|j| group(*j) == group(i)).collect();
     let alone = near.len() < 2;
     let test = h.kind == "test";
-    let script = matches!(h.runner, "script" | "target") && !test;
+    let script = by_name(h) && !test;
+    let theirs: Vec<&CheckHit> = near.iter().filter(|j| **j != i).map(|j| &hits[*j]).collect();
+    // What its name tells is all that is known of it. `stopped`: a script here has failed, maybe this one.
+    let by_kind = |stopped: bool| {
+        by_name(h).then(|| said_by_kind(text, h.kind, &theirs)).flatten().filter(|failed| *failed || !stopped)
+    };
     let words = || if !script {
-        said(h.runner, h.kind, text, alone)
-    } else if peers.len() < 2 {
-        let others: Vec<&str> = near.iter().filter(|j| **j != i).map(|j| voice(&hits[*j])).collect();
-        let last = (h.seg + 1..p.segs.len()).all(|k| p.segs[k].text.trim().is_empty() || p.range(k) != p.range(h.seg));
-        said_by_parts(text, p.whole && spots[i].left.bad == Sees::Yes).or_else(|| said_by_script(text, &others, last))
+        said(h.runner, h.kind, text, alone).or_else(|| (h.runner == "js test" && spots[i].left.end && nothing_failed(text)).then_some(false))
     } else {
-        None
+        let names: Vec<&str> = theirs.iter().map(|h| script_name(h)).collect();
+        said_by_parts(text, p.whole && spots[i].left.bad == Sees::Yes, script_name(h), &names).or_else(|| {
+            if peers.len() > 1 {
+                return by_kind(script_failed(text));
+            }
+            let last = (h.seg + 1..p.segs.len()).all(|k| p.segs[k].text.trim().is_empty() || p.range(k) != p.range(h.seg));
+            said_by_script(text, &theirs, last)
+        })
     };
     let all = || Said { failed: words(), still: false, kept: false, text, alone };
     let Some((tool, own)) = tool_of(voice(h)) else { return all() };
@@ -1049,8 +1195,11 @@ fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], i: usize) -> Said
         own.ends(text, test || tool.quiet, false)
     };
     // What only a failure prints, though it is not its last line.
-    let wrong = !test && Words::has(&own.also, text);
-    let runs: Vec<Run> = (0..peers.len()).map(|n| run(p, &hits[peers[n]], &spots[peers[n]], text, peers.get(n + 1).map(|j| &hits[*j]))).collect();
+    let wrong = !test && !tool.quiet && Words::has(&own.also, text);
+    let runs: Vec<Run> = (0..peers.len()).map(|n| Run { failed: known[peers[n]], ..run(p, &hits[peers[n]], &spots[peers[n]], text, peers.get(n + 1).map(|j| &hits[*j])) }).collect();
+    // `make: *** [lint] Error 1` names the run that it is about, unless that was a part of another one.
+    let named = |line: &str| runs.iter().position(|r| !r.name.is_empty() && blamed(line) == Some(r.name));
+    let lines: Vec<Line> = lines.into_iter().map(|l| Line { of: named(&text[l.at.0..l.at.1]), ..l }).collect();
     if peers.len() < 2 {
         let all = all();
         let still = all.failed.is_none() && !test && !wrong && p.whole && lines.is_empty() && runs[0].leaves(&[], false) && !runs[0].leaves(&[], true);
@@ -1061,7 +1210,7 @@ fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], i: usize) -> Said
     let clear = |ways: &[Way]| ways.first().is_some_and(|w| w.0.is_some() && ways.iter().all(|v| v.0 == w.0 && v.1 < v.2));
     let only = ways.iter().filter(|w| !clear(w)).count() == 1;
     let ways = ways.swap_remove(nth);
-    let bad = lines.iter().any(|l| l.bad);
+    let bad = lines.iter().any(|l| l.bad && l.of.is_none_or(|of| of == nth));
     let is_all = |failed: bool| !ways.is_empty() && ways.iter().all(|w| w.0 == Some(failed));
     let spoke = ways.iter().all(|w| w.1 < w.2);
     let failed = match () {
@@ -1074,8 +1223,8 @@ fn say<'a>(p: &Printed<'a>, hits: &[CheckHit], spots: &[Spot], i: usize) -> Said
         _ if nth > 0 && runs[nth - 1].stops == Some(false) && ways.iter().all(|w| w.0.is_none() || (w.0 == Some(false) && w.1 < w.2)) && ways.iter().any(|w| w.0.is_some()) => Some(false),
         _ if wrong && only => Some(true),
         // One of them failed, and nobody can tell which.
-        _ if test && bad && ways.iter().any(|w| w.0 == Some(true)) => Some(true),
-        _ => None,
+        _ if test && ways.iter().any(|w| w.0 == Some(true) && lines[w.1..w.2].iter().any(|l| l.bad)) => Some(true),
+        _ => by_kind(bad),
     };
     let still = failed.is_none() && is_all(false) && !test && !wrong && p.whole;
     let kept = !ways.is_empty() && ways.iter().all(|w| w.0.is_none());
@@ -1101,7 +1250,11 @@ enum Parts {
 
 /// A run among others that end with the same words.
 #[derive(Debug)]
-struct Run {
+struct Run<'a> {
+    /// The target or script that it runs.
+    name: &'a str,
+    /// What its exit status says.
+    failed: Option<bool>,
     left: Through,
     parts: Parts,
     build: bool,
@@ -1113,7 +1266,7 @@ struct Run {
     absent: bool,
 }
 
-fn run(p: &Printed, h: &CheckHit, spot: &Spot, text: &str, next: Option<&CheckHit>) -> Run {
+fn run<'a>(p: &Printed, h: &'a CheckHit, spot: &Spot, text: &str, next: Option<&CheckHit>) -> Run<'a> {
     let linked = next.is_some_and(|n| p.chained(h.seg, n.seg));
     let or = next.is_some_and(|n| p.segs[h.seg].sep_after == Some(Sep::Or) && p.before(n.seg) == Some(h.seg));
     let parts = match voice(h) {
@@ -1122,10 +1275,11 @@ fn run(p: &Printed, h: &CheckHit, spot: &Spot, text: &str, next: Option<&CheckHi
         "cargo test" | "js test" | "go test" | "js build" | "biome" | "cmake" => Parts::All,
         _ => Parts::One,
     };
-    Run { left: spot.left, parts, build: voice(h) == "cargo", linked, stops: (p.decides(h) && (linked || or)).then_some(linked), absent: absent(&p.segs[h.seg], h.stage, None, text) }
+    let name = if matches!(h.runner, "script" | "target") { script_name(h) } else { "" };
+    Run { name, failed: None, left: spot.left, parts, build: voice(h) == "cargo", linked, stops: (p.decides(h) && (linked || or)).then_some(linked), absent: absent(&p.segs[h.seg], h.stage, None, text) }
 }
 
-impl Run {
+impl Run<'_> {
     /// Whether it can have left just these lines when it passed, or when it failed.
     fn leaves(&self, lines: &[Line], failed: bool) -> bool {
         let lines = match lines {
@@ -1164,7 +1318,8 @@ fn ways(runs: &[Run], lines: &[Line]) -> Vec<Vec<Way>> {
         }
         for k in j..=n {
             for failed in [false, true] {
-                if runs[i].leaves(&lines[j..k], failed) {
+                let mine = runs[i].failed.is_none_or(|f| f == failed) && lines[j..k].iter().all(|l| l.of.is_none_or(|of| of == i));
+                if mine && runs[i].leaves(&lines[j..k], failed) {
                     all.push((k, runs[i].stops == Some(failed), Some(failed)));
                 }
             }
@@ -1504,6 +1659,96 @@ mod tests {
             ("cargo build 2>&1 | grep 'warning: unused'", 1, "", "~"),
             ("cargo build 2>&1 | grep -c error", 1, "0", "~"),
             ("make check-types lint | tail -5", 0, "npx tsc\nmake: *** [lint] Error 2", "-"),
+        ]);
+    }
+
+    #[test]
+    fn node_names_what_failed_behind_its_last_number() {
+        let sum = "ℹ tests 3\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 41.2\n";
+        let end = "ℹ todo 0\nℹ duration_ms 41.2\n";
+        let failing = "✖ failing tests:\n\ntest at a.test.mjs:9:1\n✖ is capped (0.4ms)\n";
+        let thrown = "      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3)\n";
+        all_tell(&[
+            ("node --test 2>&1 | tail -20", 0, sum, "+"),
+            ("node --test 2>&1 | tail -2", 0, end, "+"),
+            ("node --test 2>&1 | tail -2; echo done", 0, &format!("{end}done\n"), "+"),
+            ("node --test 2>&1 | tail -8", 0, &format!("{end}\n{failing}"), "-"),
+            ("node --test 2>&1 | tail -4", 0, "    code: 'ERR_ASSERTION',\n    actual: 120,\n    expected: 100,\n  }\n", "-"),
+            ("node --test 2>&1 | tail -2", 0, thrown, "-"),
+            // These lines are there whatever became of the tests.
+            ("node --test 2>&1 | grep '^ℹ' | tail -2", 0, end, "~"),
+            ("node --test 2>&1 | head -2", 0, end, "~"),
+            ("cargo test 2>&1 | head -3", 0, "running 2 tests\ntest a::is_capped ... FAILED\ntest a::adds ... ok\n", "-"),
+        ]);
+    }
+
+    #[test]
+    fn a_grep_that_finds_nothing_is_no_failure_of_the_check() {
+        let error = "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        all_tell(&[
+            ("set -o pipefail; npx tsc --noEmit 2>&1 | grep -E 'error|Success'", 1, "", "+"),
+            ("set -o pipefail; npx tsc --noEmit 2>&1 | grep -E 'error|Success'", 2, error, "-"),
+            ("set -o pipefail; npx tsc --noEmit 2>&1 | grep -E 'error|Success' | tail -3; echo \"exit $?\"", 0, "exit 1\n", "+"),
+            // Nobody knows what else than an error there was to find.
+            ("set -o pipefail; npx tsc --noEmit 2>&1 | grep warning", 1, "", "~"),
+            ("set -o pipefail; pytest 2>&1 | grep passed", 1, "", "~"),
+            ("set -o pipefail; pytest 2>&1 | tail -3", 1, "", "-"),
+            ("set -o pipefail; cargo test 2>&1 | head -2", 141, "running 2 tests\ntest a ... ok\n", "~"),
+        ]);
+    }
+
+    #[test]
+    fn what_one_status_tells_leaves_the_line_to_the_other() {
+        let broken = "error: could not compile `demo` (lib) due to 1 previous error\n";
+        all_tell(&[
+            ("cargo build 2>&1 | tail -3\ncargo test -q 2>&1 | tail -1; echo \"exit ${PIPESTATUS[0]}\"", 0, &format!("{broken}\nexit 0\n"), "-+"),
+            ("cargo build 2>&1 | tail -3\ncargo test -q 2>&1 | tail -1; echo \"exit ${PIPESTATUS[0]}\"", 0, &format!("    Finished `dev` profile [unoptimized] target(s) in 0.1s\n{broken}exit 101\n"), "+-"),
+            ("make lint 2>&1 | tail -3\nmake types 2>&1 | tail -3", 0, "make: *** [lint] Error 1\n", "-+"),
+            ("make lint 2>&1 | tail -3\nmake types 2>&1 | tail -3", 0, "make: *** [Makefile:7: types] Error 1\n", "+-"),
+            ("make lint 2>&1 | tail -3\nmake types 2>&1 | tail -3", 0, "make: *** [sources] Error 1\n", "~~"),
+        ]);
+    }
+
+    #[test]
+    fn each_of_three_checks_keeps_its_own_line() {
+        let built = "computing gzip size...\ndist/index.html  305.69 kB\n✓ built in 288ms\n";
+        let bad = "error: this loop could be written as a `for` loop\n  --> src/a.rs:3:9\n\nerror: could not compile `demo` (bin \"demo\") due to 2 previous errors\nwarning: build failed, waiting for other jobs to finish...\n";
+        let done = "   Compiling demo v1.1.4 (/w/demo)\n    Finished `release` profile [optimized] target(s) in 9.82s\n";
+        for (cmd, out, want) in [
+            ("npm run build 2>&1 | tail -3; (cargo clippy --release 2>&1 | tail -20); cargo build --release 2>&1 | tail -2; ./demo --version", format!("{built}{bad}{done}demo 1.1.4\n"), "+-+"),
+            ("cd web && npm run build 2>&1 | tail -3; cd ..; cargo clippy 2>&1 | tail -20; cargo build 2>&1 | tail -2", format!("{built}{bad}{done}"), "+-+"),
+            ("npm run build 2>&1 | tail -3; cargo clippy 2>&1 | tail -20", format!("{built}{bad}"), "+-"),
+            ("npm run build 2>&1 | tail -3; cargo build 2>&1 | tail -20", format!("{built}{bad}"), "+-"),
+            ("npm run build 2>&1 | tail -3; cargo build 2>&1 | tail -20", format!("{built}{done}"), "++"),
+            ("cd /w/app && cargo clippy -- -D warnings; cargo test 2>&1 | grep -E 'passed|failed|FAILED|test result|^OK|fail |^ok|Tests:|Tests  ' | tail -1", format!("{bad}test result: ok. 0 passed; 0 failed; 0 ignored; finished in 0.00s\n"), "-+"),
+            ("cd /w/app && cargo clippy -- -D warnings; cargo test 2>&1 | grep -E 'passed|failed|FAILED|test result' | tail -1", format!("{bad}test result: ok. 0 passed; 0 failed; 0 ignored; finished in 0.00s\n"), "-+"),
+            ("cargo clippy -- -D warnings; cargo test 2>&1 | tail -1", format!("{bad}test result: ok. 0 passed; 0 failed; 0 ignored; finished in 0.00s\n"), "-+"),
+            ("cargo clippy -- -D warnings; cargo test 2>&1 | tail -3", format!("{bad}test result: ok. 0 passed; 0 failed; 0 ignored; finished in 0.00s\n"), "-+"),
+            // A headline is no error of Go's.
+            ("head -3 README.md; npm run build 2>&1 | tail -3", "# Demo\n\nRequests fail closed.\n✓ built in 1.11s\n".to_string(), "+"),
+            ("npm run build 2>&1 | tail -3", "go: downloading demo/cap v1.2.0\n12:30:05: done\n✓ built in 1.11s\n".to_string(), "+"),
+            ("npm run build 2>&1 | tail -3", "# demo/web\n./web.go:3:5: undefined: cap\n".to_string(), "-"),
+            // Whatever `head` cut off, the error is not about the tests.
+            ("cargo clippy; cargo test 2>&1 | head -4", format!("{bad}test result: ok. 0 passed; 0 failed; 0 ignored; finished in 0.00s\n"), "-~"),
+        ] {
+            all_tell(&[(cmd, 0, &out, want)]);
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_script_tells_whose_lines_are_its_own() {
+        let passed = "3 passed in 0.10s\n";
+        all_tell(&[
+            ("make lint 2>&1 | grep -E 'error|passed'; make test 2>&1 | tail -3", 0, &format!("Found 1 error.\n{passed}"), "-+"),
+            ("make lint 2>&1 | tail -3; make test 2>&1 | tail -3", 0, &format!("All checks passed!\n{passed}"), "++"),
+            ("make lint 2>&1 | tail -4; make test 2>&1 | grep -E 'passed|failed'", 0, &format!("Found 1 error.\nmake: *** [lint] Error 1\n{passed}"), "-+"),
+            ("npm run -s lint 2>&1 | tail -3; npm test -s 2>&1 | tail -3", 0, "Found 0 warnings and 0 errors.\nℹ fail 1\n", "+-"),
+            ("npm run -s lint 2>&1 | tail -3; npm run -s types 2>&1 | tail -3", 0, "src/a.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'.\n", "~-"),
+            ("npm run types 2>&1 | grep -E 'error|Success'; npm test 2>&1 | tail -20", 0, "src/a.ts(2,4): error TS2345: No.\n\n> demo@1.0.0 test\n> vitest run\n\n      Tests  3 passed (3)\n", "-+"),
+            ("npm run types 2>&1 | tail -4; npm run lint 2>&1 | tail -4", 0, "\n> demo@1.0.0 types\n> tsc --noEmit\n\n\n> demo@1.0.0 lint\n> eslint .\n\n", "++"),
+            // A tool that neither name tells of, and two scripts for the same thing.
+            ("make lint 2>&1 | grep -v make; make test 2>&1 | tail -3", 0, &format!("All checks passed!\nFound 2 errors in 1 file (checked 4 source files)\n{passed}"), "-+"),
+            ("make lint 2>&1 | grep -v make; make lint-docs 2>&1 | grep -v make", 0, "All checks passed!\n", "~~"),
         ]);
     }
 

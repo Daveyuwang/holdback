@@ -9,7 +9,7 @@ use crate::oversight::trace::{self, Finder, Reading, SessionInfo, SessionTrace, 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -274,13 +274,11 @@ impl Desk {
         // It was taken, and nothing in the record followed.
         let lost = sent.last().is_some_and(|s| s.woke && s.taken.is_some_and(|t| now > t + ARRIVES && trace.marks.ended.unwrap_or(0) < t));
         let last = self.seen.lock().expect("lock").get(&s.path).filter(|l| Arc::ptr_eq(&l.view.trace, trace)).map(|l| (l.files.clone(), l.key, l.view.clone()));
-        let files = last.as_ref().map_or_else(
-            || {
-                let paths: BTreeSet<&str> = trace.turns.iter().flat_map(|t| &t.edits).map(|e| e.path.as_str()).collect();
-                Arc::new(paths.into_iter().filter_map(|p| repo.repo_relative(p)).collect::<BTreeSet<_>>().iter().map(|r| repo.root.join(r)).collect())
-            },
-            |(files, ..)| files.clone(),
-        );
+        let mut fresh = None;
+        let files = last.as_ref().map(|(files, ..)| files.clone()).unwrap_or_else(|| {
+            let view = fresh.insert(Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent.clone(), touched, now)));
+            Arc::new(view.log.files.iter().map(|r| repo.root.join(r)).collect())
+        });
         let reports = super::coverage::reports(repo, cfg, self.report.as_deref());
         let stamps: Vec<Option<Stamp>> = files.iter().chain(&reports).chain([&super::steer::locks_path(repo)]).map(|p| look.stamp(p)).collect();
         let later_commits = later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b);
@@ -289,7 +287,7 @@ impl Desk {
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
             return Now { view, reach, lost, waiting, mark };
         }
-        let view = Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, touched, now));
+        let view = fresh.unwrap_or_else(|| Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, touched, now)));
         self.seen.lock().expect("lock").insert(s.path.clone(), Seen { files, key, view: view.clone() });
         Now { view, reach, lost, waiting, mark }
     }
@@ -316,12 +314,11 @@ impl Desk {
 
     /// The sessions of a repository at this moment, and a mark that changes with what the page shows of them.
     fn judge_all(&self, repo: &RepoContext, cfg: &OversightConfig, all: &[Read], kept: &Value) -> (Vec<Now>, u64) {
-        let first = all.iter().filter_map(|(_, t)| t.marks.ended).min();
-        let commits = first.map(|at| repo.commits_since(at)).unwrap_or_default();
+        let commits = repo.commits();
         let look = Look::default();
         let judge = |(s, t): &Read| match self.repo_of(&s.path).ok().filter(|r| r.root != repo.root) {
             // A session may have run in a worktree or a repository inside this one.
-            Some(r) => self.judge(s, t, &r, &self.config(&r.root), &[], &t.marks.ended.map(|at| r.commits_since(at)).unwrap_or_default(), kept, &look),
+            Some(r) => self.judge(s, t, &r, &self.config(&r.root), &[], &r.commits(), kept, &look),
             None => self.judge(s, t, repo, cfg, all, &commits, kept, &look),
         };
         let now: Vec<Now> = all.par_iter().map(judge).collect();
@@ -364,8 +361,7 @@ impl Desk {
         let all = all(&repo.root, &cfg);
         let s = all.iter().find(|(s, _)| s.path == path).map_or_else(|| info(&path), |(s, _)| s.clone());
         let s = SessionInfo { modified_unix: (stamp_of(&path).1 / 1_000_000_000) as u64, ..s };
-        let commits = trace.marks.ended.map(|at| repo.commits_since(at)).unwrap_or_default();
-        let now = self.judge(&s, &trace, &repo, &cfg, &all, &commits, &self.saved(), &Look::default());
+        let now = self.judge(&s, &trace, &repo, &cfg, &all, &repo.commits(), &self.saved(), &Look::default());
         Ok((s, now, repo))
     }
 
@@ -624,9 +620,8 @@ impl Desk {
             return None;
         }
         trace.marks.unfinished = false;
-        let commits = trace.marks.ended.map(|at| repo.commits_since(at)).unwrap_or_default();
         let trace = Arc::new(trace);
-        let later = Self::later(&repo, &trace, &path, &[], &commits);
+        let later = Self::later(&repo, &trace, &path, &[], &repo.commits());
         let view = View::new(trace, &repo, &cfg, self.report.as_deref(), &later, Vec::new(), 0, u64::MAX);
         let shown = self.shown(&info(&path), &view, false, &self.saved());
         let left: Vec<open::Item> = view.open(&shown.off).cloned().collect();

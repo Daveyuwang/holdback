@@ -3,11 +3,11 @@
 //! terminal, the request to the agent and the pull request text all use this one list.
 //!
 //! A result counts until the code it speaks for changes. After that nobody knows, until the check runs again.
-use crate::oversight::checks::{covers_file, file_language, runner_language, suite_is_command};
+use crate::oversight::checks::{classify_checks_in_cmd_with_custom, covers_file, file_language, runner_language, script_of, split_shell, suite_is_command};
 use crate::oversight::coverage::{FileCoverage, format_line_ranges};
-use crate::oversight::git::{RepoContext, Row, boundary_kind, is_code_rel, is_logic_rel};
+use crate::oversight::git::{RepoContext, Row, boundary_kind, is_code_rel, is_logic_rel, stamp};
 use crate::oversight::ledger::{boundary_mentioned, extract_positive_test_claim, resolves};
-use crate::oversight::trace::{CheckEvent, SessionTrace};
+use crate::oversight::trace::{CheckEvent, MAYBE_WRITTEN, SessionTrace};
 use fancy_regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -103,6 +103,23 @@ pub struct Event {
     pub what: What,
 }
 
+/// A command that takes longer waits for something, and others may change files meanwhile.
+const LONGEST: u64 = 120_000;
+
+/// The files that changed while a command ran which does not name what it changes, each with the step of the command.
+fn changed_by_programs(trace: &SessionTrace, repo: &RepoContext) -> Vec<(String, usize)> {
+    let spans = &trace.marks.spans;
+    let Some(began) = trace.marks.started.filter(|_| !spans.is_empty()) else { return Vec::new() };
+    let mut found: Vec<(String, usize)> = Vec::new();
+    for (rel, at) in repo.changed_since(began) {
+        let span = spans.iter().rev().find(|(_, from, to)| *from <= at && at <= *to && to - from <= LONGEST);
+        found.extend(span.map(|(step, ..)| (rel, *step)));
+    }
+    let ignored = repo.ignored(found.iter().map(|(rel, _)| rel));
+    found.retain(|(rel, _)| !ignored.contains(rel));
+    found
+}
+
 /// A session as one list of events.
 #[derive(Debug, Clone, Default)]
 pub struct Log {
@@ -130,6 +147,8 @@ impl Log {
         let here = |label: &str| label.replace(&root, "");
         // (step, place within the step, turn, what)
         let mut raw: Vec<(usize, u8, usize, What)> = Vec::new();
+        let times = &trace.marks.times;
+        let time_of = |step: usize| times.partition_point(|(s, _)| *s <= step).checked_sub(1).map(|i| times[i].1);
         for (turn, t) in trace.turns.iter().enumerate() {
             if let Some(said) = t.said.as_ref().filter(|_| turn > 0) {
                 raw.push((t.after_step, 9, turn, What::Say(said.clone())));
@@ -137,7 +156,11 @@ impl Log {
             raw.extend(t.notes.iter().map(|(s, n)| (*s, 9, turn, What::Say(n.clone()))));
             for e in &t.edits {
                 if let Some(rel) = rel_of.get(&e.path).cloned().flatten().filter(|r| !ignored.contains(r)) {
-                    raw.push((e.step, 0, turn, What::Edit { file: log.file(&rel), revert: false }));
+                    // A script that names a file did not write it when the file has not changed since.
+                    let old = || stamp(&repo.root.join(&rel)).zip(time_of(e.step)).is_some_and(|((_, at), began)| at / 1_000_000_000 < began.into());
+                    if e.source != MAYBE_WRITTEN || !old() {
+                        raw.push((e.step, 0, turn, What::Edit { file: log.file(&rel), revert: false }));
+                    }
                 }
             }
             for (step, path) in &t.reverts {
@@ -147,19 +170,22 @@ impl Log {
                 };
                 raw.extend(back.into_iter().map(|file| (*step, 0, turn, What::Edit { file, revert: true })));
             }
+            // A script from elsewhere, such as one that the agent wrote to look at something, is none of the project's.
+            let foreign = |label: &str| script_of(label).is_some_and(|s| repo.dir_of(&s).is_none());
             let known = t.checks.iter().map(|c| (c, if c.failed { Outcome::Fail } else { Outcome::Pass }));
             let mut runs: Vec<_> = known.chain(t.unknown.iter().map(|c| (c, Outcome::Unknown))).collect();
             runs.sort_by_key(|(c, _)| c.step);
             for (check, outcome) in runs {
-                let Some(dir) = repo.dir_of(&check.dir) else { continue };
-                let check = CheckEvent { dir, label: here(&check.label), suite: here(&check.suite), ..check.clone() };
+                let Some(dir) = repo.dir_of(&check.dir).filter(|_| check.runner != "custom" || !foreign(&check.label)) else { continue };
+                let runner = if check.runner == "script" { behind(repo, &dir, check).unwrap_or(check.runner) } else { check.runner };
+                let check = CheckEvent { dir, runner, label: here(&check.label), suite: here(&check.suite), ..check.clone() };
                 let key = if suite_is_command(check.runner) { check.suite.as_str() } else { check.runner };
                 let lane = log.lane(&format!("{key}|{}|{}", check.kind, check.dir), &check);
                 raw.push((check.step, 1, turn, What::Run { lane, run: log.lanes[lane].runs.len() }));
                 log.lanes[lane].runs.push(Run { check, outcome });
             }
             for m in &t.maybe {
-                let Some(dir) = repo.dir_of(&m.dir) else { continue };
+                let Some(dir) = repo.dir_of(&m.dir).filter(|_| !foreign(&m.label)) else { continue };
                 let label = here(&m.label);
                 let check = CheckEvent { step: m.step, runner: "ask", kind: "test", label: label.clone(), suite: label, dir, failed: m.failed == Some(true), ..Default::default() };
                 let lane = log.lane(&format!("?{}|{}", check.label, check.dir), &check);
@@ -169,6 +195,13 @@ impl Log {
             raw.extend(t.commits.iter().map(|(s, m)| (*s, 2, turn, What::Commit(m.clone()))));
         }
         let turn_at = |step: usize| trace.turns.iter().rposition(|t| t.after_step <= step).unwrap_or(0);
+        for (rel, step) in changed_by_programs(trace, repo) {
+            // The record may name the edit itself.
+            let file = log.file(&rel);
+            if !raw.iter().any(|(s, _, _, w)| *s >= step && matches!(w, What::Edit { file: f, .. } if *f == file)) {
+                raw.push((step, 0, turn_at(step), What::Edit { file, revert: false }));
+            }
+        }
         raw.extend(trace.marks.gaps.iter().map(|s| (*s, 8, turn_at(*s), What::Gap(1))));
         raw.sort_by_key(|(step, place, turn, _)| (*step, *place, *turn));
         raw.dedup_by(|next, last| match (&next.3, &mut last.3) {
@@ -178,11 +211,10 @@ impl Log {
             }
             _ => false,
         });
-        let times = &trace.marks.times;
         log.events = raw
             .into_iter()
             .map(|(step, _, turn, what)| {
-                let called = times.partition_point(|(s, _)| *s <= step).checked_sub(1).map(|i| times[i].1);
+                let called = time_of(step);
                 let at = if matches!(what, What::Say(_)) { trace.turns[turn].at.or(called) } else { called };
                 Event { step, at, turn, what }
             })
@@ -415,6 +447,19 @@ pub fn stand(log: &Log, n: usize) -> Vec<Standing> {
         }
     }
     all
+}
+
+/// The tool behind a script of `package.json` that runs nothing else: `npm run lint` and `npx eslint .` are one check.
+fn behind(repo: &RepoContext, dir: &str, check: &CheckEvent) -> Option<&'static str> {
+    let mut words = check.suite.split_whitespace();
+    words.next().filter(|w| matches!(*w, "npm" | "pnpm" | "yarn" | "bun"))?;
+    let package = std::fs::read_to_string(repo.root.join(dir).join("package.json")).ok()?;
+    let package: serde_json::Value = serde_json::from_str(&package).ok()?;
+    let line = package["scripts"][words.next_back()?].as_str()?;
+    match &classify_checks_in_cmd_with_custom(line, &[])[..] {
+        [only] if only.kind == check.kind && !only.scoped && split_shell(line).len() == 1 => Some(only.runner),
+        _ => None,
+    }
 }
 
 /// Something the agent left open.
@@ -1224,6 +1269,30 @@ pub mod tests {
     }
 
     /// An agent can be quick. What it does within the second in which it took a message still comes after the message.
+    #[test]
+    fn one_check_has_many_spellings_and_one_place() {
+        let dir = folder("spellings");
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        let package = r#"{"scripts": {"lint": "eslint .", "typecheck": "tsc --noEmit && eslint .", "build": "vite build"}}"#;
+        std::fs::write(dir.join("package.json"), package).unwrap();
+        std::fs::write(dir.join("web/package.json"), package).unwrap();
+        for (script, left) in [
+            ("e a.ts; - npm run lint; e a.ts; + npx eslint .; + npx vitest run", ""),
+            ("e a.ts; - npx vite build; e a.ts; + npm run build; + npx vitest run", ""),
+            ("e web/a.ts; - npm --prefix web run build; e web/a.ts; + cd web && npm run build; + npx vitest run", ""),
+            // The script does more than the one tool.
+            ("e a.ts; - npm run typecheck; e a.ts; + npx tsc --noEmit; + npx vitest run", "hole npm run typecheck"),
+            // Another copy of the code, and a script that the agent wrote to look at something.
+            ("e a.ts; + npx vitest run; - S=/tmp; cd $S/old && npx vitest run", ""),
+            ("e a.ts; + npx vitest run; - cd ~/old && npx vitest run", ""),
+            ("e a.ts; + npx vitest run; e a.ts; + S=/tmp; python3 $S/checks/run_tests.py", "hole vitest run"),
+            ("e a.ts; + python3 ./checks/run_tests.py", "ask checks/run_tests.py"),
+        ] {
+            assert_eq!(brief(&open(&dir, script, false)), left, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_message_comes_before_the_work_it_started() {
         let dir = folder("same-second");
