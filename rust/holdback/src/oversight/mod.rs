@@ -24,7 +24,9 @@ pub mod writes;
 mod contrib;
 
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// The repository to audit: an explicit `--repo`, else the directory the session ran in while it still
 /// exists, else `fallback`.
@@ -72,11 +74,17 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
             "--hook" | "--wait" => {
                 let event: serde_json::Value = serde_json::from_reader(std::io::stdin()).context("standard input is not a hook event")?;
                 if a == "--wait" {
-                    std::process::exit(mail::wait(&crate::state_dir(), &event));
+                    let Some(words) = mail::wait(&crate::state_dir(), &event) else { return Ok(()) };
+                    println!("{words}");
+                    typed_here(&event, &words);
+                    std::process::exit(mail::WAKE);
                 }
                 let hint = |session: &str, told: &str| desk::Desk::at(event["cwd"].as_str().map(PathBuf::from), None, None).hint(session, told);
                 if let Some(answer) = mail::answer(&crate::state_dir(), &event, &hint) {
                     println!("{answer}");
+                    if event["hook_event_name"] == "PostToolUse" && let Some(words) = answer["hookSpecificOutput"]["additionalContext"].as_str() {
+                        typed_here(&event, words);
+                    }
                 }
                 return Ok(());
             }
@@ -90,6 +98,25 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
         println!("{}", next["request"].as_str().filter(|r| !r.is_empty()).unwrap_or("Nothing is left open."));
     }
     Ok(())
+}
+
+/// Tells hook mode what the user typed in the workbench, through the hook that Claude Code runs for what they type in the
+/// session itself. That one also knows whether the session is in hook mode. `words` are those of `mail::from_user`, with the
+/// user's own after the first empty line.
+fn typed_here(event: &serde_json::Value, words: &str) {
+    let (Some((_, text)), Some(plugin)) = (words.split_once("\n\n"), std::env::var_os("CLAUDE_PLUGIN_ROOT")) else { return };
+    let said = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": event["session_id"], "prompt": text, "typed": true});
+    let hook = Command::new(PathBuf::from(plugin).join("hooks/hook.sh")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut hook) = hook else { return };
+    let _ = hook.stdin.take().map(|mut to| to.write_all(said.to_string().as_bytes()));
+    // Claude Code waits 15 seconds for the message, and it has to arrive also when holdback does not answer.
+    for _ in 0..60 {
+        if !matches!(hook.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = hook.kill();
 }
 
 /// `holdback board`: opens the board of the newest session, or adds a number to it.

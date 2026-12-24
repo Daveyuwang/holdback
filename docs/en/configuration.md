@@ -38,7 +38,7 @@ Other `HOLDBACK_` variables serve holdback's own tests and can change.
 
 | File | Holds | In 1.x |
 | --- | --- | --- |
-| `values.json` in `HOLDBACK_STATE_DIR` | Hook mode's saved map: each placeholder with its value, the session where holdback first found the value, the sessions where it restores, and when it was created and last used | Kept |
+| `values.json` in `HOLDBACK_STATE_DIR` | Hook mode's saved map: each placeholder with its value, the session where holdback first found the value, the sessions where it restores, who else has it there, and when it was created and last used. Also the private values that you typed in each session | Kept |
 | `lists.json` in `HOLDBACK_CONFIG_DIR` | The keep and replace lists, `{"keep": [...], "replace": [...]}`, and optionally `"keep_kinds": [...]`. You can also edit it by hand | Kept |
 | `sightings.log` beside `values.json` | Masked value and context, one JSON object per line. Upgrading preserves older lines | Its lines can change |
 | `secret-<port>` in `HOLDBACK_STATE_DIR` | The secret of the `holdback serve` on that port, new at each start, which the `holdback` command and hook mode send | Can change |

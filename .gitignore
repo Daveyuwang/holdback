@@ -10,6 +10,9 @@ distill/data/
 distill/runs/
 website/dist/
 website/.demo/
+# Claude Code writes the types of a plugin that it loads from a folder
+plugins/claude-code/tsconfig.json
+plugins/claude-code/.claude-plugin/types/
 
 # Local planning, review notes, and outreach drafts
 /docs/plan.md

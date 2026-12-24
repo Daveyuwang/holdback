@@ -1621,7 +1621,7 @@ fn inspect_harnesses(env: &Env, port: u16, claude_env: &serde_json::Map<String, 
                                 detail += &format!(". The workbench sends messages through plugin {MESSAGE_PLUGIN} or later: {UPDATE_PLUGIN}");
                             } else if hooks_env && older(ver, HOOK_PLUGIN) {
                                 detail += &format!(". Hook mode checks whole requests with plugin {HOOK_PLUGIN} or later: {UPDATE_PLUGIN}");
-                            } else if hooks_env && let Some(client) = claude_version(bin).filter(|v| older(v, SHOWS_REQUESTS)) {
+                            } else if hooks_env && !routed && let Some(client) = claude_version(bin).filter(|v| older(v, SHOWS_REQUESTS)) {
                                 detail += &format!(". Claude Code {client} does not show holdback whole requests: update it to {SHOWS_REQUESTS} or later");
                             }
                             Check::new("harness claude", Some(true), detail, "")
@@ -3227,6 +3227,16 @@ mod tests {
             let check = checks.iter().find(|c| c.name == "harness claude").unwrap();
             assert_eq!(check.ok, Some(hooked), "{listed}");
             assert_eq!(check.detail.contains(UPDATE_PLUGIN), old, "{}", check.detail);
+        }
+        // An old Claude Code in the terminal is no matter when the terminal goes through the proxy.
+        crate::tests::script(&bin, &format!("[ \"$1\" = --version ] && echo '2.1.311 (Claude Code)' || echo '{}'", plugin("9.0.0")));
+        for routed in [false, true] {
+            let mut settings = settings.clone();
+            if routed {
+                settings.insert("ANTHROPIC_BASE_URL".into(), json!("http://127.0.0.1:18787/anthropic"));
+            }
+            let check = inspect_harnesses(&env, 18787, &settings).0.into_iter().find(|c| c.name == "harness claude").unwrap();
+            assert_eq!(check.detail.contains("Claude Code 2.1.311 does not show holdback whole requests"), !routed, "{}", check.detail);
         }
         std::fs::remove_dir_all(root).ok();
     }

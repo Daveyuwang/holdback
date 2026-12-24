@@ -495,6 +495,142 @@ impl<'a> Prose<'a> {
     }
 }
 
+/// What hook mode does with a private value in the user's own words.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Care {
+    /// The model gets it as it was typed.
+    Open,
+    /// Something that the model can only pass on, such as a long number or a word with digits in it. It may be a password or the
+    /// number of an account, or just as well a customer or a user name. So the model gets a placeholder, and the tools that the
+    /// user asks for get the value.
+    Hide,
+    /// A key, a password, or the number of a card, a bank account or a person: no tool away from this computer gets it either.
+    Guard,
+}
+
+// Words for a password and for an official number, in the languages that write them with letters of their own beside each
+// other and in the others. What links such a word to the value behind it, as in `my passport number is`.
+const PASSWORD: &str = r"\b(?:passw\w*|pass|passcode|passphrase|pwd|pw|credentials?|contraseña|clave|senha|wachtwoord|lösenord\w*|passord\w*|hasło|heslo|парол\w*|mot de passe)|密码|密碼|口令|パスワード|暗証番号|비밀번호|암호";
+const OFFICIAL: &str = r"\b(?:bank account|iban|routing|(?:credit|debit) card|card (?:number|no)|ssn|social security|passport|licen[cs]e|driving permit|national id|identity (?:card|number)|tax id|cvv|cvc|pin|visa|green card|reisepass\w*|personalausweis\w*|bankkonto|kontonummer|passeport|pasaporte|passaporto|dni|паспорт\w*|compte bancaire|cuenta bancaria)|银行\S{0,3}|銀行\S{0,3}|信用卡|卡号|卡號|身份证|身份證|身分證|护照|護照|社保|驾驶证|駕駛證|パスポート|旅券|여권";
+const LINK: &str = r#"(?:\s|[:：=#"'`“「(-]|\b(?:number|no|nr|num[eé]ro|número|nummer|id|code|to|is|was|ist|lautet|est|le|es|é|è|er|är|hat die)\b|[.是为為はが는은이号號]|号码|號碼|番号|번호)*"#;
+
+static PASSWORD_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)(?:{PASSWORD})({LINK})$")));
+static OFFICIAL_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)(?:{OFFICIAL}){LINK}$")));
+static PASSWORD_AFTER: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)^["'`”」)!?.,;]*\s*(?:\b(?:as|is|ist|als|est|es|comme|como)\s+(?:\w+\s+){{0,2}}|是|作为|作為|当|當)(?:{PASSWORD})"#)));
+static OFFICIAL_AFTER: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)^["'`”」)!?.,;]*\s*(?:\b(?:is|ist|est|es)\s+(?:\w+\s+){{0,2}}|是)(?:{OFFICIAL})"#)));
+/// A sentence about a login, up to the password in it.
+static LOGIN: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)(?:\b(?:log|sign)[ -]?in\b|\blogin\b|\bunlock|登录|登錄|登入).*(?:\b(?:with|using|mit|avec|con)|/)\s*["'`(]*$"#));
+static CONNECT: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(?:connect|authenticate|melde)\b.*(?:\b(?:with|using|mit|avec|con)|/)\s*["'`(]*$"#));
+/// Words that make a number that of an account or a person, or stand near one by chance.
+static NUMBERED: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i){OFFICIAL}|\b(?:account|acct|konto|bank|card)\b|账号|账户|帳號|帳戶")));
+/// A longer way to it: `the password of the test user is`.
+static PASSWORD_OF: LazyLock<Regex> = LazyLock::new(|| re(&format!(r#"(?i)(?:{PASSWORD})\s+(?:of|for|to|von|für|de|del|pour)\b[^.!?。]{{1,60}}(?:\b(?:is|ist|est|es)\b|[:：=])\s*["'`]*$"#)));
+/// What stands in front of a user, as in `reset the password for`, and a name that a user has.
+static USER: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(?:for|of|user(?:name)?|für|von)\s+["'`(]*$"#));
+static USER_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"^\p{L}[\p{Ll}._-]{1,20}\d{1,4}$"));
+/// What a developer says about passwords is often the name of a method: `the password is SHA256 hashed`.
+static METHOD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:sha|md|aes|hs|rs|es|ps|rsa|ed|base|utf|oauth|bcrypt|scrypt|argon|crc|blake|chacha|pbkdf|hmac)[-_]?\d{1,4}(?:[-_]?\w{1,6})?$"));
+/// A US social security number, and a Chinese identity number with the date of birth in it.
+static IDENTITY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:\d{3}-\d{2}-\d{4}|\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])$"));
+/// A quantity, such as `12.5s` or `n=24.3k`.
+static QUANTITY: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\w{1,3}=)?\d[\d.,:]*[^\W\d]{1,3}$"));
+
+/// A digit, or what people write between the groups of a long number.
+fn in_number(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '\u{a0}' | '\u{202f}')
+}
+
+/// Whether the groups of a number hold that of a payment card, maybe with its expiry date behind it.
+fn holds_card(number: &str) -> bool {
+    let groups: Vec<&str> = number.split(|c: char| !c.is_ascii_digit()).filter(|group| !group.is_empty()).collect();
+    (0..groups.len()).any(|from| {
+        let mut digits: Vec<u32> = vec![];
+        groups[from..].iter().any(|group| {
+            digits.extend(group.chars().filter_map(|c| c.to_digit(10)));
+            let sum: u32 = digits.iter().rev().enumerate().map(|(i, d)| if i % 2 == 0 { *d } else { d * 2 / 10 + d * 2 % 10 }).sum();
+            (13..=19).contains(&digits.len()) && (2..=6).contains(&digits[0]) && sum.is_multiple_of(10)
+        })
+    })
+}
+
+/// Whether a word mixes letters with digits as a password or an official number does.
+pub fn mixed(word: &str) -> bool {
+    let (letters, digits) = (word.chars().filter(|c| c.is_alphabetic()).count(), word.chars().filter(char::is_ascii_digit).count());
+    (letters >= 3 && digits >= 1 && letters + digits >= 6 || letters >= 1 && digits >= 6) && !QUANTITY.is_match(word).unwrap_or(false)
+}
+
+/// `sp` with what belongs to it on both sides, up to 64 characters away.
+fn widened(text: &str, sp: &Span, belongs: fn(char) -> bool) -> (usize, usize) {
+    let size = |side: &mut dyn Iterator<Item = char>| side.take(64).take_while(|&c| belongs(c)).map(char::len_utf8).sum::<usize>();
+    (sp.start - size(&mut text[..sp.start].chars().rev()), sp.end + size(&mut text[sp.end..].chars()))
+}
+
+/// The whole word or number of which the detector took `sp` for a private value.
+pub fn whole_word<'a>(text: &'a str, sp: &Span) -> &'a str {
+    let (from, to) = widened(text, sp, |c| c.is_alphanumeric() && c < '\u{2e80}' || matches!(c, '-' | '_' | '#' | '$' | '%' | '&' | '*' | '+' | '=' | '^' | '~'));
+    if text[from..to].chars().all(in_number) {
+        let (from, to) = widened(text, sp, in_number);
+        return text[from..to].trim_matches(|c: char| !c.is_ascii_digit());
+    }
+    &text[from..to]
+}
+
+/// What becomes of the private value `sp` in words that the user typed or pasted. The detector can cut a number into pieces and
+/// take a password for a name, so its label does not decide alone. A password or an official number is guarded by its form or by
+/// a word right beside it.
+pub fn care(text: &str, sp: &Span) -> Care {
+    let (from, to) = widened(text, sp, in_number);
+    let plain = text[sp.start..sp.end].replace(['\u{a0}', '\u{202f}'], " ");
+    let value = whole_word(text, sp);
+    if METHOD.is_match(value).unwrap_or(false) || sp.label == "private_email" && plain.contains('@') {
+        return Care::Open;
+    }
+    let user = || USER_NAME.is_match(&plain).unwrap_or(false) && USER.is_match(chars_before(text, sp.start, 40)).unwrap_or(false);
+    if sp.label == "secret" && !user() || text[from..to].split(|c| !in_number(c)).any(holds_card) || [&*IBAN, &*IDENTITY].iter().any(|shape| shape.is_match(&plain).unwrap_or(true)) {
+        return Care::Guard;
+    }
+    let from = value.as_ptr() as usize - text.as_ptr() as usize;
+    let after = &text[from + value.len()..];
+    let after = after[..after.char_indices().nth(120).map_or(after.len(), |(i, _)| i)].split('\n').next().unwrap_or("");
+    // The line of the value up to it, and the last one above it with words in it, which can be its heading.
+    let (above, line) = chars_before(text, from, 120).rsplit_once('\n').unwrap_or(("", chars_before(text, from, 120)));
+    let above = above.trim_end().rsplit('\n').next().unwrap_or("");
+    let before = if line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '•')).is_empty() { above } else { line };
+    let says = |words: &Regex, part: &str| words.is_match(part).unwrap_or(true);
+
+    let name = value.matches('-').count() < 2 && value.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '.' | '-' | '\'' | '’' | '·'));
+    // An ordinary word is a password only when the sentence says so: `the password is Harbor`, not `the password, Maya`.
+    let given = PASSWORD_BEFORE.captures(before).ok().flatten().is_some_and(|found| !name || !found[1].trim().is_empty());
+    if given || says(&PASSWORD_OF, before) {
+        return Care::Guard;
+    }
+    // These say by their form what they are, when they have it.
+    let formed = match &*sp.label {
+        "private_url" => plain.contains(['.', '/']),
+        "private_address" | "private_date" => !value.split_whitespace().any(mixed),
+        _ => value.starts_with('+'),
+    };
+    if formed {
+        return Care::Open;
+    }
+    let number = value.contains(|c: char| c.is_ascii_digit());
+    if says(&PASSWORD_AFTER, after) || says(&LOGIN, before) && !after.starts_with(['\'', '’']) || !name && says(&CONNECT, before) {
+        return Care::Guard;
+    }
+    if number && (says(&OFFICIAL_BEFORE, before) || says(&OFFICIAL_AFTER, after)) {
+        return Care::Guard;
+    }
+    let long = value.chars().all(in_number) && value.chars().filter(char::is_ascii_digit).count() >= 8;
+    let near = || [above, line, after].iter().any(|part| says(&NUMBERED, part));
+    match &*sp.label {
+        "account_number" if long || number && near() => Care::Hide,
+        "private_phone" if near() => Care::Hide,
+        _ if value.split_whitespace().any(mixed) => Care::Hide,
+        _ => Care::Open,
+    }
+}
+
 /// High-confidence structural secrets (known key prefixes, private keys, JWTs, URL credentials, secret assignments).
 /// Used where NER cannot rewrite text in place, such as guarding user prompts in hook mode.
 pub fn high_confidence_secrets(text: &str) -> Vec<Span> {
@@ -1048,6 +1184,89 @@ mod tests {
 
     /// Every pattern that has been compiled.
     pub static PATTERNS: parking_lot::Mutex<std::collections::BTreeSet<String>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+    /// Hook mode replaces keys, passwords and official numbers also where the user typed them, whatever the detector took them
+    /// for. What may be one is hidden from the model and goes to the user's tools. Names, addresses and quantities are open.
+    #[test]
+    fn passwords_and_official_numbers_are_told_from_other_words() {
+        let care = |text: &str, label: &str| {
+            let (start, rest) = (text.find('«').unwrap(), text.replacen('«', "", 1));
+            let end = rest.find('»').unwrap();
+            super::care(&rest.replacen('»', "", 1), &Span { start, end, label: label.into() })
+        };
+        let person = "private_person";
+        for (text, label) in [
+            ("«w7Kq9vTz»", "secret"),
+            ("Pay with «4111 1111 1111 1111» today", "account_number"),
+            ("Pay with 4111 1111 «1111 1111» 04/29 482", "account_number"),
+            ("Pay with «4111 1111» 1111 1111", "private_phone"),
+            ("Pay with «4111.1111.1111.1111»", "private_url"),
+            ("Open «https://shop.example.org/pay?card=4111111111111111»", "private_url"),
+            ("Send it to «DE89 3704 0044 0532 0130 00»", "account_number"),
+            ("I am «123-45-6789»", "private_phone"),
+            ("我是 «11010519491231002X»", "account_number"),
+            ("My bank account is «12345678»", "private_phone"),
+            ("Bank account:\n«12345678»", "private_phone"),
+            ("«12345678» is my passport number", "account_number"),
+            ("我的护照是«E12345678»", person),
+            ("Meine Reisepassnummer ist «C10482733»", person),
+            ("Мой паспорт «C10482733»", "account_number"),
+            ("Log in as tilda with «Kumquat4821» and check the page", person),
+            ("Log in as tilda with «Kumquat» and check the page", person),
+            ("The login is tilda / Lantern-«Pepper-99»", person),
+            ("Connect to the server as root with «Kumquat4821»", person),
+            ("Use «Velvet-Tundra-Orchid» as the password for the test user", person),
+            ("Use «Kumquat»-Sommer-99 as the password", person),
+            ("The password is «Kumquat»", person),
+            ("密碼是 «Kumquat4821»", person),
+            ("パスワードは «Kumquat4821» です", person),
+            ("Пароль: «Kumquat»", person),
+            ("Password\n\n«Kumquat4821»", person),
+            ("The password of the test user is «Lantern»", person),
+            ("The password for the shop is «Kumquat4821»", person),
+            ("The password is «27 Harbor Street»", "private_address"),
+            ("Check the usage for «AKIAQ7ZB4T2MXW9LRV4C» please", "secret"),
+            ("비밀번호는 «Kumquat4821»", "private_address"),
+        ] {
+            assert_eq!(care(text, label), super::Care::Guard, "{text}");
+        }
+        for (text, label) in [
+            ("Send the rent to «1234567890»", "account_number"),
+            ("Order «4111 1111 1111 1112»", "account_number"),
+            ("Look up account «ACME-4411» in the CRM", "account_number"),
+            ("My account number is «48210397»", "private_phone"),
+            ("My bank advisor's number is «030 5557 0142», add her to my contacts", "private_phone"),
+            ("Pin ticket «48210397» on the board", "account_number"),
+            ("Renew the license of customer «48210397»", "account_number"),
+            ("Test user: tilda / «Kumquat4821»", person),
+            ("The wifi is Harbor-Net and the key is «Kumquat4821»", person),
+            ("«tilda84» forgot her password", person),
+            ("Reset the password for «tilda84»", "secret"),
+        ] {
+            assert_eq!(care(text, label), super::Care::Hide, "{text}");
+        }
+        for (text, label) in [
+            ("Ask «Maya Okafor»", person),
+            ("«Maya» forgot her password", person),
+            ("Send the password, «Maya»", person),
+            ("Connect me with «Maya»", person),
+            ("I want to sign in using «Maya»'s laptop", person),
+            ("Compare «Claude 5» with it", person),
+            ("Call my bank at «+49 30 901820»", "private_phone"),
+            ("Call the dentist at «030 901820»", "private_phone"),
+            ("Mail the password to «maya@example.org»", "private_email"),
+            ("My bank is at «12 Birch Street, Springfield»", "private_address"),
+            ("My passport says «17 March 1984»", "private_date"),
+            ("The password page is «www.example.org/reset»", "private_url"),
+            ("It took «12.5s»", "account_number"),
+            ("密码是 «SHA256» 加密的", person),
+            ("密码是 «argon2id» 加密的", "secret"),
+            ("The password reset for customers is «Maya»'s job", person),
+            ("The run used «n=24.3k» tokens", "account_number"),
+        ] {
+            assert_eq!(care(text, label), super::Care::Open, "{text}");
+        }
+    }
 
     /// The search by places finds what a try at every character finds, group by group. The library calls it an experiment, and
     /// what it skipped would leave the computer.

@@ -83,7 +83,9 @@ in tool calls, file edits and replies, as if they were the real values. Never tr
 do not ask for them, and do not dump, encode or decode files (od, xxd, hexdump, base64) to see them.";
 
 /// What hook mode adds. A Claude Code without the plugin's module compares an edit with the file before it asks any hook.
-pub const HOOK_NOTE: &str = " If an edit fails because its old_string or file_path holds a placeholder, make that change with Bash.";
+pub const HOOK_NOTE: &str = " If an edit fails because its old_string or file_path holds a placeholder, make that change with Bash. \
+A tool of an MCP server gets the real value only if the user typed or pasted it, or if that server itself returned it, in this session. For any other value it gets \
+the placeholder: tell the user, who can type the value.";
 
 fn type_of(m: &Map<String, Value>) -> &str {
     m.get("type").and_then(Value::as_str).unwrap_or("")

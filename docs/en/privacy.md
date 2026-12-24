@@ -7,11 +7,11 @@ A small model on your computer finds names, emails, keys and other private value
 | | Proxy | Hook mode |
 | --- | --- | --- |
 | Works with | Claude Code in a terminal, Codex and DeepSeek Harness with an API key, OpenCode, and any client with a base URL | Claude Code, in the desktop app and in a terminal |
-| Replaces values in | The whole request: instructions, your words and tool output | The same, [with Claude Code 2.1.328 or later](claude-code.md#hook-mode) |
+| Replaces values in | The whole request: instructions, your words and tool output | The same [with Claude Code 2.1.328 or later](claude-code.md#hook-mode), but for [what you type](claude-code.md#what-you-type) |
 | Leaves alone | Images, PDFs and [a few fields](limits.md#what-still-leaves-your-computer) | Also your login name |
 | Switch it on | `holdback init`, or `holdback run` for one session | `holdback init --harness claude` |
 
-In a terminal, use the proxy. There your screen and the saved session show the real values, MCP tools get them too, and it works with every account. [Set up your client](clients.md)
+In a terminal, use the proxy. There your screen and the saved session show the real values, every tool gets them too, your own words are checked as well, and it works with every account. [Set up your client](clients.md)
 
 ## What is replaced
 

@@ -352,21 +352,65 @@ fn stays_open(command: &str, entry: &str) -> bool {
     matches!(entry, "claude-desktop" | "claude-vscode") && has("--input-format") && command.contains("stream-json")
 }
 
-/// The process that runs the hook, past the shells in between, with its command line.
+/// The parent of a process, and its command line.
+#[cfg(target_os = "linux")]
+fn process(pid: i32) -> Option<(i32, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let command = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some((stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?, String::from_utf8_lossy(&command).replace('\0', " ").trim().to_owned()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process(pid: i32) -> Option<(i32, String)> {
+    // in this locale `ps` prints words in every script as they are
+    let out = std::process::Command::new("ps").args(["-ww", "-o", "ppid=,command=", "-p", &pid.to_string()]).env("LC_ALL", "en_US.UTF-8").output().ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (parent, command) = line.split_once(' ')?;
+    Some((parent.parse().ok()?, command.trim().to_owned()))
+}
+
+/// The process that runs the hook, past the shells in between, with its command line. The name of a process does not tell a
+/// shell: on Linux one that runs a script has the name of the script.
+#[cfg(unix)]
 fn client() -> Option<(i32, String)> {
-    let ask = |pid: i32, what: &str| {
-        let out = std::process::Command::new("ps").args(["-o", what, "-p", &pid.to_string()]).output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
-    };
     let mut pid = parent();
-    for _ in 0..5 {
-        let name = ask(pid, "comm=")?;
-        if !matches!(name.rsplit('/').next().unwrap_or("").trim_start_matches('-'), "sh" | "bash" | "zsh" | "dash") {
-            return Some((pid, ask(pid, "command=")?));
+    for _ in 0..6 {
+        let (above, command) = process(pid)?;
+        let program = command.split_whitespace().next().unwrap_or("");
+        if !matches!(program.rsplit('/').next().unwrap_or("").trim_start_matches('-'), "sh" | "bash" | "zsh" | "dash") {
+            return Some((pid, command));
         }
-        pid = ask(pid, "ppid=")?.parse().ok()?;
+        pid = above;
     }
     None
+}
+
+/// Whether a person typed `prompt` in the client that runs this hook, and whether the client's input is something else than a
+/// terminal. With `claude -p` and in programs that use Claude Code a prompt can hold a whole file, and so can the first one in
+/// a terminal: `claude "$(cat notes.txt)"` or `cat notes.txt | claude`.
+#[cfg(unix)]
+pub fn typed_by_a_person(prompt: &str) -> (bool, bool) {
+    match std::env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() {
+        Ok("claude-desktop" | "claude-vscode") => return (true, false),
+        Ok("cli") => {}
+        _ => return (false, false),
+    }
+    let Some((pid, command)) = client() else { return (false, true) };
+    // Word by word, because `ps` has its own way to print a tab or the end of a line, and Claude Code leaves some signs out.
+    let words = || prompt.split(|c: char| c.is_whitespace() || c.is_control());
+    let from_command: usize = words().filter(|word| command.contains(word)).map(str::len).sum();
+    let input = if cfg!(target_os = "linux") {
+        std::fs::read_link(format!("/proc/{pid}/fd/0")).ok().map(|file| file.display().to_string())
+    } else {
+        let out = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-p", &pid.to_string(), "-d", "0", "-Fn"]).output();
+        out.ok().and_then(|out| String::from_utf8_lossy(&out.stdout).lines().find_map(|line| line.strip_prefix('n').map(str::to_owned)))
+    };
+    (from_command * 2 < words().map(str::len).sum(), !input.is_some_and(|file| file.starts_with("/dev/tty") || file.starts_with("/dev/pts/")))
+}
+
+#[cfg(not(unix))]
+pub fn typed_by_a_person(_: &str) -> (bool, bool) {
+    (false, false)
 }
 
 #[cfg(unix)]
@@ -380,15 +424,15 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
-/// `holdback next --wait`: sits with an idle session until the user sends something. Prints it and returns `WAKE`.
+/// `holdback next --wait`: sits with an idle session until the user sends something. Returns the words for the agent.
 #[cfg(unix)]
-pub fn wait(state: &Path, event: &Value) -> i32 {
-    let Some(session) = session_of(event) else { return 0 };
+pub fn wait(state: &Path, event: &Value) -> Option<String> {
+    let session = session_of(event)?;
     let entry = std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default();
-    let Some((pid, _)) = client().filter(|(_, command)| stays_open(command, &entry)) else { return 0 };
+    let (pid, _) = client().filter(|(_, command)| stays_open(command, &entry))?;
     let mail = Mailbox::of(state, session);
     if event["hook_event_name"] == "PostToolUse" && (of_helper(event) || !mail.halted()) {
-        return 0;
+        return None;
     }
     let shell = parent();
     let mut asked = std::time::Instant::now();
@@ -403,18 +447,12 @@ pub fn wait(state: &Path, event: &Value) -> i32 {
         !alive(pid)
     };
     let mine = mail.sit();
-    match mail.hear(&mine, Duration::from_millis(200), &mut gone) {
-        Some(text) => {
-            println!("{}", from_user(&mail, &text));
-            WAKE
-        }
-        None => 0,
-    }
+    mail.hear(&mine, Duration::from_millis(200), &mut gone).map(|text| from_user(&mail, &text))
 }
 
 #[cfg(not(unix))]
-pub fn wait(_: &Path, _: &Value) -> i32 {
-    0
+pub fn wait(_: &Path, _: &Value) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

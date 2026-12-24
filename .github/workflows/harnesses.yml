@@ -1,9 +1,11 @@
-name: Weekly client compatibility
+# Whether the newest clients still work with holdback. A new Claude Code comes almost every day, and hook mode depends on how it
+# calls hooks, what it lets a plugin see and which replacements it accepts.
+name: Daily client compatibility
 on:
   workflow_dispatch:
   schedule:
     # GitHub sends scheduled-run notifications to the person who last changed this cron.
-    - cron: '27 9 * * 1'
+    - cron: '27 9 * * *'
 
 permissions:
   contents: read
@@ -30,6 +32,7 @@ jobs:
           echo '{"texts":["Contact dev@example.com"]}' | ./target/release/holdback spans /dev/stdin
       - name: Install current clients
         run: |
+          sudo apt-get update && sudo apt-get install -y zsh
           npm install --global --prefix "$RUNNER_TEMP/clients" @anthropic-ai/claude-code@latest @openai/codex@latest @opencode/cli@latest @deepseek-ai/dsh@latest
           echo "$RUNNER_TEMP/clients/bin" >> "$GITHUB_PATH"
       - name: Check all four clients against the local upstream
@@ -39,5 +42,9 @@ jobs:
             "$client" --version
           done
           python3 bench/check_harnesses.py
+      - name: Check hook mode with every tool of Claude Code
+        if: ${{ !cancelled() }}
+        run: python3 bench/check_hook_tools.py
       - name: Audit a temporary OpenCode session during and after its test
+        if: ${{ !cancelled() }}
         run: python3 bench/check_opencode.py

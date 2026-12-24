@@ -485,6 +485,11 @@ async fn hook(port: u16) -> Result<()> {
         event["client"] = json!(client);
         raw = event.to_string();
     }
+    if event["hook_event_name"] == "UserPromptSubmit" && event["typed"].is_null() {
+        let (typed, piped) = oversight::mail::typed_by_a_person(event["prompt"].as_str().unwrap_or(""));
+        (event["typed"], event["piped"]) = (json!(typed), json!(piped));
+        raw = event.to_string();
+    }
     let deadline = hook_deadline(event["hook_event_name"].as_str().unwrap_or(""));
     println!("{}", hook_answer(port, &raw, &event, deadline).await);
     Ok(())

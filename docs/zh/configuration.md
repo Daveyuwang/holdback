@@ -38,7 +38,7 @@
 
 | 文件 | 内容 | 在 1.x 中 |
 | --- | --- | --- |
-| `HOLDBACK_STATE_DIR` 里的 `values.json` | 钩子模式保存的映射表：每个占位符和它的值、holdback 最早发现这个值的会话、能还原它的会话，以及创建时间和最近使用时间 | 保留 |
+| `HOLDBACK_STATE_DIR` 里的 `values.json` | 钩子模式保存的映射表：每个占位符和它的值、holdback 最早发现这个值的会话、能还原它的会话、会话里还有谁知道它，以及创建时间和最近使用时间；还有你在每个会话里打过的隐私值 | 保留 |
 | `HOLDBACK_CONFIG_DIR` 里的 `lists.json` | 保留列表和替换列表，`{"keep": [...], "replace": [...]}`，可以另加 `"keep_kinds": [...]`，也可以手动编辑 | 保留 |
 | `values.json` 旁边的 `sightings.log` | 值和上下文的掩码，每行一个 JSON 对象。升级会保留旧行 | 行的内容可能改变 |
 | `HOLDBACK_STATE_DIR` 里的 `secret-<port>` | 该端口上 `holdback serve` 的密钥，每次启动都换新，`holdback` 命令和钩子模式发请求时都要带上 | 可能改变 |

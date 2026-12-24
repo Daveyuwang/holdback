@@ -7,6 +7,10 @@
 //! holdback did not give the session and that no tool output in the session held as text. A MessageDisplay hook
 //! puts the session's values back into the text shown to the user.
 //!
+//! What the user types is sent as they typed it, but for keys, passwords and the numbers of cards, bank accounts and
+//! persons: they decide what to tell the model. A tool that does its work away from this computer, such as one of an MCP
+//! server, gets the value of a placeholder only if the user or that server gave it to the agent.
+//!
 //! Much of what reaches the model passes no such hook: the system prompt, what the user types, files that Claude Code
 //! attaches by itself, the error of a failed tool call. So the plugin's module `module.ts` shows holdback each request as
 //! Claude Code is about to send it, and sends what holdback makes of it or nothing. A Claude Code that does not let the
@@ -14,8 +18,9 @@
 //! printed is checked before that, by `hook_failed` in `main.rs`.
 use crate::checked_json::parse as checked_json;
 use crate::protocols::{HOOK_NOTE, Kind, NOTE, is_media_object, new_texts, redact_own_request};
-use crate::vault::{HookDelivery, Scope, Vault};
+use crate::vault::{HookDelivery, PASTED, Scope, TYPED, Vault};
 use anyhow::{Context, Result, ensure};
+use memchr::memmem;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -47,6 +52,66 @@ const RESTORES: &[&str] = &[
 /// no such thing, the tool's error repeats the name, and only the check of the request sees that. Claude Code looks for a skill
 /// before it asks the hook, so it takes the `ToolCall` of `module.ts` to find one.
 const NAMES: &[(&str, &str)] = &[("Agent", "subagent_type"), ("Monitor", "command"), ("SendMessage", "to"), ("Skill", "skill"), ("ToolSearch", "query")];
+
+/// The name under which `EntryMeta::known_to` holds the MCP server of `tool`. Names can hold two underscores in a row, so what
+/// stands before the last two counts: rather two servers for one than one for two.
+fn server(tool: &str) -> String {
+    tool.strip_prefix("mcp__").and_then(|rest| rest.rsplit_once("__")).map_or(String::new(), |(server, _)| format!("mcp__{server}"))
+}
+
+/// Whose values go to a tool that is not one of `RESTORES`: those of the user, who wants something done with them, and those of
+/// the tool's own server, which has them already. What the user only pasted does not go where a model reads it, such as
+/// into a web search or into another session that a tool of the desktop app starts. Where nobody checks the requests, a server
+/// does not get its own values back, because nobody would check the error of a call that fails either.
+fn givers<'a>(tool: &str, server: &'a str, checked: bool) -> Vec<&'a str> {
+    let read_by_a_model = tool != "WebFetch" && server.is_empty() || server.starts_with("mcp__ccd_") || server == "mcp__scheduled-tasks";
+    let mut givers = vec![TYPED];
+    givers.extend((!read_by_a_model).then_some(PASTED));
+    givers.extend(checked.then_some(server));
+    givers
+}
+
+/// What the user typed of a prompt, and the lines that they pasted. Claude Code puts a paste of more than three lines in a tag,
+/// and a prompt that is very long without one holds a paste too. Where no person types, a program wrote the prompt, maybe from
+/// a file, so all of it counts as pasted. So does what stands in another tag, such as the lines that are selected in an editor.
+/// A tag with a hyphen is one of Claude Code's own, such as `task-notification`, and what it holds is neither.
+fn from_user(event: &Value, typed_by_a_person: bool) -> (String, String) {
+    const LONG: usize = 2_000;
+    let prompt = event["prompt"].as_str().unwrap_or("");
+    let (mut typed, mut pasted, mut at) = (String::new(), String::new(), 0);
+    while let Some(tag) = prompt[at..].find('<').map(|i| at + i) {
+        typed.push_str(&prompt[at..tag]);
+        let rest = &prompt[tag + 1..];
+        // A tag is short. To look further takes long in a text that only seems to have some.
+        let opening: String = rest.chars().take(200).collect();
+        let name: String = opening.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+        // The end of a paste repeats the ID of its beginning, so that the pasted text cannot end it.
+        let find = |end: &str| memmem::find(rest.as_bytes(), end.as_bytes()).map(|i| tag + 1 + i);
+        let end = opening.split_once('>').filter(|_| name.starts_with(char::is_alphabetic)).and_then(|(whole, _)| find(&format!("</{whole}>")).or_else(|| find(&format!("</{name}"))));
+        at = match end {
+            Some(end) => {
+                let end = prompt[end..].find('>').map_or(prompt.len(), |i| end + i + 1);
+                if !name.contains('-') {
+                    // whole lines, as the request holds them
+                    let (from, to) = (prompt[..tag].rfind('\n').map_or(0, |i| i + 1), prompt[end..].find('\n').map_or(prompt.len(), |i| end + i));
+                    pasted.push_str(&prompt[from..to]);
+                    pasted.push('\n');
+                }
+                typed.push('\n');
+                end
+            }
+            None => {
+                typed.push('<');
+                tag + 1
+            }
+        };
+        if typed.len() > 4 * LONG {
+            return (String::new(), prompt.to_owned());
+        }
+    }
+    typed.push_str(&prompt[at..]);
+    if typed_by_a_person && typed.chars().count() <= LONG { (typed, pasted) } else { (String::new(), typed + "\n" + &pasted) }
+}
 
 /// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
 /// under `data` or `file_data` is skipped by `is_media_object`.
@@ -307,7 +372,9 @@ pub fn texts(event: &Value, vault: &Vault) -> Vec<String> {
         texts.retain(|text| !vault.was_given(text, event["session_id"].as_str().unwrap_or("")));
         return texts;
     }
-    if rewritten(event) {
+    if event["hook_event_name"] == "UserPromptSubmit" {
+        texts.push(from_user(event, event["typed"] == true).0);
+    } else if rewritten(event) {
         let _ = rewrite_output(event, |s| {
             texts.push(s.to_owned());
             Ok(s.to_owned())
@@ -324,7 +391,19 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
     let session = event["session_id"].as_str().filter(|s| !s.is_empty());
     Ok(match name {
         "PostToolUse" if rewritten(event) => {
-            let mut delivery = HookDelivery::default();
+            if let (Some(session), true) = (session, event["tool_name"] == "AskUserQuestion") {
+                let said = &event["tool_response"];
+                let answers = said["answers"].as_object().into_iter().flatten().map(|(_, answer)| answer);
+                let notes = said["annotations"].as_object().into_iter().flatten().map(|(_, note)| &note["notes"]);
+                for answer in answers.chain(notes).chain([&said["response"]]).filter_map(Value::as_str) {
+                    vault.type_in(answer, session)?;
+                }
+            }
+            let server = server(event["tool_name"].as_str().unwrap_or(""));
+            if let Some(session) = session {
+                vault.expect(&event["tool_input"], &texts(event, vault), session, !server.is_empty());
+            }
+            let mut delivery = HookDelivery::from(server);
             match rewrite_output(event, |s| vault.redact_hook(s, session, &mut delivery)) {
                 Err(_) => withhold(event, "holdback could not preserve the tool output"),
                 Ok((out, changed)) => {
@@ -346,21 +425,32 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
             json!({"hookSpecificOutput":{"hookEventName":name,"permissionDecision":"deny",
                 "permissionDecisionReason":"holdback cannot check what this tool reports, because its lines reach the model without a hook. Run the command with Bash in the background instead, and read its output file."}})
         }
-        "PreToolUse" | "ToolCall" if RESTORES.contains(&event["tool_name"].as_str().unwrap_or("")) => {
-            let (mut input, mut foreign, scope) = (event["tool_input"].clone(), HashSet::new(), Scope::Session(session));
-            let changed = map_strings(&mut input, &mut Vec::new(), &[], &mut |_, s, _| {
-                foreign.extend(vault.foreign(s, session));
-                Ok(vault.restore(s, false, &scope).0)
+        "PreToolUse" | "ToolCall" => {
+            let tool = event["tool_name"].as_str().unwrap_or("");
+            let (local, server) = (RESTORES.contains(&tool), server(tool));
+            let givers = givers(tool, &server, vault.checks_requests(session));
+            let (all, known) = (Scope::Session(session), Scope::Known(session.unwrap_or(""), &givers));
+            let named = NAMES.iter().find(|(name, _)| *name == tool && vault.checks_requests(session)).map(|(_, key)| *key);
+            if tool == "WebSearch" && let (Some(query), Some(session)) = (event["tool_input"]["query"].as_str(), session) {
+                vault.look_up(query, session, &known);
+            }
+            let (mut input, mut foreign) = (event["tool_input"].clone(), HashSet::new());
+            let changed = map_strings(&mut input, &mut Vec::new(), &[], &mut |path, s, _| {
+                if local {
+                    foreign.extend(vault.foreign(s, session));
+                }
+                let scope = if local || named.is_some_and(|key| path == [key]) { &all } else { &known };
+                Ok(vault.restore(s, false, scope).0)
             });
             if changed.is_err() {
                 json!({"hookSpecificOutput":{"hookEventName":name,"permissionDecision":"deny","permissionDecisionReason":"holdback could not preserve all tool arguments"}})
             } else if !foreign.is_empty() {
-                denied(event["tool_name"].as_str().unwrap_or(""), foreign.len())
+                denied(tool, foreign.len())
             } else if matches!(changed, Ok(true)) {
                 // When a command ends in the background, a notice names its description, or else the command itself, and no
                 // hook sees that notice.
                 let shown = ["description", "command"].iter().map(|key| &event["tool_input"][key]).find(|v| v.is_string());
-                if event["tool_name"] == "Bash" && let Some(shown) = shown {
+                if tool == "Bash" && let Some(shown) = shown {
                     input["description"] = shown.clone();
                 }
                 specific(name, "updatedInput", input)
@@ -368,34 +458,36 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
                 json!({})
             }
         }
-        "PreToolUse" | "ToolCall" if vault.checks_requests(session) => {
-            let mut input = event["tool_input"].clone();
-            let named = NAMES.iter().find(|(tool, _)| event["tool_name"] == *tool).and_then(|(_, key)| input.get_mut(key));
-            let Some(Value::String(said)) = named else { return Ok(json!({})) };
-            let (value, _) = vault.restore(said, false, &Scope::Session(session));
-            if value == *said {
-                return Ok(json!({}));
-            }
-            *said = value;
-            specific(name, "updatedInput", input)
-        }
         "MessageDisplay" => {
             let delta = event["delta"].as_str().unwrap_or("");
             let (shown, _) = vault.restore(delta, false, &Scope::Session(session));
             if shown != delta { specific(name, "displayContent", json!(shown)) } else { json!({}) }
         }
-        // Until a request of this session has passed, nobody knows whether holdback will see the one with this prompt.
-        "UserPromptSubmit" if vault.checks_requests(session) => json!({}),
-        "UserPromptSubmit" => match vault.count_high_confidence_secrets(event["prompt"].as_str().unwrap_or("")) {
-            0 => json!({}),
-            found => {
+        "UserPromptSubmit" => {
+            let prompt = event["prompt"].as_str().unwrap_or("");
+            if let Some(session) = session {
+                // What is piped into a terminal's `claude` is its first prompt. After that the user types.
+                let piped = vault.first_prompt(session) && event["piped"] == true;
+                let (typed, pasted) = from_user(event, event["typed"] == true && !piped);
+                vault.paste_in(&pasted, session);
+                vault.type_in(&typed, session)?;
+            }
+            let found = vault.count_high_confidence_secrets(prompt);
+            // Until a request of this session has passed, nobody knows whether holdback will see the one with this prompt.
+            if found == 0 || vault.checks_requests(session) {
+                json!({})
+            } else {
                 eprintln!("hook UserPromptSubmit: stopped a prompt with {found} high-confidence secrets");
                 json!({"decision": "block", "reason": "holdback stopped this message, because it holds a key or a password and holdback does not know yet whether it can replace \
 what you type in this session. Put it in a file that the agent reads, or send it after the first answer. If it is neither a key nor a password, `holdback keep` lets it through."})
             }
         },
         // A hook cannot change the output of a failed call. The request that holds it is checked, or else the user is told.
-        "PostToolUseFailure" if vault.checks_requests(session) => json!({}),
+        "PostToolUseFailure" if vault.checks_requests(session) => {
+            let elsewhere = !server(event["tool_name"].as_str().unwrap_or("")).is_empty();
+            vault.expect(&event["tool_input"], &[event["error"].as_str().unwrap_or("").to_owned()], session.unwrap_or(""), elsewhere);
+            json!({})
+        }
         "PostToolUseFailure" => match vault.count(event["error"].as_str().unwrap_or(""))? {
             0 => json!({}),
             sent => {
@@ -851,6 +943,420 @@ pub(crate) mod tests {
         answer(&mut vault, &request("sess-B", json!([{"role": "user", "content": format!("Mail {EMAIL}")}]))).unwrap();
         let input = &answer(&mut vault, &call(Some("sess-B"), "Bash", &email)).unwrap()["hookSpecificOutput"]["updatedInput"];
         assert_eq!(input["command"], format!("echo {EMAIL}"));
+    }
+
+    /// A prompt that the user types in `session`.
+    fn typed(session: &str, text: &str) -> Value {
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": text, "typed": true})
+    }
+
+    /// What `tool` returned in `session`, as the model gets it.
+    fn returned(vault: &mut Vault, session: &str, tool: &str, text: &str) -> String {
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": session, "tool_name": tool, "tool_response": {"stdout": text, "stderr": "", "interrupted": false}});
+        let out = answer(vault, &event).unwrap();
+        out.pointer("/hookSpecificOutput/updatedToolOutput/stdout").and_then(Value::as_str).unwrap_or(text).to_string()
+    }
+
+    /// What `tool` gets when the model calls it with `text`.
+    fn gets(vault: &mut Vault, session: &str, tool: &str, text: &str) -> String {
+        let event = json!({"hook_event_name": "PreToolUse", "session_id": session, "tool_name": tool, "tool_input": {"query": text}});
+        let out = answer(vault, &event).unwrap();
+        out.pointer("/hookSpecificOutput/updatedInput/query").and_then(Value::as_str).unwrap_or(text).to_string()
+    }
+
+    /// The text of the only message of a request in `session`, as it is sent.
+    fn sent(vault: &mut Vault, session: &str, text: &str) -> String {
+        let event = request(session, json!([{"role": "user", "content": text}]));
+        let body = answer(vault, &event).unwrap()["body"].take();
+        body["messages"][0]["content"].as_str().unwrap_or(text).to_string()
+    }
+
+    fn new_vault() -> Vault {
+        Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap())
+    }
+
+    /// The user decides what to type: it is sent like that, also with words of Claude Code around it, and stays readable in what
+    /// tools return in the session. Keys, passwords, the numbers of cards and what the user always replaces are replaced all the
+    /// same, and so is whatever else the request holds. The next process knows it too.
+    #[test]
+    fn what_the_user_types_is_sent_as_typed() {
+        let store = std::env::temp_dir().join(format!("holdback-typed-{}/values.json", std::process::id()));
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(store.with_file_name("lists.json"), json!({"replace": ["Project Heron"]}).to_string()).unwrap();
+        let open = || {
+            let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), store.with_file_name("lists.json"), &store).unwrap();
+            vault.keep_in(store.clone()).unwrap();
+            vault
+        };
+        let mut vault = open();
+        let words = format!("Ask {PERSON} at {EMAIL} about the refund.");
+        assert_eq!(answer(&mut vault, &typed("sess-A", &words)).unwrap(), json!({}));
+        let around = format!("The user sent a new message while you were working:\n{words}\n\nNote: a.txt changed. Now it says:\n1\tMail omar.haddad@example.org\n");
+        let said = sent(&mut vault, "sess-A", &around);
+        assert!(said.contains(&words) && !said.contains("omar.haddad"), "{said}");
+        assert_eq!(returned(&mut vault, "sess-A", "Bash", &format!("owner: {EMAIL}")), format!("owner: {EMAIL}"));
+        assert!(!sent(&mut vault, "sess-B", &words).contains(EMAIL), "nobody typed it in the other session");
+
+        let guarded = "Pay for Project Heron with card 4111 1111 1111 1111 and connect to postgres://app:w7Kq9vTz@db.example.org/shop";
+        answer(&mut vault, &typed("sess-A", guarded)).unwrap();
+        let said = sent(&mut vault, "sess-A", guarded);
+        assert!(["Heron", "4111 1111", "w7Kq9vTz"].iter().all(|value| !said.contains(value)) && said.starts_with("Pay for [PRIVATE_VALUE_"), "{said}");
+        let used = gets(&mut vault, "sess-A", "mcp__shop__order", &said);
+        assert!(used.contains("Project Heron") && !used.contains("4111 1111") && !used.contains("w7Kq9vTz"), "{used}");
+
+        vault.save().unwrap();
+        let mut later = open();
+        assert_eq!(returned(&mut later, "sess-A", "Bash", &format!("owner: {EMAIL}")), format!("owner: {EMAIL}"));
+        assert_eq!(gets(&mut later, "sess-A", "mcp__shop__order", &said), used);
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    /// A part of what the user typed can be a private value by itself that the session knows from a file. The user's words stay
+    /// whole all the same, in what they typed and where a tool returns it, also when the detector finds only the parts there.
+    #[test]
+    fn what_the_user_types_is_not_taken_apart() {
+        let mut vault = new_vault();
+        let know = |vault: &mut Vault, text: &str, values: &[(&str, &str)]| {
+            let spans = values.iter().map(|(value, label)| (text.find(value).unwrap(), value.len(), label)).map(|(start, len, label)| crate::detect::Span { start, end: start + len, label: (*label).into() }).collect();
+            vault.remember(text, spans);
+        };
+        for text in ["Ask Okafor or okafor@example.org.", "Then Okafor and okafor@example.org again."] {
+            know(&mut vault, text, &[("Okafor", "private_person"), ("okafor@example.org", "private_email")]);
+            assert!(!returned(&mut vault, "sess-A", "Bash", text).contains("kafor"));
+        }
+        let words = "Mail Maya Okafor, maya.okafor@example.org, today.";
+        know(&mut vault, words, &[("Maya Okafor", "private_person"), ("maya.okafor@example.org", "private_email")]);
+        answer(&mut vault, &typed("sess-A", words)).unwrap();
+        assert_eq!(sent(&mut vault, "sess-A", words), words);
+        let listed = "1. Maya Okafor <maya.okafor@example.org>, 2. Okafor";
+        know(&mut vault, listed, &[("Maya", "private_person"), ("maya", "private_person")]);
+        let shown = returned(&mut vault, "sess-A", "Bash", listed);
+        assert!(shown.starts_with("1. Maya Okafor <maya.okafor@example.org>, 2. ["), "{shown}");
+    }
+
+    /// What the agent knows from a file by its placeholder keeps it when the user types it, so that the two match. A tool that
+    /// acts elsewhere gets the value, because the user named it, and placeholders for all that nobody gave it.
+    #[test]
+    fn a_typed_value_from_a_file_keeps_its_placeholder() {
+        let (mut vault, email, person) = session_a();
+        let words = format!("Mail {EMAIL} today.");
+        answer(&mut vault, &typed("sess-A", &words)).unwrap();
+        assert_eq!(sent(&mut vault, "sess-A", &words), format!("Mail {email} today."));
+        for tool in ["mcp__mail__send", "WebFetch", "mcp__ccd_session__start_session", "TodoWrite"] {
+            assert_eq!(gets(&mut vault, "sess-A", tool, &format!("{email} and {person}")), format!("{EMAIL} and {person}"), "{tool}");
+        }
+        assert_eq!(gets(&mut vault, "sess-B", "mcp__mail__send", &email), email);
+
+        // The provider runs a web search, so the value has to be readable there and in what the search finds.
+        assert_eq!(gets(&mut vault, "sess-A", "WebSearch", &format!("{email} and {person}")), format!("{EMAIL} and {person}"));
+        let search = format!("Perform a web search for the query: {EMAIL}");
+        assert_eq!(sent(&mut vault, "sess-A", &search), search);
+        assert_eq!(returned(&mut vault, "sess-A", "WebSearch", &format!("{EMAIL} answers")), format!("{EMAIL} answers"));
+        assert!(!sent(&mut vault, "sess-B", &search).contains(EMAIL));
+    }
+
+    /// A paste is checked like a file, but the tools that the user asks for get it: a text in tags, a long text, and the prompt of
+    /// a program. A model does not read it on the way, and a message that Claude Code wrote itself is no paste.
+    #[test]
+    fn a_paste_is_replaced_and_reaches_the_tools() {
+        let mail = format!("Mail {EMAIL} today.");
+        let long = format!("Sort this:\n{}{mail}", "Look at each of these lines first.\n".repeat(60));
+        for (n, (text, person_types, by_user)) in [
+            (format!("Sort this: <b>now</b>\n<pasted_content id=\"7f3a\">\n{mail}\n</pasted_content id=\"7f3a\">"), true, true),
+            (format!("Sort this:\n<pasted_content id=\"7f3a\">\nHe wrote </pasted_content> and\n{mail}\n</pasted_content id=\"7f3a\">"), true, true),
+            (format!("{long}\n<pasted_content>\n{}\n</pasted_content>", "a < b and more\n".repeat(9_000)), true, true),
+            (mail.clone(), false, true),
+            (format!("<task-notification>\n{mail}\n</task-notification>"), true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut vault = new_vault();
+            let mut event = typed("sess-A", &text);
+            event["typed"] = json!(person_types);
+            answer(&mut vault, &event).unwrap();
+            let said = sent(&mut vault, "sess-A", &text);
+            assert!(!said.contains(EMAIL), "text {n}");
+            let at = said.find("Mail [").unwrap() + 5;
+            let placeholder = said[at..].split(' ').next().unwrap();
+            assert_eq!(gets(&mut vault, "sess-A", "mcp__mail__send", placeholder), if by_user { EMAIL } else { placeholder }, "text {n}");
+            for tool in ["WebSearch", "mcp__ccd_session__start_session", "Agent"] {
+                assert_eq!(gets(&mut vault, "sess-A", tool, placeholder), placeholder, "text {n} for {tool}");
+            }
+        }
+    }
+
+    /// An editor puts the file or the lines that it shows in front of what the user types. These are checked like a file.
+    #[test]
+    fn what_an_editor_adds_is_no_typed_text() {
+        let mut vault = new_vault();
+        let shown = "<ide_selection>The user selected these lines from /x/a.csv:\nMail omar.haddad@example.org\n</ide_selection>";
+        let text = format!("{shown}\nAsk {PERSON} at {EMAIL} if a < b.");
+        answer(&mut vault, &typed("sess-A", &text)).unwrap();
+        let said = sent(&mut vault, "sess-A", &text);
+        assert!(said.ends_with(&format!("Ask {PERSON} at {EMAIL} if a < b.")) && !said.contains("omar.haddad"), "{said}");
+        let placeholder = said.split_once("Mail ").unwrap().1.lines().next().unwrap();
+        assert_eq!(gets(&mut vault, "sess-A", "mcp__mail__send", placeholder), "omar.haddad@example.org");
+    }
+
+    /// A server gets back what it returned itself, such as a customer or the mark of the next page, and nothing that others
+    /// returned. A placeholder that it only repeats is no proof that it has the value. Where nobody checks the requests, it gets
+    /// nothing back, because the error of a call that fails would bring the value to the model.
+    #[test]
+    fn a_server_gets_back_what_it_returned() {
+        let mut vault = new_vault();
+        let find = |vault: &mut Vault| returned(vault, "sess-A", "mcp__crm__find", &format!("Customer: {EMAIL}")).replace("Customer: ", "");
+        let customer = find(&mut vault);
+        assert_ne!(customer, EMAIL);
+        assert_eq!(gets(&mut vault, "sess-A", "mcp__crm__update", &customer), customer, "nobody checks its requests yet");
+        for session in ["sess-A", "sess-B"] {
+            sent(&mut vault, session, "Hello");
+        }
+        assert_eq!(gets(&mut vault, "sess-A", "mcp__crm__update", &customer), EMAIL);
+        for (session, tool) in [("sess-A", "mcp__mail__send"), ("sess-A", "mcp__crm__eu__update"), ("sess-A", "WebFetch"), ("sess-A", "WebSearch"), ("sess-B", "mcp__crm__update")] {
+            assert_eq!(gets(&mut vault, session, tool, &customer), customer, "{tool} in {session}");
+        }
+        returned(&mut vault, "sess-A", "mcp__mail__send", &format!("Sent to {customer}"));
+        assert_eq!(gets(&mut vault, "sess-A", "mcp__mail__send", &customer), customer);
+    }
+
+    /// A tool says a value that it got in words in which the detector does not find it, also in the error of a call that failed.
+    /// The model still gets the placeholder. The same word elsewhere is no private value for that.
+    #[test]
+    fn what_a_tool_says_again_stays_hidden() {
+        let echoes = ["No entry for {}", "OK {}", "{\"ok\":true,\"assignee\":\"{}\"}", "Updated: {} (active)", "{}", "Error 404: {} not found", "Duplicate key {}", "Not allowed to change {}"];
+        for (first, value) in [
+            ("Assignee: {}, who works on the refund.", "Maya"),
+            ("Please ask {} about the refund.", "Kim"),
+            ("Ship it to {}, second floor.", "12 Birch Street"),
+            ("Date of birth: {}", "1984-03-17"),
+            ("负责人是{}，她在处理退款。", "王小芳"),
+        ] {
+            for (echo, tool) in echoes.iter().flat_map(|echo| [(echo, "mcp__crm__update"), (echo, "Bash")]) {
+                let mut vault = new_vault();
+                sent(&mut vault, "sess-A", "Hello");
+                if tool == "Bash" {
+                    // a command says again what the user pasted, and not every word that was once taken for a name
+                    let pasted = format!("<pasted_content>\n{}\n</pasted_content>", first.replace("{}", value));
+                    answer(&mut vault, &typed("sess-A", &pasted)).unwrap();
+                    sent(&mut vault, "sess-A", &pasted);
+                }
+                let shown = returned(&mut vault, "sess-A", "mcp__crm__find", &first.replace("{}", value));
+                let (before, after) = first.split_once("{}").unwrap();
+                let placeholder = shown.strip_prefix(before).unwrap().strip_suffix(after).unwrap();
+                assert!(placeholder.starts_with('['), "{shown}");
+                let real = gets(&mut vault, "sess-A", tool, placeholder);
+                assert_eq!(real, value);
+                let said = echo.replace("{}", value);
+                let ended = |event: &str, field: &str, said: Value| json!({"hook_event_name": event, "session_id": "sess-A", "tool_name": tool, "tool_input": {"query": [real]}, field: said});
+                let out = answer(&mut vault, &ended("PostToolUse", "tool_response", json!({"stdout": said, "stderr": "", "interrupted": false}))).unwrap();
+                let out = out.pointer("/hookSpecificOutput/updatedToolOutput/stdout").and_then(Value::as_str).unwrap_or(&said).to_owned();
+                assert_eq!(answer(&mut vault, &ended("PostToolUseFailure", "error", json!(format!("{said}\n")))).unwrap(), json!({}));
+                for back in [out, sent(&mut vault, "sess-A", &format!("The tool failed.\n{said}"))] {
+                    assert!(!back.contains(value), "{back}");
+                }
+            }
+        }
+
+        let [quiet, lent] = [Value::Null, json!({"query": "Mark"})].map(|input| {
+            let mut vault = new_vault();
+            sent(&mut vault, "sess-A", "Hello");
+            let shown = returned(&mut vault, "sess-A", "mcp__crm__find", "Assignee: Mark, who works on the refund.");
+            assert!(shown.starts_with("Assignee: ["), "{shown}");
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "mcp__crm__update", "tool_input": input, "tool_response": {"stdout": "set key Mark=1", "stderr": "", "interrupted": false}});
+            let out = answer(&mut vault, &event).unwrap().to_string();
+            (out.contains("Mark"), returned(&mut vault, "sess-A", "Bash", "Mark all rows as done.").contains("Mark"))
+        });
+        assert_eq!((lent.0, lent.1), (false, quiet.1), "a word that a tool got is no more private elsewhere than before");
+    }
+
+    /// Of keys, passwords and official numbers that the user types in all kinds of sentences, nearly none may leave. A word right
+    /// beside one, or its form, keeps it from the tools elsewhere too, typed or pasted, and in later messages. The detector cuts such
+    /// a number into pieces or takes a password for a name.
+    #[test]
+    fn typed_secrets_stay_on_the_computer() {
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let words = ["Kumquat", "Harbor", "Lantern", "Sommer", "Velvet", "Tundra", "Pepper", "Orchid"];
+        let mut card = |gap: &str| {
+            let mut digits: Vec<u64> = std::iter::once(4 + next(2)).chain((0..14).map(|_| next(10))).collect();
+            let sum: u64 = digits.iter().rev().enumerate().map(|(i, d)| if i % 2 == 1 { *d } else { d * 2 / 10 + d * 2 % 10 }).sum();
+            digits.push((10 - sum % 10) % 10);
+            digits.chunks(4).map(|group| group.iter().map(u64::to_string).collect::<String>()).collect::<Vec<_>>().join(gap)
+        };
+        // Sentences that tell what the value is, and others in which it can as well be something that a tool needs.
+        type Sentences = Vec<&'static str>;
+        let mut kinds: Vec<(&str, Sentences, Sentences, Vec<String>)> = vec![];
+        for gap in [" ", "-", "", "\u{a0}"] {
+            let pay = vec!["Pay with {} today.", "Use {} for the order.", "My card is {}", "Please charge {}, it expires 04/29.", "Please charge {} 04/29 482", "{}", "用 {} 付款", "Fill in the form: name Maya Okafor, number {}, expiry 04/29, CVV 482."];
+            kinds.push(("card", pay, vec![], (0..40).map(|_| card(gap)).collect()));
+        }
+        let passwords: Vec<String> = (0..240)
+            .map(|n| match n % 3 {
+                0 => format!("{}{}", words[next(8) as usize], 1000 + next(9000)),
+                1 => format!("{}{}!", words[next(8) as usize].to_lowercase(), 10 + next(90)),
+                _ => format!("{}-{}-{}", words[next(8) as usize], words[next(8) as usize], next(100)),
+            })
+            .collect();
+        kinds.push((
+            "password",
+            vec!["The password is {}.", "Log in as tilda with {} and check the page.", "My password: {}", "wifi password {}", "Use {} as the password for the test user.", "The login is tilda / {}", "密码是 {}", "用 tilda 和密碼 {} 登入",
+                "The password is {}.\nTry {} on the test page.", "La contraseña es {}", "パスワードは {} です", "비밀번호는 {}", "Passordet er {}", "Connect to the server as root with {}", "user tilda pass {}", "Password\n\n{}"],
+            vec!["Test user: tilda / {}", "The wifi is Harbor-Net and the key is {}", "Login data\n- tilda\n- {}", "Log in to the test shop. Take tilda and {}"],
+            passwords,
+        ));
+        kinds.push((
+            "passport",
+            vec!["My passport number is {}.", "Passport: {}", "{} is my passport.", "护照号 {}", "Mi pasaporte es {}", "Meine Reisepassnummer ist {}", "我的護照是 {}"],
+            vec!["The number in the passport of Maya is {}"],
+            (0..80).map(|_| format!("C{}", 10_000_000 + next(89_999_999))).collect(),
+        ));
+        kinds.push((
+            "bank account",
+            vec!["My bank account number is {}.", "Bank account:\n{}", "银行账号 {}", "My bank account is {}.\nSend the refund to {} today.", "我的銀行帳號是 {}"],
+            vec!["Wire it to account {}, routing 021000021.", "Send the rent to {}"],
+            (0..80).map(|_| (1_000_000_000 + next(8_999_999_999)).to_string()).collect(),
+        ));
+        let mut vault = new_vault();
+        for (kind, told, open, values) in kinds {
+            let (mut found, mut left, mut lent) = (0, 0, 0);
+            for (n, value) in values.iter().enumerate() {
+                let frame = told.iter().chain(&open).nth(n % (told.len() + open.len())).unwrap();
+                let text = frame.replace("{}", value);
+                let parts: Vec<&str> = value.split([' ', '-', '\u{a0}']).collect();
+                let whole = |said: &str| parts.iter().filter(|part| said.contains(**part)).count() * 2 > parts.len();
+                let session = |how: &str| format!("{kind} {n} {how} {}", value.len());
+                let again = format!("So try {value} again.");
+                if whole(&sent(&mut vault, &session("file"), &text)) {
+                    continue; // the detector misses it everywhere
+                }
+                let missed_later = whole(&sent(&mut vault, &session("file"), &again));
+                found += 1;
+                let told = told.contains(frame);
+                for (how, later) in [("typed", true), ("typed", false), ("pasted", false)] {
+                    let session = session(&format!("{how} {later}"));
+                    let mut said = String::new();
+                    // the same value once more, with nothing beside it
+                    for text in [Some(&text), (later && (told || !missed_later)).then_some(&again)].into_iter().flatten() {
+                        let mut event = typed(&session, text);
+                        event["typed"] = json!(how == "typed");
+                        answer(&mut vault, &event).unwrap();
+                        said = sent(&mut vault, &session, text);
+                        left += usize::from(whole(&said));
+                    }
+                    lent += usize::from(told && whole(&gets(&mut vault, &session, "mcp__shop__order", &said)));
+                }
+            }
+            println!("{kind}: {found} of {} found in a file, {left} times one leaves, {lent} times one that the sentence tells reaches a server", values.len());
+            assert!(found * 10 >= values.len() * 7 && left * 50 <= found && lent * 50 <= found, "{kind}: {found} found, {left} left, {lent} lent");
+        }
+        // a name and a number that stand in a password too
+        for text in ["The password is Maya1984", "My PIN is 4821."] {
+            answer(&mut vault, &typed("parts", text)).unwrap();
+            sent(&mut vault, "parts", text);
+        }
+        for (text, hidden) in [("Ask Maya about the refund.", false), ("Look up order 48210397 for me.", true)] {
+            answer(&mut vault, &typed("parts", text)).unwrap();
+            let said = sent(&mut vault, "parts", text);
+            assert!(said == text || hidden, "{said}");
+            assert_eq!(gets(&mut vault, "parts", "mcp__shop__order", &said), text);
+        }
+        // a word that was a name until the user called it their password
+        for (n, text) in ["Ask Kumquat about it.", "My password is Kumquat", "Please ask Kumquat about the refund."].into_iter().enumerate() {
+            answer(&mut vault, &typed("later", text)).unwrap();
+            let said = sent(&mut vault, "later", text);
+            assert_eq!(said == text, n == 0, "{said}");
+            assert_eq!(gets(&mut vault, "later", "mcp__shop__order", &said).contains("Kumquat"), n == 0);
+        }
+    }
+
+    /// What the user wants done with a phone number, a user name or a ticket reaches the tool, also when the sentence speaks of a
+    /// bank, a passport or a password.
+    #[test]
+    fn a_word_nearby_keeps_nothing_from_the_tools() {
+        let mut vault = new_vault();
+        for (n, (frame, value)) in [
+            ("My bank advisor's number is {}, add her to my contacts.", "030 5557 0142"),
+            ("Book a slot for my passport renewal, my number is {}.", "030 5557 0142"),
+            ("{} forgot her password, send her a reset link.", "tilda84"),
+            ("Invite {} and tell her to choose a password.", "hedwig1984"),
+            ("Pin ticket {} on the board.", "48210397"),
+            ("Renew the license of customer {}.", "48210397"),
+            ("Look up account {} in the CRM.", "ACME-4411"),
+            ("Order {} was paid by card, refund it.", "48210397"),
+        ].into_iter().enumerate() {
+            let (session, text) = (format!("s{n}"), frame.replace("{}", value));
+            sent(&mut vault, &session, "Hello");
+            answer(&mut vault, &typed(&session, &text)).unwrap();
+            let said = sent(&mut vault, &session, &text);
+            assert_eq!(gets(&mut vault, &session, "mcp__contacts__add", &said), text);
+        }
+    }
+
+    /// What is piped into a terminal's `claude` is its first prompt, also when it takes up an earlier session. After that the
+    /// user types.
+    #[test]
+    fn a_pipe_brings_the_first_prompt_only() {
+        let mut vault = new_vault();
+        answer(&mut vault, &typed("sess-A", "Hello there.")).unwrap();
+        for (first, address) in [(true, "omar.haddad@example.org"), (false, "lena.fischer@example.org")] {
+            if first {
+                answer(&mut vault, &json!({"hook_event_name": "SessionStart", "session_id": "sess-A", "source": "resume"})).unwrap();
+            }
+            let text = format!("Mail {address} today.");
+            let mut event = typed("sess-A", &text);
+            event["piped"] = json!(true);
+            answer(&mut vault, &event).unwrap();
+            assert_eq!(sent(&mut vault, "sess-A", &text) == text, !first);
+        }
+    }
+
+    /// A long text can only seem to hold tags. To look for their ends may not hold up the other sessions.
+    #[test]
+    fn a_text_with_many_open_tags_takes_no_time() {
+        let text = format!("{}{}>", "<a ".repeat(2_600), "x".repeat(1_000_000));
+        let start = std::time::Instant::now();
+        answer(&mut new_vault(), &typed("sess-A", &text)).unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    /// A single line can hold thousands of values. To ask for each of them whether the user typed it may not take the time of
+    /// reading the line again.
+    #[test]
+    fn a_long_line_takes_no_time_out_of_proportion() {
+        let text: String = (0..10_000).map(|n| format!("{{\"to\":\"a{n}@example.org\"}},")).collect();
+        let spans: Vec<crate::detect::Span> =
+            text.match_indices("a").filter(|(at, _)| text[..*at].ends_with(":\"")).map(|(at, _)| (at, at + text[at..].find('"').unwrap())).map(|(start, end)| crate::detect::Span { start, end, label: "private_email".into() }).collect();
+        assert_eq!(spans.len(), 10_000);
+        let time = |types: bool| {
+            let mut vault = new_vault();
+            if types {
+                answer(&mut vault, &typed("sess-A", "Look at this:")).unwrap();
+            }
+            vault.remember(&text, spans.clone());
+            let start = std::time::Instant::now();
+            assert!(!returned(&mut vault, "sess-A", "Bash", &text).contains("@example.org"));
+            start.elapsed()
+        };
+        // the best of a few, because other tests run at the same time
+        let (quiet, asked) = (0..4).map(|_| (time(false), time(true))).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1))).unwrap();
+        assert!(asked < 4 * quiet, "{asked:?} beside {quiet:?}");
+    }
+
+    /// What the user writes in answer to a question is typed too.
+    #[test]
+    fn an_answer_to_a_question_is_typed() {
+        let mut vault = new_vault();
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "AskUserQuestion",
+            "tool_response": {"questions": [{"question": "Whom should I ask?", "header": "Who", "options": [], "multiSelect": false}], "answers": {"Whom should I ask?": format!("Ask {PERSON} at {EMAIL}")}}});
+        assert_eq!(answer(&mut vault, &event).unwrap(), json!({}));
+        assert_eq!(returned(&mut vault, "sess-A", "Bash", &format!("owner: {EMAIL}")), format!("owner: {EMAIL}"));
+        let free = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "AskUserQuestion",
+            "tool_response": {"questions": [], "answers": {}, "response": "None of these, mail omar.haddad@example.org"}});
+        assert_eq!(answer(&mut vault, &free).unwrap(), json!({}));
     }
 
     /// `module.ts` sends a request as it is when `body` is null, and takes an empty answer for that of an older holdback.

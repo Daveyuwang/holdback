@@ -7,11 +7,11 @@
 | | 代理 | 钩子模式 |
 | --- | --- | --- |
 | 适用 | 终端里的 Claude Code，用 API 密钥的 Codex 和 DeepSeek Harness，OpenCode，以及任何能设置接口地址的客户端 | Claude Code，桌面应用和终端都行 |
-| 替换哪里 | 整个请求：指令、你说的话和工具输出 | 一样，[需要 Claude Code 2.1.328 或更新的版本](claude-code.md#钩子模式) |
+| 替换哪里 | 整个请求：指令、你说的话和工具输出 | 一样，[需要 Claude Code 2.1.328 或更新的版本](claude-code.md#钩子模式)，但[你打的字](claude-code.md#你打的字)除外 |
 | 不处理 | 图片、PDF 和[少数字段](limits.md#仍会离开电脑的内容) | 还有你的登录名 |
 | 打开方式 | `holdback init`，或用 `holdback run` 只管一次会话 | `holdback init --harness claude` |
 
-在终端里请用代理：屏幕上和保存的会话里都是真实值，MCP 工具也能拿到，而且什么账号都能用。[设置你的客户端](clients.md)
+在终端里请用代理：屏幕上和保存的会话里都是真实值，所有工具都能拿到，你打的字也会检查，而且什么账号都能用。[设置你的客户端](clients.md)
 
 ## 替换哪些内容
 

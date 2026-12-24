@@ -5,7 +5,7 @@
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::credentials::name_like;
 use crate::detect::{Detector, Span};
-use crate::precision::{TextRules, detect_prose, high_confidence_secrets, refine, refine_with};
+use crate::precision::{Care, TextRules, care, detect_prose, high_confidence_secrets, mixed, refine, refine_with, whole_word};
 use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
 use memchr::memmem;
@@ -72,7 +72,8 @@ struct Lists {
 /// What the saved map keeps beside each placeholder: the session that first met the value, where spreading looks
 /// after a restart; the hook sessions that holdback handed the placeholder to, the only sessions where it
 /// restores; and timestamps for pruning. `doubtful` marks a secret that reads as a name in the code, which the detector
-/// alone found, in one text so far: it does not spread. `saved` marks an entry that belongs in `values.json`: one that a hook
+/// alone found, in one text so far: it does not spread. `known_to` says who else has the value, in which hook session: `TYPED`,
+/// `PASTED` or the server of a tool that returned it. `GUARDED` marks a value of the user that no tool elsewhere may get. `saved` marks an entry that belongs in `values.json`: one that a hook
 /// answer handed out, or that was in the file already. Values that only proxy requests met stay in memory.
 #[derive(Clone, Default)]
 struct EntryMeta {
@@ -81,8 +82,14 @@ struct EntryMeta {
     created: u64,
     used: u64,
     doubtful: bool,
+    known_to: Vec<(String, String)>,
     saved: bool,
 }
+
+/// The user typed the value, or pasted it, in a hook session.
+pub const TYPED: &str = "typed";
+pub const PASTED: &str = "pasted";
+const GUARDED: &str = "guarded";
 
 impl EntryMeta {
     fn to_json(&self) -> Value {
@@ -99,6 +106,9 @@ impl EntryMeta {
         }
         if self.doubtful {
             obj.insert("doubtful".into(), json!(true));
+        }
+        if !self.known_to.is_empty() {
+            obj.insert("known_to".into(), json!(self.known_to));
         }
         Value::Object(obj)
     }
@@ -127,7 +137,8 @@ impl EntryMeta {
             },
         };
         let doubtful = saved.is_some_and(|e| e["doubtful"] == true);
-        Some(EntryMeta { session, sessions, created: time("created"), used: time("used"), doubtful, saved: true })
+        let known_to = saved.and_then(|e| serde_json::from_value(e["known_to"].clone()).ok()).unwrap_or_default();
+        Some(EntryMeta { session, sessions, created: time("created"), used: time("used"), doubtful, known_to, saved: true })
     }
 }
 
@@ -153,6 +164,8 @@ impl Upgrade {
 pub enum Scope<'a> {
     Request(&'a HashSet<String>),
     Session(Option<&'a str>),
+    /// Of what the hook session holds, the values that one of these has already, see `EntryMeta::known_to`.
+    Known(&'a str, &'a [&'a str]),
 }
 
 fn now_secs() -> u64 {
@@ -176,11 +189,50 @@ pub enum Spread {
     Twice,
 }
 
+/// The values that one hook session sends as they are, because the user typed them there, and when it was last given one.
+#[derive(Default)]
+struct Typed {
+    values: HashSet<String>,
+    used: u64,
+}
+
+impl Typed {
+    /// Those of a saved map, by session.
+    fn read(saved: &Value) -> HashMap<String, Typed> {
+        let typed = saved["typed"].as_object().into_iter().flatten();
+        typed.map(|(session, t)| (session.clone(), Typed { values: list_items(t, "values").map(str::to_owned).collect(), used: t["used"].as_u64().unwrap_or(0) })).collect()
+    }
+
+    /// How many values were typed up to `cutoff`, and how many later.
+    fn count(typed: &HashMap<String, Typed>, cutoff: Option<u64>) -> (usize, usize) {
+        typed.values().fold((0, 0), |(old, recent), t| if cutoff.is_some_and(|cut| t.used <= cut) { (old + t.values.len(), recent) } else { (old, recent + t.values.len()) })
+    }
+}
+
+/// Some lines of a text, and what `Vault::by_user` found out about them.
+#[derive(Default)]
+struct LastLines {
+    from: usize,
+    to: usize,
+    who: Option<&'static str>,
+}
+
+/// How many sessions the saved map remembers what the user typed.
+const TYPED_SESSIONS: usize = 200;
+
 #[derive(Default)]
 pub struct HookDelivery {
+    server: String,
     written: HashSet<String>,
     literal: HashSet<String>,
     lines: Vec<u64>,
+}
+
+impl HookDelivery {
+    /// For a result that `server` returned, or a tool on this computer when that is empty.
+    pub fn from(server: String) -> Self {
+        Self { server, ..Default::default() }
+    }
 }
 
 pub struct Vault {
@@ -214,6 +266,17 @@ pub struct Vault {
     /// Hook sessions of which holdback has checked a whole request, and those that it told it cannot. In memory only.
     checked: HashSet<String>,
     told: HashSet<String>,
+    /// What the user typed in each hook session and the session sends as it is, see `hear`. It is saved with the map, because a
+    /// resumed session sends it again.
+    typed: HashMap<String, Typed>,
+    /// The passwords and official numbers that the user typed or pasted in each hook session, as whole words, see `guard`.
+    guarded: HashMap<String, HashSet<String>>,
+    /// The hook sessions in which the user has said something.
+    prompted: HashSet<String>,
+    /// Lines in which a tool says again what it got, each with its session, and the values. See `expect`.
+    echoes: HashMap<u64, Vec<String>>,
+    /// The lines that the user typed or pasted, each with its session.
+    user_lines: HashMap<u64, &'static str>,
     /// The lines that hook mode gave the model as what a tool returned, each with its session. The request that then holds
     /// them is not looked at again: a second look at text with placeholders finds little but false alarms.
     given: HashSet<u64>,
@@ -255,6 +318,11 @@ impl Vault {
             text_seen: HashMap::new(),
             checked: HashSet::new(),
             told: HashSet::new(),
+            typed: HashMap::new(),
+            guarded: HashMap::new(),
+            prompted: HashSet::new(),
+            echoes: HashMap::new(),
+            user_lines: HashMap::new(),
             given: HashSet::new(),
             retired: HashSet::new(),
             spread: Spread::Twice,
@@ -464,6 +532,7 @@ impl Vault {
                 eprintln!("holdback skipped {conflicts} conflicting saved placeholder bindings");
             }
             self.counter = self.counter.max(saved["counter"].as_u64().unwrap_or(0) as usize);
+            self.typed = Typed::read(&saved);
         }
         if upgrade.any() {
             eprintln!(
@@ -509,7 +578,7 @@ impl Vault {
                 meta.insert(ph.clone(), m.to_json());
             }
         }
-        write_store(path, self.counter, &values, &meta)?;
+        write_store(path, self.counter, &values, &meta, &self.typed)?;
         self.dirty = false;
         Ok(())
     }
@@ -534,6 +603,12 @@ impl Vault {
             .map(|(ph, _, _)| (*ph).clone())
             .collect();
         let (removed, remaining) = (drop_phs.len(), saved.len() - drop_phs.len());
+        let (old, recent) = Typed::count(&self.typed, cutoff);
+        if !dry_run && let Some(cut) = cutoff {
+            let before = self.typed.len();
+            self.typed.retain(|_, typed| typed.used > cut);
+            self.dirty |= self.typed.len() < before;
+        }
         if !dry_run && removed > 0 {
             let mut drop_vals = HashSet::new();
             for ph in &drop_phs {
@@ -552,21 +627,25 @@ impl Vault {
             // resent history would carry placeholders whose values are gone
             self.history_cache.clear();
             self.dirty = true;
-            self.save()?;
         }
-        Ok((removed, remaining))
+        self.save()?;
+        Ok((removed + old, remaining + recent))
     }
 
     /// Clear every saved placeholder from memory and disk, keeping the counter monotonic so future placeholders
     /// do not collide with older turns.
     pub fn reset(&mut self) -> Result<usize> {
-        let removed = self.to_val.len();
+        let removed = self.to_val.len() + Typed::count(&self.typed, None).1;
         self.to_val.clear();
         self.to_ph.clear();
         self.meta.clear();
         self.active.clear();
         self.retired.clear();
         self.seen.clear();
+        self.typed.clear();
+        self.guarded.clear();
+        self.echoes.clear();
+        self.user_lines.clear();
         self.history_cache.clear();
         self.dirty = true;
         self.save()?;
@@ -747,6 +826,10 @@ impl Vault {
     fn replace_spans(&mut self, text: &str, mut spans: Vec<Span>, session: Option<&str>, hook: bool) -> Result<Vec<(usize, usize, String)>> {
         let session_key = session.unwrap_or("");
         let login = self.login.clone().filter(|_| hook);
+        if hook {
+            self.hear(text, &spans, session_key);
+            self.complete_guarded(text, session_key, &mut spans);
+        }
         let [text_id, _] = self.id(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
@@ -764,6 +847,7 @@ impl Vault {
             if WHOLE_PLACEHOLDER.is_match(value.trim()).unwrap_or(false)
                 || self.lists.keep.contains(value)
                 || login.as_deref() == Some(value)
+                || hook && (self.sent_as_typed(value, session_key) || self.within_typed(text, sp.start, sp.end, session_key)) && care(text, &sp) != Care::Guard
                 || self.lists.kinds.contains(&sp.label)
                 || listed.iter().any(|&(s, e)| s <= sp.start && sp.end <= e)
             {
@@ -792,18 +876,26 @@ impl Vault {
             && let Some(known) = self.active.get(session_key)
         {
             for value in known {
-                if login.as_ref() == Some(value) || memmem::find(text.as_bytes(), value.as_bytes()).is_none() || !self.spreads(value, session_key) {
+                if login.as_ref() == Some(value) || memmem::find(text.as_bytes(), value.as_bytes()).is_none() || !self.spreads(value, session_key) || hook && self.sent_as_typed(value, session_key) {
                     continue;
                 }
                 for at in whole_matches(text, value) {
                     let end = at + value.len();
-                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) {
+                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) && !(hook && self.within_typed(text, at, end, session_key)) {
                         out.push((at, end, self.to_ph[value].clone()));
                     }
                 }
             }
         }
+        if hook {
+            for (start, end, ph) in self.said_again(text, session_key) {
+                if out.iter().all(|&(s, e, _)| e <= start || end <= s) && !self.within_typed(text, start, end, session_key) {
+                    out.push((start, end, ph));
+                }
+            }
+        }
         out.sort();
+        let mut last = LastLines::default();
         for (start, end, ph) in &out {
             let seen = self.seen.entry(text[*start..*end].to_owned()).or_default();
             if seen.total == 0 {
@@ -811,6 +903,11 @@ impl Vault {
             }
             seen.total += 1;
             *self.stats.entry(placeholder_label(ph)).or_default() += 1;
+            let sp = Span { start: *start, end: *end, label: placeholder_label(ph) };
+            if hook && let Some(who) = self.by_user(text, &sp, session_key, &mut last) {
+                let guarded = self.guard(text, &sp, session_key);
+                self.note_known(ph, session_key, if guarded { GUARDED } else { who });
+            }
         }
         Ok(out)
     }
@@ -895,6 +992,224 @@ impl Vault {
         self.rewrite(text, Some(session), hook, wrote)
     }
 
+    /// Takes in what the user typed in a hook session. It is sent as it was typed, see `hear`.
+    pub fn type_in(&mut self, text: &str, session: &str) -> Result<()> {
+        self.note_lines(text, session, TYPED);
+        let spans = self.spans(text)?;
+        self.hear(text, &spans, session);
+        self.save()
+    }
+
+    /// Takes in what the user pasted there. It is replaced like the text of a file, but the tools that the user asks for get it.
+    pub fn paste_in(&mut self, text: &str, session: &str) {
+        self.note_lines(text, session, PASTED);
+    }
+
+    fn note_lines(&mut self, text: &str, session: &str, who: &'static str) {
+        if self.user_lines.len() >= CACHE_LIMIT {
+            self.user_lines.clear();
+        }
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let line = self.line(session, line);
+            if who == TYPED || !self.user_lines.contains_key(&line) {
+                self.user_lines.insert(line, who);
+            }
+        }
+    }
+
+    /// `TYPED` or `PASTED` when the lines of `text` that hold `sp` came from the user in this hook session. `last` keeps the
+    /// answer for the lines it was asked about before, because a single long line can hold thousands of values.
+    fn by_user(&self, text: &str, sp: &Span, session: &str, last: &mut LastLines) -> Option<&'static str> {
+        if self.user_lines.is_empty() {
+            return None;
+        }
+        if sp.start < last.from || last.to < sp.end {
+            last.from = text[..sp.start].rfind('\n').map_or(0, |i| i + 1);
+            last.to = text[sp.end..].find('\n').map_or(text.len(), |i| sp.end + i);
+            let mut who = text[last.from..last.to].lines().filter(|line| !line.trim().is_empty()).map(|line| self.user_lines.get(&self.line(session, line)).copied());
+            let first = who.next().flatten();
+            last.who = first.filter(|_| who.all(|next| next == first));
+        }
+        last.who
+    }
+
+    /// Lets the session send as it is what the user typed there, but for what `care` holds back. What the agent knows by its
+    /// placeholder already keeps it, so that the user's words match the file that it read. Asked for each text, because the
+    /// detector can find more in the same words when Claude Code sends them with others around them.
+    fn hear(&mut self, text: &str, spans: &[Span], session: &str) {
+        let mut last = LastLines::default();
+        let typed: Vec<&Span> = spans.iter().filter(|sp| self.by_user(text, sp, session, &mut last) == Some(TYPED)).collect();
+        // The same word can stand once beside the word that gives it away and once alone, so all are looked at first.
+        for sp in &typed {
+            self.guard(text, sp, session);
+        }
+        for sp in typed {
+            let value = &text[sp.start..sp.end];
+            if self.guard(text, sp, session) {
+                continue;
+            }
+            match self.to_ph.get(value).filter(|ph| self.in_scope(ph, &Scope::Session(Some(session)))).cloned() {
+                Some(ph) => self.note_known(&ph, session, TYPED),
+                None if care(text, sp) == Care::Open => self.leave(value, session),
+                None => {}
+            }
+        }
+    }
+
+    /// Whether `sp` is a password or an official number of the user, or has been one before in the hook session. The detector
+    /// can find another part of it each time, so whole words count.
+    fn guard(&mut self, text: &str, sp: &Span, session: &str) -> bool {
+        let (value, word) = (&text[sp.start..sp.end], whole_word(text, sp).trim_matches(|c: char| !c.is_alphanumeric()));
+        if care(text, sp) != Care::Guard {
+            // A word can hold a password, such as `tilda:Harbor42`. A longer number is another one, and a name that is a part of
+            // a password is still that of a person.
+            let holds = |known: &String| known == word || known.len() >= 6 && known.contains(char::is_alphabetic) && word.contains(known.as_str());
+            return self.guarded.get(session).is_some_and(|known| known.iter().any(holds));
+        }
+        if self.guarded.entry(session.to_owned()).or_default().insert(word.to_owned()) && let Some(typed) = self.typed.get_mut(session) {
+            let before = typed.values.len();
+            typed.values.retain(|open| open != value && open != word);
+            self.dirty |= typed.values.len() < before;
+        }
+        true
+    }
+
+    /// Finds what the user has called a password wherever it stands in the hook session. The detector may find a part of it or
+    /// nothing. An ordinary word is left to the detector.
+    fn complete_guarded(&self, text: &str, session: &str, spans: &mut Vec<Span>) {
+        let mut words: Vec<&String> = self.guarded.get(session).into_iter().flatten().filter(|word| mixed(word)).collect();
+        words.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        for word in words {
+            for at in whole_matches(text, word) {
+                let (mut start, mut end) = (at, at + word.len());
+                if spans.iter().any(|sp| sp.start <= start && end <= sp.end) {
+                    continue;
+                }
+                spans.retain(|sp| {
+                    let apart = sp.end <= at || at + word.len() <= sp.start;
+                    if !apart {
+                        (start, end) = (start.min(sp.start), end.max(sp.end));
+                    }
+                    apart
+                });
+                spans.push(Span { start, end, label: "secret".into() });
+            }
+        }
+        spans.sort_by_key(|sp| sp.start);
+    }
+
+    /// From now on the hook session sends `value` as it is.
+    fn leave(&mut self, value: &str, session: &str) {
+        if self.typed.len() >= TYPED_SESSIONS && !self.typed.contains_key(session) && let Some(oldest) = self.typed.iter().min_by_key(|(_, t)| t.used).map(|(s, _)| s.clone()) {
+            self.typed.remove(&oldest);
+        }
+        let typed = self.typed.entry(session.to_owned()).or_default();
+        if typed.values.insert(value.to_owned()) {
+            typed.used = now_secs();
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the hook session sends `value` as it is. What holds a value that the user always replaces never goes.
+    fn sent_as_typed(&self, value: &str, session: &str) -> bool {
+        self.typed.get(session).is_some_and(|typed| typed.values.contains(value)) && self.lists.replace.iter().all(|listed| whole_matches(value, listed).is_empty())
+    }
+
+    /// Whether `start..end` is a part of something that the user typed and the session sends as it is, such as the surname in a
+    /// full name. It stays whole, also where a part of it is a private value by itself.
+    fn within_typed(&self, text: &str, start: usize, end: usize, session: &str) -> bool {
+        let part = &text[start..end];
+        let whole = |typed: &&String| typed.len() > part.len() && typed.contains(part) && self.sent_as_typed(typed, session);
+        let holds = |typed: &String| {
+            // the places where it can stand around the part
+            typed.match_indices(part).any(|(i, _)| start.checked_sub(i).is_some_and(|from| text.as_bytes()[from..].starts_with(typed.as_bytes()) && stands_alone(text, from, from + typed.len())))
+        };
+        self.typed.get(session).is_some_and(|typed| typed.values.iter().filter(whole).any(holds))
+    }
+
+    fn note_known(&mut self, ph: &str, session: &str, who: &str) {
+        if let Some(m) = self.meta.get_mut(ph) && !m.known_to.iter().any(|(s, w)| s == session && w == who) {
+            m.known_to.push((session.to_owned(), who.to_owned()));
+            self.dirty |= m.saved;
+        }
+    }
+
+    /// The agent looks up `query` on the web. The provider runs that search, so the placeholders in it that `scope` allows
+    /// give way to their values, there and in what the search finds.
+    pub fn look_up(&mut self, query: &str, session: &str, scope: &Scope) {
+        for ph in PLACEHOLDER.find_iter(query).flatten().map(|m| bracketed(m.as_str())) {
+            if self.in_scope(&ph, scope) && let Some(value) = self.to_val.get(&ph).cloned() {
+                self.leave(&value, session);
+            }
+        }
+    }
+
+    /// Whether this is the first thing that the user says in the hook session, as far as this process knows.
+    pub fn first_prompt(&mut self, session: &str) -> bool {
+        self.prompted.insert(session.to_owned())
+    }
+
+    /// A tool that got `input` answers or fails with `said`. It may say again what holdback put into the input, in words in which
+    /// the detector does not find it. So in these lines the session replaces all that the input held. Commands on this
+    /// computer say most of their input again, and with it each word that the detector once took for a name. For such a tool
+    /// only what the user gave the agent counts.
+    pub fn expect(&mut self, input: &Value, said: &[String], session: &str, elsewhere: bool) {
+        fn words(input: &Value, out: &mut String) {
+            match input {
+                Value::String(s) => out.extend([s, "\n"]),
+                Value::Array(items) => items.iter().for_each(|item| words(item, out)),
+                Value::Object(fields) => fields.values().for_each(|field| words(field, out)),
+                _ => {}
+            }
+        }
+        let mut got = String::new();
+        words(input, &mut got);
+        let got = self.restore(&got, false, &Scope::Session(Some(session))).0;
+        // a short number stands in too many other places
+        let tells = |value: &str| {
+            let digits = value.chars().filter(char::is_ascii_digit).count();
+            value.chars().count() >= if value.is_ascii() { 3 } else { 2 } && (digits == 0 || digits >= 4 || value.contains(char::is_alphabetic))
+        };
+        let given = |value: &String| {
+            let meta = self.to_ph.get(value).and_then(|ph| self.meta.get(ph));
+            meta.is_some_and(|m| m.known_to.iter().any(|(s, who)| s == session && matches!(&**who, TYPED | PASTED | GUARDED)))
+        };
+        let known = self.active.get(session).into_iter().flatten().filter(|value| elsewhere || given(value));
+        let held: Vec<String> = known.filter(|value| tells(value) && !whole_matches(&got, value).is_empty()).cloned().collect();
+        if self.echoes.len() >= CACHE_LIMIT {
+            self.echoes.clear();
+        }
+        for text in said {
+            let (mut from, mut to, mut line) = (0, 0, 0);
+            for (at, value) in held.iter().flat_map(|value| whole_matches(text, value).into_iter().map(move |at| (at, value))) {
+                if at < from || to <= at {
+                    from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+                    to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                    line = self.line(session, &text[from..to]);
+                }
+                let values = self.echoes.entry(line).or_default();
+                if !values.contains(value) {
+                    values.push(value.clone());
+                }
+            }
+        }
+    }
+
+    /// Where `text` holds a value in a line that `expect` knows.
+    fn said_again(&self, text: &str, session: &str) -> Vec<(usize, usize, String)> {
+        let (mut found, mut at) = (vec![], 0);
+        for line in text.split_inclusive('\n').filter(|_| !self.echoes.is_empty()) {
+            for value in self.echoes.get(&self.line(session, line)).into_iter().flatten() {
+                let stays = self.lists.keep.contains(value) || self.retired.contains(value) || self.login.as_ref() == Some(value) || self.sent_as_typed(value, session);
+                if let Some(ph) = self.to_ph.get(value).filter(|ph| !stays && !self.lists.kinds.contains(&placeholder_label(ph))) {
+                    found.extend(whole_matches(line, value).into_iter().map(|i| (at + i, at + i + value.len(), ph.clone())));
+                }
+            }
+            at += line.len();
+        }
+        found
+    }
+
     /// Prepare the replacements for one hook result. The caller grants them only after the entire result passes.
     pub fn redact_hook(&mut self, text: &str, session: Option<&str>, delivery: &mut HookDelivery) -> Result<String> {
         let out = self.rewrite(text, session, session.is_some(), &mut delivery.written)?;
@@ -914,10 +1229,13 @@ impl Vault {
         let mut before = Vec::new();
         for ph in delivery.written {
             if let Some(meta) = self.meta.get(&ph)
-                && !meta.sessions.iter().any(|s| s == sid)
+                && (!delivery.server.is_empty() || !meta.sessions.iter().any(|s| s == sid))
             {
                 before.push((ph.clone(), meta.clone()));
                 self.hand_out(&ph, sid);
+                if !delivery.server.is_empty() {
+                    self.note_known(&ph, sid, &delivery.server);
+                }
             }
         }
         if let Err(err) = self.save() {
@@ -964,6 +1282,7 @@ impl Vault {
 
     pub fn forget_checked(&mut self, session: &str) {
         self.checked.remove(session);
+        self.prompted.remove(session);
         self.told.remove(session);
     }
 
@@ -985,6 +1304,10 @@ impl Vault {
             Scope::Request(wrote) => wrote.contains(ph),
             Scope::Session(Some(sid)) => self.meta.get(ph).is_some_and(|m| m.sessions.iter().any(|s| s == sid)),
             Scope::Session(None) => false,
+            Scope::Known(sid, by) => self.meta.get(ph).is_some_and(|m| {
+                let known = |to: &str| m.known_to.iter().any(|(s, who)| s == sid && who == to);
+                m.sessions.iter().any(|s| s == sid) && by.iter().any(|&who| known(who) && !(matches!(who, TYPED | PASTED) && known(GUARDED)))
+            }),
         }
     }
 
@@ -1070,13 +1393,16 @@ fn context(text: &str, start: usize, end: usize) -> String {
     format!("{}«{}»{}", &text[from..start], &text[start..end], &text[end..to]).replace(char::is_control, " ")
 }
 
-/// Where `value` occurs in `text` without being part of a longer ASCII word, so "Khan" leaves "Khanate" alone.
-fn whole_matches(text: &str, value: &str) -> Vec<usize> {
+/// Whether `start..end` is not a part of a longer ASCII word, as "user1" is of "user12".
+fn stands_alone(text: &str, start: usize, end: usize) -> bool {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    let inside_word = |i: usize| {
-        word(value.chars().next()) && word(text[..i].chars().next_back()) || word(value.chars().next_back()) && word(text[i + value.len()..].chars().next())
-    };
-    memmem::find_iter(text.as_bytes(), value.as_bytes()).filter(|&i| !inside_word(i)).collect()
+    let value = &text[start..end];
+    !(word(value.chars().next()) && word(text[..start].chars().next_back()) || word(value.chars().next_back()) && word(text[end..].chars().next()))
+}
+
+/// Where `value` occurs in `text` without being part of a longer ASCII word.
+fn whole_matches(text: &str, value: &str) -> Vec<usize> {
+    memmem::find_iter(text.as_bytes(), value.as_bytes()).filter(|&i| stands_alone(text, i, i + value.len())).collect()
 }
 
 /// Restores placeholders in text that arrives in pieces, holding back a tail that may be an unfinished placeholder.
@@ -1109,8 +1435,11 @@ impl StreamRestorer {
     }
 }
 
-fn write_store(path: &Path, counter: usize, values: &HashMap<String, String>, meta: &serde_json::Map<String, Value>) -> Result<()> {
-    let payload = if meta.is_empty() { json!({"counter": counter, "values": values}) } else { json!({"counter": counter, "values": values, "meta": meta}) };
+fn write_store(path: &Path, counter: usize, values: &HashMap<String, String>, meta: &serde_json::Map<String, Value>, typed: &HashMap<String, Typed>) -> Result<()> {
+    let mut payload = if meta.is_empty() { json!({"counter": counter, "values": values}) } else { json!({"counter": counter, "values": values, "meta": meta}) };
+    if !typed.is_empty() {
+        payload["typed"] = typed.iter().map(|(session, typed)| (session.clone(), json!({"used": typed.used, "values": typed.values}))).collect();
+    }
     write_private(path, payload.to_string().as_bytes())
 }
 
@@ -1377,10 +1706,13 @@ pub fn prune_file(store: &Path, lists: &Path, older_than_days: Option<u64>, incl
         }
     }
     removed += upgrade.removed;
-    if !dry_run && (removed > 0 || upgrade.any()) {
-        write_store(store, counter, &kept_vals, &kept_meta)?;
+    let mut typed = Typed::read(&saved);
+    let (sessions, (old, recent)) = (typed.len(), Typed::count(&typed, cutoff));
+    typed.retain(|_, t| cutoff.is_none_or(|cut| t.used > cut));
+    if !dry_run && (removed > 0 || upgrade.any() || typed.len() < sessions) {
+        write_store(store, counter, &kept_vals, &kept_meta, &typed)?;
     }
-    Ok((removed, kept_vals.len()))
+    Ok((removed + old, kept_vals.len() + recent))
 }
 
 /// What `holdback doctor` reports about a saved map, counts only.
@@ -1418,14 +1750,14 @@ pub fn reset_file(store: &Path) -> Result<usize> {
     }
     let saved: Value = serde_json::from_str(&read_private(store)?)?;
     let counter = saved["counter"].as_u64().unwrap_or(0) as usize;
-    let removed = saved["values"].as_object().map_or(0, |m| m.len());
-    write_store(store, counter, &HashMap::new(), &serde_json::Map::new())?;
+    let removed = saved["values"].as_object().map_or(0, |m| m.len()) + Typed::count(&Typed::read(&saved), None).1;
+    write_store(store, counter, &HashMap::new(), &serde_json::Map::new(), &HashMap::new())?;
     Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PLACEHOLDER, Scope, StreamRestorer, Vault};
+    use super::{HookDelivery, PLACEHOLDER, Scope, StreamRestorer, Vault};
     use crate::detect::Span;
     use crate::models::DISTILLED;
     use crate::odd::{Odd, quoted};
@@ -1438,23 +1770,89 @@ mod tests {
         vault.restore(text, false, &Scope::Request(&all)).0
     }
 
+    /// What the user typed is saved for resumed sessions, goes with old entries, and counts as they do.
+    #[test]
+    fn pruning_counts_what_the_user_typed() {
+        let dir = std::env::temp_dir().join(format!("holdback-prune-typed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, lists) = (dir.join("values.json"), dir.join("lists.json"));
+        let now = super::now_secs();
+        let saved = json!({"counter": 5, "values": {}, "typed": {"old": {"used": 1_000, "values": ["maya@example.org", "Maya Okafor"]}, "new": {"used": now, "values": ["omar@example.org"]}}});
+        for live in [false, true] {
+            std::fs::write(&store, saved.to_string()).unwrap();
+            let prune = |dry_run: bool| {
+                if !live {
+                    return super::prune_file(&store, &lists, Some(30), false, dry_run).unwrap();
+                }
+                let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &store).unwrap();
+                vault.prune(Some(30), false, dry_run).unwrap()
+            };
+            assert_eq!(prune(true), (2, 1), "live: {live}");
+            assert!(std::fs::read_to_string(&store).unwrap().contains("maya@example.org"));
+            assert_eq!(prune(false), (2, 1));
+            let left = std::fs::read_to_string(&store).unwrap();
+            assert!(!left.contains("maya@example.org") && left.contains("omar@example.org"), "{left}");
+        }
+        assert_eq!(super::reset_file(&store).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the rules make of any places in `text` that a detector could name.
+    fn any_spans(odd: &mut Odd, text: &str) -> Vec<Span> {
+        const LABELS: &[&str] = &["private_person", "private_email", "private_phone", "private_address", "private_url", "private_date", "account_number", "secret"];
+        let mut cuts: Vec<usize> = (0..2 * odd.draw(5)).map(|_| odd.place(text)).collect();
+        cuts.sort_unstable();
+        let found: Vec<Span> = cuts.chunks(2).filter(|c| c[0] < c[1]).map(|c| Span { start: c[0], end: c[1], label: LABELS[odd.draw(LABELS.len())].into() }).collect();
+        crate::precision::refine_with(text, &found, crate::precision::TextRules::of(text))
+    }
+
+    /// The tests of the rules hold what the rules look for.
+    fn any_texts() -> Vec<String> {
+        let mut texts = quoted(concat!(include_str!("precision.rs"), include_str!("vault.rs"), include_str!("testdata/unchanged.json")), true);
+        texts.retain(|t| !PLACEHOLDER.is_match(t).unwrap());
+        texts
+    }
+
+    /// Whatever the user types or pastes in hook mode, and however a tool says it again, the placeholders stand for just that.
+    #[test]
+    fn any_words_of_the_user_come_back_as_they_were() {
+        let (mut vault, texts) = (Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), any_texts());
+        let (mut open, mut again) = (0, 0);
+        for n in 1..=20_000 {
+            let mut odd = Odd::new(n);
+            let (text, session) = (odd.text(&texts), format!("s{}", n / 20));
+            let spans = any_spans(&mut odd, &text);
+            vault.remember(&text, spans.clone());
+            if odd.draw(3) > 0 { vault.type_in(&text, &session).unwrap() } else { vault.paste_in(&text, &session) }
+            let mut wrote = HashSet::new();
+            let sent = vault.redact_proxy(&text, &session, None, None, true, &mut wrote).unwrap();
+            open += usize::from(wrote.is_empty() && !spans.is_empty());
+            vault.grant(&session, wrote).unwrap();
+            assert_eq!(vault.restore(&sent, false, &Scope::Session(Some(&session))).0, text, "case {n}");
+
+            let answer = [odd.text(&texts), text.clone()][..1 + odd.draw(2)].join(["\n", ": ", ""][odd.draw(3)]);
+            let spans = any_spans(&mut odd, &answer);
+            vault.remember(&answer, spans.clone());
+            vault.expect(&json!({"text": [text]}), std::slice::from_ref(&answer), &session, odd.draw(2) == 0);
+            let mut delivery = HookDelivery::from("mcp__crm".into());
+            let shown = vault.redact_hook(&answer, Some(&session), &mut delivery).unwrap();
+            again += usize::from(delivery.written.len() > spans.len());
+            vault.deliver(Some(&session), delivery).unwrap();
+            assert_eq!(vault.restore(&shown, false, &Scope::Session(Some(&session))).0, answer, "case {n}");
+        }
+        assert!(open > 1_000 && again > 1_000, "{open} went out as typed, {again} times a tool said something again");
+    }
+
     /// Whatever the detector says about whatever text, the rules answer, and the text comes back as it was: whole, inside a
     /// JSON string and in pieces.
     #[test]
     fn any_text_comes_back_as_it_was() {
-        const LABELS: &[&str] = &["private_person", "private_email", "private_phone", "private_address", "private_url", "private_date", "account_number", "secret"];
-        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
-        // The tests of the rules hold what the rules look for.
-        let mut texts = quoted(concat!(include_str!("precision.rs"), include_str!("vault.rs"), include_str!("testdata/unchanged.json")), true);
-        texts.retain(|t| !PLACEHOLDER.is_match(t).unwrap());
+        let (mut vault, texts) = (Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap()), any_texts());
         let mut replaced = 0;
         for n in 1..=20_000 {
             let mut odd = Odd::new(n);
             let text = odd.text(&texts);
-            let mut cuts: Vec<usize> = (0..2 * odd.draw(5)).map(|_| odd.place(&text)).collect();
-            cuts.sort_unstable();
-            let found: Vec<Span> = cuts.chunks(2).filter(|c| c[0] < c[1]).map(|c| Span { start: c[0], end: c[1], label: LABELS[odd.draw(LABELS.len())].into() }).collect();
-            let spans = crate::precision::refine_with(&text, &found, crate::precision::TextRules::of(&text));
+            let spans = any_spans(&mut odd, &text);
             assert!(spans.iter().all(|s| s.start < s.end && text.get(s.start..s.end).is_some()) && spans.windows(2).all(|w| w[0].end <= w[1].start), "case {n}");
             vault.remember(&text, spans);
             let (session, mut wrote) = (format!("s{}", n / 40), HashSet::new());

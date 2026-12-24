@@ -87,6 +87,11 @@ locally before a normal push.
   `holdback hook` cannot answer. What tools return is replaced as well: the session keeps it, and not every Claude Code
   shows a plugin its requests. Where it does not, the user is told, and what reaches the model without a hook holds no
   restored value.
+- **The user decides what to type.** Hook mode sends it as it was typed, but for keys, passwords, the numbers of cards, bank
+  accounts and identity documents, and the replace list. What a client marks as pasted, and the prompt of a program, is checked
+  like a file.
+- **A value from this computer stays on it.** In hook mode a tool that works elsewhere, such as one of an MCP server, gets the
+  value of a placeholder only if the user or that same server gave it to the session.
 - **Withheld output fits the tool's format.** Claude Code drops a replacement that does not and sends the original. So each
   fixed text in `withheld.tsv` is checked with the real client, and a tool without one ends the turn when its result cannot
   be checked.
