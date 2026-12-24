@@ -17,7 +17,8 @@ The proxy in the background survives upgrades and sleep, and one command measure
 - **Sleep and other networks.** After a sleep, or after a change of the network such as another Wi-Fi or a VPN, a request
   could go out over a dead connection and wait for many minutes. Now the proxy opens new connections when the computer
   wakes up. When a provider cannot be reached any more, it notices within a minute, so the agent can try again.
-- **An open page costs less.** Each look for news in 25 sessions takes 3 ms of processor time instead of 10.
+- **An open page costs less.** Each look for news in 25 sessions takes 3 ms of processor time instead of 10. On the Linux
+  computer of CI, a minute in which nothing happens costs 0.15 seconds instead of 2.2.
 - **What holdback can be held to.** `bench/scorecard.py` runs the benchmarks for two programs and puts the numbers side by
   side with the limits of CI. [1.1.0 and 1.1.9](docs/benchmarks.md#what-is-measured)
 
