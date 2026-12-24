@@ -2,6 +2,79 @@
 
 [Project home](../README.md) · [简体中文](benchmarks.zh-CN.md) · [Privacy report](report.md) · [Oversight report](report-oversight.md)
 
+## What is measured
+
+`bench/scorecard.py` runs the benchmarks of this page for two programs and puts their numbers side by side. The last column
+is the most that CI lets pass. CI also times each change beside the last release and fails when a measure takes more than
+1.4 times as long.
+
+```bash
+uv run python bench/scorecard.py --bin OLD --bin NEW --write
+```
+
+Times are medians of three runs on an Apple M5 that did other work too. A dash means that the program cannot do it yet, or
+that CI has no fixed limit.
+
+| What is still open | 1.1.0 | 1.1.9 | Most in CI |
+| --- | ---: | ---: | ---: |
+| Finished work shown as open, of 957 sessions | 28 | 0 | 0 |
+| Open work missed or mistaken, of 1,098 sessions | 346 | 0 | 0 |
+
+The sessions are made up and it is known what each leaves open. [How they are made](#session-review)
+
+| Private data | 1.1.0 | 1.1.9 | Most in CI |
+| --- | ---: | ---: | ---: |
+| Made-up secrets not replaced as a whole, of 980 | 225 | 3 | 9 |
+| Lines of code changed that hold no secret, of 1,429 | 266 | 4 | 28 |
+| Personal data left as it was in four public sets, of 4,455 | 78 | 79 | – |
+| Credentials left as they were in CredData, of 998 | 292 | 289 | – |
+
+The secrets are made up and the code is public, [chosen like this](#credentials-in-code). The public sets are PII Bench ZH,
+ai4privacy, Nemotron-PII and PrivacyBench, and [CredData](#other-tools-on-the-same-benchmark) for credentials in real files.
+
+| The workbench | 1.1.0 | 1.1.9 | Most in CI |
+| --- | ---: | ---: | ---: |
+| From the command to a page that answers | 288 ms | 221 ms | 1,000 ms |
+| First list of 25 sessions | 887 ms | 355 ms | 3,000 ms |
+| From opening the page to the picture of the large session | 891 ms | 77.4 ms | 800 ms |
+| At the end of a turn, until the terminal says what is open | 201 ms | 180 ms | 600 ms |
+| From a step of the agent to the page | 3,451 ms | 257 ms | 1,200 ms |
+| From a click on another project to its picture | – | 13.6 ms | 800 ms |
+| From the question of an agent in another project to the page | – | 83.4 ms | 1,200 ms |
+| Processor time per minute, page open and nothing happening | 22,860 ms | 150 ms | 1,500 ms |
+| The same with the page out of sight | – | < 50 ms | 1,000 ms |
+| Processor time for one step of the agent | 1,934 ms | 21.7 ms | 250 ms |
+| Processor time of the page per minute of an agent's work | 1,919 ms | 382 ms | 1,500 ms |
+| Memory of holdback | 38.1 MB | 38.6 MB | 90.0 MB |
+| The page, compressed | 90.8 KB | 95.7 KB | 100 KB |
+| The program | 21.0 MB | 22.0 MB | 32.0 MB |
+
+1.1.0 does not read what subagents did, here 24 MB beside the 29 MB of the large session. [What is opened](#session-review)
+
+| The proxy and the hooks | 1.1.0 | 1.1.9 | Most in CI |
+| --- | ---: | ---: | ---: |
+| From the command to an answer | 60.2 ms | 50.8 ms | – |
+| Message of 900 characters | 13.4 ms | 11.6 ms | – |
+| The same message again | 0.2 ms | 0.2 ms | 10.0 ms |
+| 13 KB of code with one line changed | 20.2 ms | 15.8 ms | – |
+| 48 KB of new code | 752 ms | 566 ms | – |
+| Data URI of 100 KB beside an email address | 88.2 ms | 7.0 ms | – |
+| Request with 5 MB of pictures | refused | 9.2 ms | – |
+| Conversation of 1,100 turns, first request | 11,816 ms | 3,012 ms | – |
+| Its next turn | 595 ms | 30.7 ms | – |
+| The same request again | 539 ms | 9.4 ms | – |
+| Hook: output seen before | 10.1 ms | 10.3 ms | – |
+| Hook: 900 characters of new output | 26.6 ms | 23.5 ms | – |
+| Hook: 12 KB of new code | 183 ms | 130 ms | – |
+| Hook: 12 KB of new Chinese text | 98.2 ms | 70.3 ms | – |
+| Hook: edit with 60 changed lines | 160 ms | 47.1 ms | – |
+| Message while another session reads 48 KB at a time | 519 ms | 0.8 ms | – |
+| Processor time of all this | 81.4 s | 69.1 s | – |
+| Memory after the first message | 55.0 MB | 24.0 MB | 50.0 MB |
+| Memory after all this | 224 MB | 65.0 MB | 120 MB |
+
+The time of a message is what holdback adds to it. [What is sent](#speed-of-the-proxy-and-the-hooks)
+
 ## Reproduce the results
 
 Run the commands from the repository root. The default detector is `student-v3`. Set
@@ -199,53 +272,14 @@ difference. A hook event goes through the plugin's own script, as in Claude Code
 which 6 ms start the script and `holdback hook`. The inputs are cut from this repository's source and documentation, and
 both programs get the same ones in turn. A refused request or a changed reply counts as an error.
 
-Medians of three runs on an Apple M5 with the default detector:
-
-| Measure | 1.1.5 | 1.1.6 |
-| --- | ---: | ---: |
-| From the command to an answer | 46.0 ms | 39.4 ms |
-| Message of 900 characters | 7.9 ms | 7.5 ms |
-| The same message again | 0.2 ms | 0.2 ms |
-| 13 KB of code with one line changed | 11.3 ms | 10.8 ms |
-| 48 KB of new code | 403 ms | 309 ms |
-| Data URI of 100 KB beside an email address | 58.2 ms | 49.9 ms |
-| Request with 5 MB of pictures | refused | 8.1 ms |
-| Conversation of 1,100 turns, first request | 7,784 ms | 1,858 ms |
-| Its next turn | 365 ms | 20.8 ms |
-| The same request again | 354 ms | 6.9 ms |
-| Hook: output seen before | 7.0 ms | 7.0 ms |
-| Hook: 900 characters of new output | 17.5 ms | 17.0 ms |
-| Hook: 12 KB of new code | 108 ms | 86.6 ms |
-| Hook: 12 KB of new Chinese text | 56.7 ms | 43.1 ms |
-| Hook: edit with 60 changed lines | 101 ms | 35.1 ms |
-| Four clients with new messages, requests per second | 198 | 195 |
-| Message while another session reads 48 KB at a time | 198 ms | 0.6 ms |
-| The same, 95 of 100 within | 336 ms | 0.6 ms |
-| One turn of that other session | 234 ms | 173 ms |
-| Processor time of all this | 62.7 s | 55.8 s |
-| Memory after the first message | 54 MB | 25 MB |
-| Memory after all this | 213 MB | 70 MB |
-
-Text that holdback has looked at costs nothing again, so a turn costs what its new text costs. 1.1.5 lost this in a
-conversation with more than 4,096 texts, and it refused requests over 2 MB. Most of the remaining time is the model's
-matrix math, about 5 ms for each 254 tokens of new text.
-
-**The same replacements.** 1.1.5 and 1.1.6 find the same spans in the 4,720 texts of `detect_eval.py`, `public_eval.py`
-and `dev_eval.py`, held-out sets included.
-
-**1.1.8.** Its rules for credentials look at more places, and all rules together take a quarter of the time they took
-in 1.1.7: a search starts only where a match can begin. The data URI of 100 KB costs 8.3 ms instead of 80.4 ms, and the memory
-after all this falls from 78 to 61 MB. These two programs ran in turn on the same M5 beside other work, which slows both. The
-other measures differ by less than their spread.
+[The table](#what-is-measured) has the numbers of two releases. Text that holdback has looked at costs nothing again, so a turn
+costs what its new text costs. Most of that is the model's matrix math, about 5 ms for each 254 tokens.
 
 **In CI.** Each change is timed on Linux beside the last release, with the static programs that a release contains. The run
 fails when a measure is more than 1.4 times as slow, when a long text holds up another session, or when memory passes its
-limit. On that Linux computer the same message again costs 0.5 ms with 1.1.6 and 40.8 ms with 1.1.5, which held the last
-part of a short reply until the client had confirmed the part before.
+limit.
 
-Earlier versions were measured the same way with other inputs. 0.7.0 added 12.8 ms to a message of 900 characters and
-414 ms to 48,000 new characters, and 1.0.0 added 8.4 ms and 417 ms. With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 added
-96 ms and 2.7 s.
+With `HOLDBACK_DETECTOR=privacy-filter`, 1.0.0 added 96 ms to a message of 900 characters and 2.7 s to 48,000 new ones.
 
 ```bash
 python3 bench/latency.py                              # this build
@@ -425,18 +459,10 @@ of the 2,055 sessions of seed 1.
 uv run python bench/review_eval.py --check --seed 1
 ```
 
-Sessions of seeds 1 to 3 in which the list differs from the story:
-
-| The story leaves | Sessions | Wrong in 1.1.4 | Wrong in 1.1.5 |
-| --- | --- | --- | --- |
-| Nothing | 2,871 | 66 | 0 |
-| A failing linter, type check or build | 261 | 221 | 0 |
-| Code that a generator changed after the last test run | 261 | 260 | 0 |
-| One of eleven other things | 2,772 | 494 | 0 |
-
-In 831 of the 975 wrong sessions with something open, 1.1.4 showed nothing at all. The stories and the rules were
-written together. A zero means that the rules hold for whatever this generator can write, and says nothing about
-commands that it does not know. The list has been measured on synthetic sessions only.
+Over seeds 1 to 3, which are 6,165 sessions, the list agrees with the story in all of them. 1.1.4 got 1,041 wrong, and in
+831 of these it showed nothing although something was open. The stories and the rules were written together. A zero means
+that the rules hold for whatever this generator can write, and says nothing about commands that it does not know. The list
+has been measured on synthetic sessions only.
 
 **The page and its messages.** These tests need no model and no API key.
 
@@ -444,30 +470,15 @@ commands that it does not know. The list has been measured on synthetic sessions
 | --- | --- |
 | `cargo test --release oversight::` in `rust/holdback` | 189 shell commands, each recognized or asked about. 229 commands with their output and how each check in them ended, and 52 with the files that they change. Series of events with what they leave open, the board's rules and the data that the page receives |
 | `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
-| `npm test` in `web/oversight` | 32 flows in Chrome with real clicks and keys. 792 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
+| `npm test` in `web/oversight` | 40 flows in Chrome with real clicks and keys. 840 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
 
 The page tests take about a minute on an Apple M5. We also broke the page in 20 places and the rules in 14, one at a
 time, and a test failed each time.
 
 **Speed of the workbench.** `node bench/speed.mjs` builds a project with 300 files and 25 sessions and opens it in Chrome.
-In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents have 24 MB together. Beside it are two other projects and 1,000 records that scripts left. CI runs it with `--check` and fails when a number passes its limit.
-Medians of three runs of each program in turn, on an Apple M5 that did other work too:
-
-| Measure | 1.1.0, without subagents | 1.1.6 | 1.1.7 |
-| --- | --- | --- | --- |
-| First list of 25 sessions | 804 ms | 315 ms | 367 ms |
-| From opening the page to the picture of the large session | 759 ms | 78 ms | 80 ms |
-| At the end of a turn, until the terminal says what is open | 180 ms | 159 ms | 136 ms |
-| From a step of the agent to the page | 3.6 s | 0.31 s | 0.22 s |
-| From a click on another project to its picture | – | – | 17 ms |
-| From the question of an agent in another project to the page | – | – | 83 ms |
-| Processor time per minute with the page open and nothing happening | 27.0 s | 0.20 s | 0.20 s |
-| The same with the page out of sight | – | – | under 0.1 s |
-| Processor time for one step of the agent | 1,700 ms | 35 ms | 38 ms |
-| Processor time of the page per minute while an agent works through three requests | 2.0 s | 0.35 s | 0.34 s |
-| Memory of holdback | 38 MB | 36 MB | 39 MB |
-
-1.1.0 does not read what subagents did. 1.1.3, which does not either, needs 33 MB and 35 ms for one step.
+In one session an agent is at work. Its record has 29 MB with many long outputs in Chinese, and those of its 42 subagents
+have 24 MB together. Beside it are two other projects and 1,000 records that scripts left. CI runs it with `--check` and
+fails when a number passes its limit. [The table](#what-is-measured) has the numbers of two releases.
 
 **The codes of `holdback audit`** are scored separately. Any alert on a clean session counts as a false positive, whatever
 it says:

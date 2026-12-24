@@ -400,16 +400,19 @@ const wide = Math.max(...Object.values(MEASURES).map(([name]) => name.length));
 console.log(`${"".padEnd(wide)}  ${all.map((a) => a.version.padStart(16)).join("")}`);
 /** The same program differs by this much from one run to the next. */
 const NOISE = { ms: 30, MB: 5, KB: 3, "": 0 };
+/** A system counts the time of a process in steps of 10 ms, and of these minutes a fifth is looked at: one step reads as 50 ms. */
+const STEPS = { idleCpu: 100, awayCpu: 100 };
 let bad = 0;
 for (const [k, [name, unit, limit]] of Object.entries(MEASURES)) {
   const [first, last] = [all[0].got[k], all.at(-1).got[k]];
   // What the first program does not do yet has nothing to keep up with.
-  const most = all.length > 1 && first !== undefined ? Math.min(1.4 * first + NOISE[unit], Math.max(limit, first * 1.4)) : limit;
+  const most = all.length > 1 && first !== undefined ? Math.min(1.4 * first + (STEPS[k] ?? NOISE[unit]), Math.max(limit, first * 1.4)) : limit;
   const over = args.includes("--check") && last > most;
   bad += over;
   console.log(`${name.padEnd(wide)}  ${all.map((a) => show(a.got[k], unit).padStart(16)).join("")}${over ? `   over ${show(most, unit)}` : ""}`);
 }
+const limits = { version: "most", ...Object.fromEntries(Object.entries(MEASURES).map(([k, [, , most]]) => [k, most])) };
 const out = join(ROOT, "bench/results/speed");
 mkdirSync(out, { recursive: true });
-writeFileSync(join(out, `${new Date().toISOString().replace(/[:.]/g, "-")}.json`), `${JSON.stringify(all.map(({ version, got }) => ({ version, ...got })), null, 1)}\n`);
+writeFileSync(join(out, `${new Date().toISOString().replace(/[:.]/g, "-")}.json`), `${JSON.stringify([...all.map(({ version, got }) => ({ version, ...got })), limits], null, 1)}\n`);
 process.exit(bad ? 1 : 0);

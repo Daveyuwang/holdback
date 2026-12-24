@@ -41,11 +41,13 @@ gh attestation verify holdback-aarch64-apple-darwin.tar.gz --repo Daveyuwang/hol
 brew upgrade holdback
 ```
 
-也可以再运行一次安装脚本。如果后台服务用的是被替换的程序，脚本会重启它。用 Homebrew 更新后，请自己重启服务：
+也可以再运行一次安装脚本，它会顺便重启后台服务。用 Homebrew 更新后，在后台运行的代理一小时没有收到请求，就会自己换成新程序。想马上换，就运行：
 
 ```bash
 holdback service install
 ```
+
+1.1.9 之前的代理不会自己换，升级后要运行一次这条命令。用 Homebrew 安装的更要运行：旧版服务启动的是旧版本文件夹里的程序，而 Homebrew 升级时会删掉那个文件夹，下次登录后就没有代理可用。`holdback doctor` 会指出这样的服务。
 
 Claude Code 插件也要更新，并重启已经打开的会话：
 
@@ -61,7 +63,7 @@ claude plugin marketplace update holdback && claude plugin update holdback@holdb
 
 首次使用隐私检测时会把 holdback 的检测模型下载到 `~/.cache/holdback`。它有 2870 万参数，由 OpenAI 的 [Privacy Filter](https://github.com/openai/privacy-filter) 蒸馏而来，约 115 MB，Apache-2.0 协议，详见[模型卡](https://huggingface.co/limbo23/holdback-student)。holdback 会用固定的 SHA-256 核对每个文件，对不上的不保留。设置 `HF_ENDPOINT` 可以改从 Hugging Face 镜像下载；机器不能联网时，把模型文件自己放进一个文件夹，再用 `HOLDBACK_STUDENT_DIR` 指向它。
 
-holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后不到 0.05 秒就能响应，空闲时占用约 25 MB 内存，处理过长文本后约 70 MB；在 Apple M5 上，900 个字符的新请求多花约 8 毫秒，13 KB 的文件改一行后多花约 11 毫秒（`bench/latency.py`）。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。
+holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后 0.05 秒就能响应，空闲时占用约 25 MB 内存，处理过长文本后 60 到 80 MB；900 个字符的新请求多花约 12 毫秒，13 KB 的文件改一行后多花约 16 毫秒。这些数字在一台同时做着别的工作的 Apple M5 上[测得](../benchmarks.zh-CN.md#测量了什么)。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。
 
 设置 `HOLDBACK_DETECTOR=privacy-filter` 可以改用 Privacy Filter 本身，即它的 4 位量化 ONNX 模型，约 0.9 GB（自己的副本用 `HOLDBACK_MODEL_DIR` 指定）。两种模型的漏检率、误替换率和速度见[基准](../benchmarks.zh-CN.md)和[隐私报告](../report.md)。[训练步骤](../../distill/README.md)给出了学生模型的复现方法。
 

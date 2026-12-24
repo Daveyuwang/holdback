@@ -141,5 +141,6 @@ Limits:
 ### A process running as you
 
 Out of scope. A program that runs under your account can read every file that holdback writes, the secret for its
-endpoints included, change its configuration and replace its binary. The commands your agent runs are such
+endpoints included, change its configuration and replace its binary. A proxy that runs starts whatever program
+lies at its place after an hour without requests, which is how upgrades reach it. The commands your agent runs are such
 programs.

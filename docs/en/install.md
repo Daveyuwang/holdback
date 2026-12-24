@@ -41,11 +41,13 @@ The check fails if the archive changed after the build or was built in another r
 brew upgrade holdback
 ```
 
-Or run the install script again. It restarts a background service that uses the program it replaced. After a Homebrew upgrade, restart the service yourself:
+Or run the install script again, which also restarts the background service. After a Homebrew upgrade, a proxy in the background changes to the new program by itself once it has had no request for an hour. To change it now:
 
 ```bash
 holdback service install
 ```
+
+A proxy older than 1.1.9 needs this command once after the upgrade. With Homebrew this matters most: the older service starts a file in the folder of its own version, and Homebrew removes that folder, so no proxy would run after the next login. `holdback doctor` points out such a service.
 
 Update the Claude Code plugin too, and restart the sessions that are open:
 
@@ -61,7 +63,7 @@ Agents that use the proxy need it to run. `holdback init` installs a service for
 
 The first privacy check downloads holdback's detector to `~/.cache/holdback`: a model of 28.7M parameters distilled from OpenAI's [Privacy Filter](https://github.com/openai/privacy-filter) (about 115 MB, Apache-2.0, [model card](https://huggingface.co/limbo23/holdback-student)). holdback checks each file against a pinned SHA-256 and keeps only files that match. `HF_ENDPOINT` sends the download to a Hugging Face mirror; on a machine without network access, `HOLDBACK_STUDENT_DIR` names a folder where you put the model's files yourself.
 
-holdback runs the model with its own code and maps the weight file into memory instead of copying it; the mapped file counts as file cache, which the system can reclaim. The proxy answers less than 0.05 seconds after it starts, uses about 25 MB of memory when idle and about 70 MB after long inputs, and adds about 8 ms to a new request of 900 characters and about 11 ms after a one-line edit in 13 KB, measured on an Apple M5 (`bench/latency.py`). On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust library.
+holdback runs the model with its own code and maps the weight file into memory instead of copying it; the mapped file counts as file cache, which the system can reclaim. The proxy answers 0.05 seconds after it starts, uses about 25 MB of memory when idle and 60 to 80 MB after long inputs, and adds about 12 ms to a new request of 900 characters and about 16 ms after a one-line edit in 13 KB, [measured](../benchmarks.md#what-is-measured) on an Apple M5 that did other work too. On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust library.
 
 `HOLDBACK_DETECTOR=privacy-filter` runs the Privacy Filter itself instead, in its 4-bit ONNX form (about 0.9 GB; `HOLDBACK_MODEL_DIR` names your own copy). See the [benchmarks](../benchmarks.md) and [privacy report](../report.md) for leak rates, false replacements and runtime measurements, or [train the student](../../distill/README.md).
 

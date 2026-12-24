@@ -89,6 +89,7 @@ th { padding: 0 20px 8px 0; font-weight: 550; text-align: left; vertical-align: 
 td { padding: 10px 20px 10px 0; border-top: 1px solid var(--line); vertical-align: top; }
 th:last-child, td:last-child { padding-right: 0; }
 td + td:not(:last-child) { min-width: 13em; }
+th[style] { word-break: keep-all; }
 td[style] { min-width: 0 !important; white-space: nowrap; }
 article img { display: block; max-width: 100%; height: auto; margin: 22px 0; border-radius: 12px; box-shadow: 0 0 0 1px var(--line); }
 hr { margin: 36px 0; border: 0; border-top: 1px solid var(--line); }

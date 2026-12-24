@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.9
+
+The proxy in the background survives upgrades and sleep, and one command measures a release against an earlier one.
+
+- **Upgrades reach the running proxy.** Until now it kept its old version until somebody restarted it. Now it checks that the
+  new program works and changes over by itself after an hour without requests. `holdback service install` does it at once.
+- **Fix: a Homebrew upgrade no longer breaks the background service.** The service started a file in the folder of one
+  version, which `brew upgrade` removes. After the next login no proxy ran, and the agents that send their requests through
+  it could not reach their model. Run `holdback service install` once after this upgrade.
+  [What an update needs](docs/en/install.md#update)
+- **Fix: `holdback service install` restarts a proxy of another version.** `holdback doctor` names this command for that, but
+  it answered that the service was already installed and changed nothing.
+- **A proxy that stays behind is named.** When a session starts and its proxy still runs a version before 1.1.9, holdback says
+  so and how to restart it.
+- **Sleep and other networks.** After a sleep, or after a change of the network such as another Wi-Fi or a VPN, a request
+  could go out over a dead connection and wait for many minutes. Now the proxy opens new connections when the computer
+  wakes up. When a provider cannot be reached any more, it notices within a minute, so the agent can try again.
+- **An open page costs less.** Each look for news in 25 sessions takes 3 ms of processor time instead of 10. On the Linux
+  computer of CI, a minute in which nothing happens costs 0.15 seconds instead of 2.2.
+- **What holdback can be held to.** `bench/scorecard.py` runs the benchmarks for two programs and puts the numbers side by
+  side with the limits of CI. [1.1.0 and 1.1.9](docs/benchmarks.md#what-is-measured)
+
 ## 1.1.8
 
 holdback leaves far more of your code alone, and it finds more credentials.

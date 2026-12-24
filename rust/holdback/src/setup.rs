@@ -375,7 +375,7 @@ fn claude_plugins(bin: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn older(version: &str, than: &str) -> bool {
+pub fn older(version: &str, than: &str) -> bool {
     let parts = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     parts(version) < parts(than)
 }
@@ -1970,10 +1970,14 @@ fn next_step(f: &Facts) -> (&'static str, String) {
     {
         let next = if older(VERSION, v) {
             format!("holdback serve on port {port} runs {v}, newer than this binary ({VERSION}): update this holdback, or run the newer one's `holdback doctor`")
-        } else if f.service_installed {
-            format!("holdback serve on port {port} runs {v}, this binary is {VERSION}: restart the background service with this binary: `holdback service install --port {port}`")
         } else {
-            format!("holdback serve on port {port} runs {v}, this binary is {VERSION}: stop it (`kill $(lsof -tiTCP:{port} -sTCP:LISTEN)`), then start this one: `holdback serve --port {port}`")
+            let wait = if crate::upgrade::stays(v) { "" } else { "wait until no request has come for an hour, or " };
+            let now = if f.service_installed {
+                format!("restart the background service with this binary: `holdback service install --port {port}`")
+            } else {
+                format!("stop it (`kill $(lsof -tiTCP:{port} -sTCP:LISTEN)`), then start this one: `holdback serve --port {port}`")
+            };
+            format!("holdback serve on port {port} runs {v}, this binary is {VERSION}: {wait}{now}")
         };
         return ("stale_binary", next);
     }

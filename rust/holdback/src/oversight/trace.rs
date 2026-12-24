@@ -109,6 +109,8 @@ pub struct PlanStep {
 pub struct Marks {
     /// When each step began, in seconds since 1970, in step order.
     pub times: Vec<(usize, u64)>,
+    /// When each whole suite that passed was started, in the same order.
+    pub suites: Vec<u64>,
     /// The commands that may have changed files they do not name: the step, and when they began and ended, in
     /// milliseconds since 1970.
     pub spans: Vec<(usize, u64, u64)>,
@@ -175,6 +177,19 @@ impl SessionTrace {
         trace.marks.ended = ended;
         trace.evidence.flag(STOPPED, STOPPED_AT.into());
         trace
+    }
+
+    /// The whole suites that passed, with when each was started.
+    pub fn suites(&self) -> impl Iterator<Item = (u64, &CheckEvent)> {
+        let began = |step| self.marks.times.partition_point(|(s, _)| *s <= step).checked_sub(1).map(|i| self.marks.times[i].1);
+        self.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped).filter_map(move |c| Some((began(c.step)?, c)))
+    }
+
+    /// Notes what other sessions ask about this one again and again.
+    fn noted(mut self) -> Self {
+        self.marks.suites = self.suites().map(|(at, _)| at).collect();
+        self.marks.suites.sort_unstable();
+        self
     }
 
     /// The error of a session at which a bug stopped.
@@ -690,7 +705,7 @@ impl Reading {
             evidence.flag("read_error", "reading the transcript stopped with an I/O error".into());
         }
         check_turns_read(&turns, &mut evidence);
-        SessionTrace { path: own.path, harness, cwd, turns, evidence, marks }
+        SessionTrace { path: own.path, harness, cwd, turns, evidence, marks }.noted()
     }
 }
 
@@ -1693,14 +1708,8 @@ fn parse_opencode_session(db: &Path, session_id: &str, cfg: &OversightConfig) ->
         );
     }
     check_turns_read(&turns, &mut evidence);
-    Ok(SessionTrace {
-        path: PathBuf::from(format!("{}#{session_id}", db.display())),
-        harness: "opencode",
-        cwd,
-        turns,
-        evidence,
-        marks,
-    })
+    let path = PathBuf::from(format!("{}#{session_id}", db.display()));
+    Ok(SessionTrace { path, harness: "opencode", cwd, turns, evidence, marks }.noted())
 }
 
 fn new_turn(idx: usize, prompt: String, after_step: usize, at: Option<u64>) -> Turn {

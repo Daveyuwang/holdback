@@ -17,6 +17,7 @@ mod server;
 mod service;
 mod setup;
 mod student;
+mod upgrade;
 mod vault;
 
 use anyhow::{Context, Result, bail};
@@ -150,6 +151,8 @@ async fn serve(port: u16, startup_log: bool) -> Result<()> {
     };
     let port = listener.local_addr()?.port();
     eprintln!("Ready on http://127.0.0.1:{port} in {:.1}s (status page: http://127.0.0.1:{port}/_holdback)", t0.elapsed().as_secs_f32());
+    #[cfg(unix)]
+    tokio::spawn(upgrade::follow(vec!["serve".into(), "--port".into(), port.to_string().into()], upgrade::TIMES));
     server::serve(listener, server::app(vault, store, secret, port)).await?;
     Ok(())
 }
@@ -439,7 +442,7 @@ async fn start_proxy(port: u16, detached: bool) -> Result<Option<std::process::C
     let dir = state_dir();
     let mut child = None;
     if !vault::state_serves(&dir, port) {
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(upgrade::program()?);
         cmd.args(["serve", "--port", &port.to_string(), "--startup-log"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]
         if detached {
@@ -501,6 +504,10 @@ fn hook_deadline(event: &str) -> Duration {
 /// none comes within `deadline`. A server that this hook started keeps starting.
 async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) -> String {
     let answer = tokio::time::timeout(deadline, ask_hook(port, raw)).await.unwrap_or(Err(hooks::Unanswered::Late));
+    let answer = match answer {
+        Ok(text) if event["hook_event_name"] == "SessionStart" => Ok(with_note(text, running(port).await)),
+        other => other,
+    };
     answer.unwrap_or_else(|why| {
         // An invalid policy can prevent the server from starting at all.
         let why = if matches!(why, hooks::Unanswered::NotRunning | hooks::Unanswered::Late | hooks::Unanswered::Failed) && vault::read_lists(&lists_file()).is_err() {
@@ -510,6 +517,16 @@ async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) ->
         };
         hooks::unavailable(event, why).to_string()
     })
+}
+
+/// The answer to the start of a session, with a word about a proxy of another version that stays until somebody restarts
+/// it. `session_start.sh` says the same for a session that sends its requests through the proxy.
+fn with_note(text: String, proxy: Option<Value>) -> String {
+    let runs = proxy.and_then(|st| st["version"].as_str().map(str::to_string)).filter(|v| upgrade::stays(v));
+    let (Some(runs), Ok(mut answer)) = (runs, serde_json::from_str::<Value>(&text)) else { return text };
+    let said = answer["systemMessage"].as_str().unwrap_or("").to_string();
+    answer["systemMessage"] = json!(format!("{said} The proxy still runs holdback {runs}: `holdback doctor` says how to restart it.").trim());
+    answer.to_string()
 }
 
 /// Sends the hook event `raw` to the `holdback serve` on `port`, and starts one first when none runs.
@@ -793,6 +810,15 @@ mod tests {
         port
     }
 
+    /// The port of a stand-in proxy that says it is of `version`.
+    pub(crate) async fn proxy_of(version: &'static str) -> u16 {
+        let app = axum::Router::new().route("/_holdback/status", axum::routing::get(move || async move { axum::Json(json!({"version": version, "detector": "distilled"})) }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
     fn pre_tool_use() -> Value {
         json!({"hook_event_name": "PreToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {"command": "make"}})
     }
@@ -836,6 +862,39 @@ mod tests {
         let out = tokio::time::timeout(Duration::from_secs(5), cmd.kill_on_drop(true).output()).await.unwrap().unwrap();
         let message: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(out.status.success() && message["systemMessage"].as_str().unwrap().starts_with("holdback: on."));
+    }
+
+    /// A proxy that would stay at its version after an upgrade is named when a session starts, in both modes.
+    #[test]
+    fn a_session_says_when_the_proxy_is_an_old_one() {
+        run_child("tests::child_an_old_proxy", &[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_session_says_when_the_proxy_is_an_old_one"]
+    async fn child_an_old_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+        in_child();
+        let bin = setup::home_dir().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("holdback"), format!("#!/bin/sh\necho holdback {}\n", setup::VERSION)).unwrap();
+        std::fs::set_permissions(bin.join("holdback"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        for (version, named) in [("1.1.4", true), (setup::VERSION, false)] {
+            let port = proxy_of(version).await;
+            let said = |answer: &str| serde_json::from_str::<Value>(answer).unwrap()["systemMessage"].as_str().unwrap().to_string();
+            let old = format!("The proxy still runs holdback {version}: `holdback doctor` says how to restart it.");
+
+            let hook = said(&with_note(json!({"systemMessage": "holdback: on."}).to_string(), running(port).await));
+            assert_eq!(hook, if named { format!("holdback: on. {old}") } else { "holdback: on.".into() });
+
+            let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/claude-code/hooks/session_start.sh");
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg(plugin).env("PATH", &path).env("HOLDBACK_PORT", port.to_string()).env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}/anthropic"));
+            let out = cmd.output().await.unwrap();
+            let script = said(&String::from_utf8_lossy(&out.stdout));
+            assert!(script.starts_with("holdback: on.") && script.contains(&old) == named, "{script}");
+        }
     }
 
     /// M3-7: `holdback hook` gives up on each event at least 5 s before the timeout that the plugin's hooks.json

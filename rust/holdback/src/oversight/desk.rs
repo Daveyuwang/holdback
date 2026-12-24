@@ -316,15 +316,19 @@ impl Desk {
                 later.commits.entry(f.clone()).or_insert(c.at);
             }
         }
-        for (.., t) in beside.iter().filter(|(s, _, t)| s.path != own && t.marks.ended.is_some_and(|e| e > ended)) {
-            for c in t.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped) {
-                let at = t.marks.times.partition_point(|(s, _)| *s <= c.step).checked_sub(1).map(|i| t.marks.times[i].1);
-                if let (Some(at), Some(dir)) = (at.filter(|at| *at > ended), repo.dir_of(&c.dir)) {
-                    later.passes.push((at, trace::CheckEvent { dir, ..c.clone() }));
-                }
-            }
+        for (.., t) in beside.iter().filter(|(s, _, t)| s.path != own && t.marks.suites.last().is_some_and(|at| *at > ended)) {
+            let passed = t.suites().filter(|(at, _)| *at > ended);
+            later.passes.extend(passed.filter_map(|(at, c)| Some((at, trace::CheckEvent { dir: repo.dir_of(&c.dir)?, ..c.clone() }))));
         }
         later
+    }
+
+    /// How many whole suites passed beside a session since it ended. What was committed since depends on the commit that
+    /// is checked out alone.
+    fn passed_since(trace: &SessionTrace, own: &Path, beside: &[&Read]) -> usize {
+        let ended = trace.marks.ended.unwrap_or(u64::MAX);
+        let since = |all: &[u64]| all.len() - all.partition_point(|at| *at <= ended);
+        beside.iter().filter(|(s, ..)| s.path != own).map(|(.., t)| since(&t.marks.suites)).sum()
     }
 
     /// One look at all sessions.
@@ -338,7 +342,6 @@ impl Desk {
         let id = s.path.to_string_lossy();
         let mail = Mailbox::of(&self.state, &id);
         let (Post { ear, hooked, sent, waiting }, now) = (mail.look(), now_ms() / 1000);
-        let later = Self::later(repo, trace, &s.path, beside, commits);
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
         let doing = at_work(&trace.marks, live(s.harness, &s.path, &look.live), touched, now, &sent);
         let reach = match s.harness {
@@ -349,7 +352,10 @@ impl Desk {
         // It was taken, and nothing in the record followed.
         let lost = sent.last().is_some_and(|s| s.woke && s.taken.is_some_and(|t| now > t + ARRIVES && trace.marks.ended.unwrap_or(0) < t));
         let last = self.seen.lock().get(&s.path).filter(|l| Arc::ptr_eq(&l.trace, trace)).map(|l| (l.files.clone(), l.key, l.view.clone()));
-        let of = |trace| Arc::new(View::new(trace, repo, cfg, self.report.as_deref(), &later, sent.clone(), doing, now));
+        let of = |trace: Arc<SessionTrace>| {
+            let later = Self::later(repo, &trace, &s.path, beside, commits);
+            Arc::new(View::new(trace, repo, cfg, self.report.as_deref(), &later, sent.clone(), doing, now))
+        };
         let draw = || unless_stopped(|| of(trace.clone())).unwrap_or_else(|| of(Arc::new(SessionTrace::stopped(&s.path, trace.cwd.clone(), trace.marks.ended))));
         let mut fresh = None;
         let files = last.as_ref().map(|(files, ..)| files.clone()).unwrap_or_else(|| {
@@ -358,8 +364,7 @@ impl Desk {
         });
         let reports = super::coverage::reports(repo, cfg, self.report.as_deref());
         let stamps: Vec<Option<Stamp>> = files.iter().chain(&reports).chain([&super::steer::locks_path(repo)]).map(|p| look.stamp(p)).collect();
-        let later_commits = later.commits.iter().map(|(f, at)| hash((f, at))).fold(0, |a: u64, b| a ^ b);
-        let key = hash((Arc::as_ptr(trace) as usize, doing, format!("{sent:?}"), later.passes.len(), later_commits, stamps, look.head(repo)));
+        let key = hash((Arc::as_ptr(trace) as usize, doing, format!("{sent:?}"), Self::passed_since(trace, &s.path, beside), stamps, look.head(repo)));
         let mark = hash((key, reach, lost, &waiting, mail.tip(0), kept["sessions"][&*id].to_string(), &s.title));
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
             return Now { view, reach, lost, waiting, mark };
@@ -1088,6 +1093,34 @@ pub(crate) mod tests {
         assert_eq!(open(&c), 0);
         c.session("two", 20_000, "+ cargo test; s Done.");
         assert_eq!(open(&c), 1, "that run came before");
+    }
+
+    /// A session is drawn again when a check passes beside it, and only then. To count the checks is enough to know.
+    #[test]
+    fn a_check_that_passes_beside_a_session_draws_it_again() {
+        let c = Computer::new("desk-beside");
+        let id = c.session("one", 9000, OPEN);
+        c.session("before", 20_000, CLEAN);
+        let desk = c.desk();
+        let look = || {
+            let all = desk.all(&desk.repo(None), |_| true);
+            let beside: Vec<&Read> = all.iter().collect();
+            let commits = all[0].1.commits();
+            for (s, repo, trace) in &all {
+                let passes = Desk::later(repo, trace, &s.path, &beside, &commits).passes.len();
+                assert_eq!(Desk::passed_since(trace, &s.path, &beside), passes);
+            }
+            let (now, _) = desk.judge_all(&desk.main(&desk.repo(None)), &all, &json!({}));
+            let i = all.iter().position(|(s, ..)| s.path.ends_with("one.jsonl")).unwrap();
+            now[i].view.clone()
+        };
+        let first = look();
+        assert_eq!(first.items.len(), 1, "one was looked at as {id}");
+        assert!(Arc::ptr_eq(&first, &look()));
+        c.session("other", 5000, "s Nothing ran here.");
+        assert!(Arc::ptr_eq(&first, &look()));
+        c.session("after", 4000, "+ cargo test; s All tests pass.");
+        assert!(look().items.is_empty(), "the suite passed since");
     }
 
     #[test]
