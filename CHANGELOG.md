@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.10
+
+- **Fix: the link that holdback prints opens from inside an app.** An app whose terminal shows the link is another site to
+  the browser, and holdback refused all requests from other sites: a click led to a line of text instead of the workbench.
+  Now a link opens the page from anywhere. Other sites still cannot show it in a frame, read from it or act through it.
+
 ## 1.1.9
 
 The proxy in the background survives upgrades and sleep, and one command measures a release against an earlier one.

@@ -80,11 +80,11 @@ A page open in your browser can send requests to `127.0.0.1`, and a site can poi
 
 | Guarantee | Shown by |
 | --- | --- |
-| Every route of `holdback serve` and `holdback watch`, browser preflights included, refuses a request that is addressed to a name other than `127.0.0.1` or `localhost` or that comes from another site's page, before it does anything else. | `server::tests::every_route_refuses_what_a_web_page_can_send`, `server::tests::serves_its_own_origin_and_answers_preflights_itself`, `oversight::watch::tests::no_other_site_can_ask_or_act` |
+| Every route of `holdback serve` and `holdback watch`, browser preflights included, refuses a request that is addressed to a name other than `127.0.0.1` or `localhost` or that comes from another site's page, before it does anything else. The one exception is a link that opens the page itself in a tab: the page holds no user data, and the workbench shows it only with the key in your own link. | `server::tests::every_route_refuses_what_a_web_page_can_send`, `server::tests::a_link_elsewhere_opens_the_page_and_nothing_else`, `server::tests::serves_its_own_origin_and_answers_preflights_itself`, `oversight::watch::tests::no_other_site_can_ask_or_act` |
 | A page cannot reset or prune the saved map, send a hook event, or act in the workbench, which includes sending a message, showing a value and changing a setting. These endpoints accept only JSON. | `server::tests::cross_site_*`, `server::tests::control_endpoints_take_only_json`, `oversight::watch::tests::no_other_site_can_ask_or_act` |
 | Text from a transcript that got into the workbench page as code would find nothing to load and nowhere to send to. | `oversight::watch::tests::the_page_may_load_and_send_nothing_elsewhere` |
 
-Limit: the check relies on the `Host`, `Origin` and `Sec-Fetch-Site` headers, which a browser sets and a page
+Limit: the check relies on the `Host`, `Origin` and `Sec-Fetch-*` headers, which a browser sets and a page
 cannot change. A program that sends requests without a browser is a process of another user or of yours,
 covered below.
 

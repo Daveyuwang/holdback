@@ -550,6 +550,15 @@ mod tests {
                 assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
             }
         }
+        // A link elsewhere opens the page, which shows nothing without the token. A frame does not, and neither opens the API.
+        use crate::server::tests::{FRAME, LINK};
+        let from = async |says: [(&str, &str); 3], method: &'static str, path: &str| {
+            says.iter().fold(s.ask(method, path), |r, (name, value)| r.header(*name, *value)).header(crate::server::SECRET_HEADER, &s.token).send().await.unwrap().status()
+        };
+        assert_eq!((from(LINK, "GET", "/").await, from(FRAME, "GET", "/").await, from(LINK, "POST", "/").await), (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN));
+        for (method, path) in s.routes() {
+            assert_eq!(from(LINK, method, &path).await, StatusCode::FORBIDDEN, "{method} {path} by a link");
+        }
         let plain = reqwest::Client::new().post(format!("http://{}/api/do", s.addr)).header(crate::server::SECRET_HEADER, &s.token).header("content-type", "text/plain");
         assert_eq!(plain.body("{}").send().await.unwrap().status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(std::fs::read_dir(s.dir.join("state")).unwrap().count(), 1);

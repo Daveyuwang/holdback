@@ -294,10 +294,15 @@ async fn older_hook(req: Request) -> Response {
     }
 }
 
+/// The page of the workbench and that of the proxy. They hold no user data.
+const PAGES: [&str; 2] = ["/", "/_holdback"];
+
 /// True for a request that a web page cannot send: addressed to this machine by its local name and, when a
 /// browser sent it, from the server's own page. A page in the user's browser can reach 127.0.0.1, and one that
-/// points its own domain there shares the proxy's origin unless the `Host` check stops it.
-fn is_local(headers: &HeaderMap) -> bool {
+/// points its own domain there shares the proxy's origin unless the `Host` check stops it. A link elsewhere may open
+/// one of `PAGES` in a tab, because an app whose terminal shows holdback's own link is another site to the browser.
+fn is_local(req: &Request) -> bool {
+    let headers = req.headers();
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) => (name, Some(port)),
@@ -307,12 +312,14 @@ fn is_local(headers: &HeaderMap) -> bool {
         && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
     let own_origin = headers.get(header::ORIGIN).is_none_or(|o| o.to_str().is_ok_and(|o| o.eq_ignore_ascii_case(&format!("http://{host}"))));
     let same_site = headers.get("sec-fetch-site").is_none_or(|s| s == "same-origin" || s == "none");
-    local_name && own_origin && same_site
+    let says = |name: &str, value: &str| headers.get(name).is_some_and(|v| v == value);
+    let opens_page = req.method() == Method::GET && PAGES.contains(&req.uri().path()) && says("sec-fetch-mode", "navigate") && says("sec-fetch-dest", "document");
+    local_name && own_origin && (same_site || opens_page)
 }
 
 /// The guard on every route of the proxy and of `holdback watch`, run before any other work.
 pub async fn local_only(req: Request, next: Next) -> Response {
-    if is_local(req.headers()) {
+    if is_local(&req) {
         return next.run(req).await;
     }
     let field = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
@@ -764,7 +771,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::DISTILLED;
     use std::path::PathBuf;
@@ -1124,6 +1131,32 @@ mod tests {
                     .unwrap();
                 assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path} with {name}: {value}");
             }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a refused request reached the upstream");
+    }
+
+    /// What a browser says about a request that another site causes: a link that opens a tab, a frame, a script.
+    pub const LINK: [(&str, &str); 3] = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")];
+    pub const FRAME: [(&str, &str); 3] = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "iframe")];
+    const SCRIPT: [(&str, &str); 3] = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script")];
+
+    #[tokio::test]
+    async fn a_link_elsewhere_opens_the_page_and_nothing_else() {
+        let (up, hits) = upstream().await;
+        let (base, _) = serve_proxy(&up).await;
+        let ask = async |method: Method, path: &str, says: &[(&str, &str)]| {
+            let request = says.iter().fold(reqwest::Client::new().request(method, format!("{base}{path}")), |r, (name, value)| r.header(*name, *value));
+            request.header("content-type", "application/json").body(MESSAGE).send().await.unwrap().status()
+        };
+        assert_eq!(ask(Method::GET, "/_holdback", &LINK).await, StatusCode::OK);
+        for says in [&FRAME, &SCRIPT] {
+            assert_eq!(ask(Method::GET, "/_holdback", says).await, StatusCode::FORBIDDEN, "{says:?}");
+        }
+        for more in [("host", "evil.example:9"), ("origin", "https://evil.example"), ("origin", "null")] {
+            assert_eq!(ask(Method::GET, "/_holdback", &[&LINK[..], &[more]].concat()).await, StatusCode::FORBIDDEN, "{more:?}");
+        }
+        for (method, path) in [(Method::POST, "/_holdback"), (Method::GET, "/_holdback/status"), (Method::GET, "/_holdback/review"), (Method::POST, "/_holdback/reset"), (Method::GET, "/up/v1/models"), (Method::POST, "/up/v1/messages")] {
+            assert_eq!(ask(method.clone(), path, &LINK).await, StatusCode::FORBIDDEN, "{method} {path}");
         }
         assert_eq!(hits.load(Ordering::SeqCst), 0, "a refused request reached the upstream");
     }
