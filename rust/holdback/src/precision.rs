@@ -1537,22 +1537,20 @@ mod tests {
             |_| "a::b1::".into(),
         ];
         for kind in kinds {
-            // the tests beside this one take the processor too: both lengths in turn, and the middle one of five results
-            let lines = [750, 6_000].map(|fields| (0..fields).map(kind).collect::<String>());
-            let mut times: Vec<f64> = (0..5)
-                .map(|_| {
-                    let [short, long] = lines.each_ref().map(|text| {
-                        let word = |(at, word): (usize, &str)| Span { start: at, end: at + word.len(), label: "secret".into() };
-                        let words: Vec<Span> = text.match_indices(char::is_numeric).map(word).step_by(3).collect();
-                        let began = std::time::Instant::now();
-                        super::refine(text, &words);
-                        began.elapsed().as_secs_f64()
-                    });
-                    long / short
-                })
-                .collect();
-            times.sort_by(f64::total_cmp);
-            assert!(times[2] < 24.0, "eight times the fields took {:.0} times as long: {}", times[2], &lines[0][..40]);
+            // other work takes the processor too, so the fastest of five looks at each length counts
+            let looks = [750, 6_000].map(|fields| {
+                let text: String = (0..fields).map(kind).collect();
+                let word = |(at, word): (usize, &str)| Span { start: at, end: at + word.len(), label: "secret".into() };
+                let words: Vec<Span> = text.match_indices(char::is_numeric).map(word).step_by(3).collect();
+                let look = |_| {
+                    let began = std::time::Instant::now();
+                    super::refine(&text, &words);
+                    began.elapsed().as_secs_f64()
+                };
+                (0..5).map(look).fold(f64::MAX, f64::min)
+            });
+            let times = looks[1] / looks[0];
+            assert!(times < 24.0, "eight times the fields took {times:.0} times as long: {}", kind(1));
         }
     }
 }

@@ -83,8 +83,9 @@ locally before a normal push.
   and of the text around it, never the value. The endpoints that handle real values answer only requests addressed to
   `127.0.0.1` or `localhost`.
 - **Hook mode fails closed before a tool runs.** If `holdback hook` cannot answer, the tool call is denied.
-  Claude Code drops a replacement output that does not fit the tool's own format and sends the original, so
-  withholding after the fact is not reliable.
+  Claude Code drops a replacement output that does not fit the tool's own format and sends the original. So each fixed
+  text in `withheld.tsv` is checked with the real client, and a tool without one ends the turn when its result cannot be
+  checked. What reaches the model without a hook, such as the lines of `Monitor`, holds no restored value.
 - **The workbench speaks only for the user.** It sends the text in the box when the user presses, and only to the session
   on the page. It never accepts a suggestion, approves a permission or answers a question by itself. When a
   message does not arrive, the page says so.
@@ -118,7 +119,7 @@ Run the checks that cover what changed.
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |
 | `oversight/`, `web/oversight/` | `(cd web/oversight && npm run build)` if the page changed, then `cargo clippy --release --all-targets -- -D warnings`, `cargo build --release`, `cargo test --release`, `(cd web/oversight && npm test)`, `uv run python bench/oversight_eval.py --check`, `uv run python bench/review_eval.py --check` and `node bench/speed.mjs --check`. When a command or its output is read differently, also try other seeds: `--seed 2`. A new shape of command goes into `FORMS` of `review_eval.py`. To compare with an earlier program, pass `--bin OLD --bin NEW`. `PAGE=dist/index.html npm test` tests a page that is not in the binary yet. When the page looks different, run `node record.mjs` in `web/oversight` |
 | `docs/`, `website/`, a README | `cargo test --release the_guide_matches`, `uv run website/build.py`, which stops at a link that leads nowhere, and `node --test website/site.test.mjs`. `python3 -m http.server -d website/dist` shows the site |
-| `hooks.rs`, `hook.sh` | `bench/manual/check_hooks.py` and `bench/manual/real_eval.py`, on more than one model |
+| `hooks.rs`, `hook.sh`, `hooks.json`, `withheld.tsv`, or a new version of Claude Code | `bench/check_hook_tools.py`, which needs `claude` but no account, then `bench/manual/check_hooks.py` and `bench/manual/real_eval.py`, on more than one model |
 | `mail.rs`, `next.sh` | `cargo test --release --test next`. After a change of the client's hook format, also try it in a real session |
 | A rule that changes what hook mode saves | `bench/manual/real_eval.py`: tasks passed with hook mode on and off, and the wrong share of saved values |
 | A rule tuned for one case | Add the case to the test in `precision.rs`, which runs the real detector, and a text that must stay as it is to `src/testdata/unchanged.json`. A new task family in `bench/families.py` needs the task tables rerun on every model |

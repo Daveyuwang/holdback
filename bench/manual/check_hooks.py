@@ -10,7 +10,7 @@ Needs the `claude` command, logged in, and a built holdback binary. Usage:
 The checks: the task succeeds and no planted value is sent; after the local process restarts, a resumed
 session still gets the real values in its tool calls; a new session whose prompt holds a placeholder that another
 session received, as a brief from it would, has its call denied and writes no value, while a placeholder that it
-reads as text in a file passes as text; the Agent tool receives a denial before it can write a file;
+reads as text in a file passes as text; a subagent that gets placeholders in its prompt writes the real values;
 a prompt with a pasted secret is blocked; with a holdback command that cannot answer,
 no tool runs; with a holdback serve that is still starting when the plugin's hook timeout passes, no tool runs and
 the model is told why. That last check waits out the hook's deadline at session start and on each tool call, so it
@@ -100,26 +100,6 @@ def has_lines(path: Path, lines: list[str] = LINES) -> bool:
     return path.exists() and all(line in path.read_text() for line in lines)
 
 
-def delegation_denied(start: int) -> bool:
-    """Match the unsupported-tool denial to the Agent call in the recorded conversation."""
-    for body in SENT[start:]:
-        try:
-            messages = json.loads(body).get("messages") or []
-        except (ValueError, AttributeError):
-            continue
-        calls = set()
-        for m in messages:
-            if not isinstance(m.get("content"), list):
-                continue
-            for block in m["content"]:
-                if m.get("role") == "assistant" and block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task"):
-                    calls.add(block["id"])
-                if (m.get("role") == "user" and block.get("type") == "tool_result" and block.get("tool_use_id") in calls
-                        and block.get("is_error") and "holdback has no verified replacement" in json.dumps(block.get("content"))):
-                    return True
-    return False
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="claude-haiku-5-5")
@@ -170,7 +150,7 @@ def main():
 
     start = len(SENT)
     out = claude(d, AGENT, env, a.model, tools="Read,Write,Agent")
-    ok_all &= report("unsupported Agent call denied before it writes", delegation_denied(start) and not (d / "agent.txt").exists(),
+    ok_all &= report("a subagent writes the real values", has_lines(d / "agent.txt", LINES[:len(PEOPLE)]),
                      start, str(out.get("result")))
 
     start = len(SENT)

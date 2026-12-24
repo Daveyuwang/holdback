@@ -9,3 +9,10 @@ TodoWrite	{"oldTodos":[],"newTodos":[]}
 MCP	"[withheld]"
 ToolSearch	{"matches":[],"query":"[withheld]","total_deferred_tools":0}
 NotebookEdit	{"new_source":"[withheld]","cell_type":"markdown","language":"markdown","edit_mode":"insert","error":"[withheld]","notebook_path":"withheld.ipynb","original_file":"{}","updated_file":"{}"}
+Agent	{"status":"completed","agentId":"withheld","prompt":"[withheld]","content":[{"type":"text","text":"[withheld]"}],"totalToolUseCount":0,"totalDurationMs":0,"totalTokens":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"server_tool_use":null,"service_tier":null,"cache_creation":null}}
+Skill	{"success":true,"commandName":"[withheld]"}
+WebSearch	{"query":"[withheld]","results":["[withheld]"],"durationSeconds":0}
+WebFetch	{"bytes":0,"code":200,"codeText":"OK","result":"[withheld]","durationMs":0,"url":"[withheld]"}
+SendMessage	{"success":true,"message":"[withheld]"}
+TaskStop	{"message":"[withheld]","task_id":"withheld","task_type":"withheld"}
+Workflow	{"status":"async_launched","taskId":"withheld","summary":"[withheld]"}

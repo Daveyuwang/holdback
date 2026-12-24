@@ -6,7 +6,7 @@
 //! local files and processes is about to receive, and denies the call if its input holds a known placeholder that
 //! holdback did not give the session and that no tool output in the session held as text. A MessageDisplay hook
 //! puts the session's values back into the text shown to the user. Not covered: the system prompt, what the user
-//! types, and the output of a failed tool call, which a hook cannot rewrite.
+//! types, the text of a skill, and the output of a failed tool call, which a hook cannot rewrite.
 use crate::checked_json::parse as checked_json;
 use crate::protocols::{NOTE, is_media_object};
 use crate::vault::{HookDelivery, Scope, Vault};
@@ -14,7 +14,10 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// Verified local tools that receive restored arguments. Other verified tools receive placeholders.
+/// Tools whose reports reach the model without a hook, so that holdback cannot check them. They do not run.
+const UNSEEN: &[&str] = &["Monitor"];
+
+/// Local tools that receive restored arguments. Other tools receive placeholders.
 const RESTORES: &[&str] = &[
     "Bash",
     "Read",
@@ -24,6 +27,9 @@ const RESTORES: &[&str] = &[
     "Grep",
     "AskUserQuestion",
     "NotebookEdit",
+    "SendUserFile",
+    "EnterWorktree",
+    "LSP",
 ];
 
 /// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
@@ -69,36 +75,46 @@ fn map_strings(
     Ok(changed)
 }
 
-/// The members of a built-in tool's output whose values Claude Code 2.1.311's output schemas fix to a literal or an
-/// enum, as paths from the output's root that pass over arrays. Claude Code checks a PostToolUse replacement of a
-/// built-in tool's output against the tool's schema and sends the original output when it does not fit, so hook mode
-/// leaves these values as they are. MCP tools' outputs are not checked.
+/// The members of a built-in tool's output whose values Claude Code's output schemas fix to a literal or an enum, and
+/// the IDs that Claude Code makes itself, as paths from the output's root that pass over arrays. Claude Code checks a
+/// PostToolUse replacement of a built-in tool's output against the tool's schema and sends the original output when it
+/// does not fit, and a task or an agent is found again only by its ID, so hook mode leaves these values as they are.
+/// MCP tools' outputs are not checked.
 const FORMAT_FIELDS: &[(&str, &[&str])] = &[
-    ("Agent", &["status", "handback", "content/type"]),
+    ("Agent", &["status", "handback", "content/type", "agentId", "taskId"]),
+    ("Artifact", &["artifact_id", "version", "artifacts/rel", "artifacts/role"]),
     ("AskUserQuestion", &["questions/kind"]),
-    ("Bash", &["gitOperation/commit/kind", "gitOperation/branch/action", "gitOperation/pr/action"]),
+    ("Bash", &["gitOperation/commit/kind", "gitOperation/branch/action", "gitOperation/pr/action", "backgroundTaskId"]),
+    ("CronCreate", &["id"]),
+    ("CronDelete", &["id"]),
+    ("CronList", &["jobs/id"]),
     ("DesignSync", &["method"]),
     ("Edit", &["gitDiff/status"]),
     ("ExitWorktree", &["action"]),
     ("GetTask", &["status", "result/content/type"]),
     ("Grep", &["mode"]),
     ("LSP", &["operation"]),
+    ("ListAgents", &["sections/kind", "sections/rows/type", "sections/rows/status", "sections/rows/id", "sections/rows/ref"]),
     ("NotebookEdit", &["cell_type"]),
     ("OfferChromeSetup", &["outcome"]),
     ("Projects", &["method"]),
     ("PublishPlugin", &["state"]),
     ("PushNotification", &["disabledReason"]),
     ("Read", &["type", "source", "file/type", "pages/mediaType"]),
-    ("ReportFindings", &["level", "findings/verdict", "findings/outcome"]),
-    ("SendUserFile", &["display"]),
+    ("ReadNotifications", &["notifications/notification_id"]),
+    ("ReportFindings", &["level", "findings/verdict", "findings/outcome", "findings/severity"]),
+    ("SendMessage", &["resumedAgentId", "revivedAgentId", "msg_id", "pin/id", "pin/ref"]),
+    ("SendUserFile", &["display", "attachments/file_uuid", "attachments/content_sha256"]),
     ("ShareOnboardingGuide", &["status"]),
-    ("Skill", &["status"]),
+    ("Skill", &["status", "agentId"]),
     ("SuggestPluginInstall", &["trigger"]),
     ("SuggestSkills", &["trigger"]),
     ("TaskGet", &["task/status"]),
     ("TaskList", &["tasks/status"]),
+    ("TaskStop", &["task_id", "task_type"]),
     ("TodoWrite", &["oldTodos/status", "newTodos/status"]),
-    ("Workflow", &["status", "taskType"]),
+    ("WebSearch", &["results/tool_use_id"]),
+    ("Workflow", &["status", "taskType", "taskId", "runId"]),
     ("Write", &["type", "gitDiff/status"]),
     ("memory_list", &["outcome", "store_kind"]),
     ("memory_read", &["outcome", "store_kind"]),
@@ -136,6 +152,17 @@ fn fixed_output_key(tool: &str, path: &[String], key: &str) -> bool {
         ("AskUserQuestion", [p]) if p == "questions" => matches!(key, "question" | "header" | "options" | "multiSelect" | "kind"),
         ("AskUserQuestion", [p, q]) if p == "questions" && q == "options" => matches!(key, "label" | "description" | "preview"),
         ("TodoWrite", [p]) if p == "oldTodos" || p == "newTodos" => matches!(key, "content" | "activeForm" | "status"),
+        ("Agent", []) => matches!(key, "prompt" | "description" | "content" | "outputFile" | "resolvedModel" | "usage" | "toolStats" | "toolsUsed" | "worktreePath" | "worktreeBranch"),
+        ("Agent", [p]) if p == "content" => matches!(key, "text" | "citations"),
+        ("Agent", [p, ..]) if p == "usage" || p == "toolStats" => true,
+        ("Skill", []) => matches!(key, "success" | "commandName" | "allowedTools" | "model" | "result"),
+        ("WebSearch", []) => matches!(key, "query" | "results" | "durationSeconds" | "searchCount"),
+        ("WebSearch", [p]) if p == "results" => key == "content",
+        ("WebSearch", [p, q]) if p == "results" && q == "content" => matches!(key, "title" | "url" | "snippet"),
+        ("WebFetch", []) => matches!(key, "bytes" | "code" | "codeText" | "result" | "durationMs" | "url"),
+        ("TaskStop", []) => matches!(key, "message" | "command"),
+        ("SendMessage", []) => matches!(key, "success" | "message" | "display" | "pin"),
+        ("Workflow", []) => matches!(key, "workflowName" | "summary" | "transcriptDir" | "scriptPath" | "warning" | "error"),
         _ => false,
     }
 }
@@ -156,11 +183,39 @@ fn withheld_template(event: &Value) -> Option<&'static str> {
     WITHHELD.lines().filter_map(|line| line.split_once('\t')).find_map(|(key, raw)| (key == tool).then_some(raw))
 }
 
+/// Keys whose values are often fixed words, such as the `status` of a task.
+const WORD_KEYS: &[&str] = &["type", "status", "kind", "mode", "action", "level", "state", "role", "method", "operation", "outcome", "display"];
+
+/// What a built-in tool returned without its texts and numbers. Fixed words, IDs and the names of members stay, so that
+/// Claude Code takes it for an output of the tool.
+fn emptied(tool: &str, v: &Value, path: &mut Vec<String>, marker: &str) -> Value {
+    let named = |s: &str| s.len() <= 32 && s.starts_with(|c: char| c.is_ascii_lowercase()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let word = |s: &str| s.len() <= 24 && s.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'));
+    match v {
+        Value::String(s) if schema_path(tool, path, None) || path.last().is_some_and(|k| WORD_KEYS.contains(&k.as_str())) && word(s) => v.clone(),
+        Value::String(_) => json!(marker),
+        Value::Number(_) => json!(0),
+        Value::Array(a) => a.iter().map(|x| emptied(tool, x, path, marker)).collect(),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| {
+            path.push(k.clone());
+            let x = emptied(tool, x, path, marker);
+            path.pop();
+            (if named(k) { k.clone() } else { "withheld".into() }, x)
+        }).collect()),
+        _ => v.clone(),
+    }
+}
+
 fn withhold(event: &Value, reason: &str) -> Value {
     let marker = format!("[withheld: {reason}]");
     let Some(template) = withheld_template(event) else {
-        // A standalone PostToolUse event from an older client can still arrive without our PreToolUse guard.
-        return json!({"continue":false,"stopReason":"holdback could not check the result. Start a new session before continuing."});
+        // No one has checked that Claude Code takes this replacement. If it does not, it sends the original with its next
+        // request, so the turn ends here.
+        let tool = event["tool_name"].as_str().unwrap_or("a tool");
+        let mut answer = specific("PostToolUse", "updatedToolOutput", emptied(tool, &event["tool_response"], &mut Vec::new(), &marker));
+        answer["continue"] = json!(false);
+        answer["stopReason"] = json!(format!("holdback stopped here: it could not check what {tool} returned ({reason}). If that may hold private values, go on in a new session."));
+        return answer;
     };
     let raw = template.replace(r#""[withheld]""#, &json!(marker).to_string());
     let mut answer = specific("PostToolUse", "updatedToolOutput", serde_json::from_str(&raw).expect("bundled tool output"));
@@ -257,9 +312,9 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
                 }
             }
         }
-        "PreToolUse" if withheld_template(event).is_none() => {
+        "PreToolUse" if UNSEEN.contains(&event["tool_name"].as_str().unwrap_or("")) => {
             json!({"hookSpecificOutput":{"hookEventName":name,"permissionDecision":"deny",
-                "permissionDecisionReason":"holdback has no verified replacement for this tool in hook mode. Use proxy mode to run this tool."}})
+                "permissionDecisionReason":"holdback cannot check what this tool reports, because its lines reach the model without a hook. Run the command with Bash in the background instead, and read its output file."}})
         }
         "PreToolUse" if RESTORES.contains(&event["tool_name"].as_str().unwrap_or("")) => {
             let (mut input, mut foreign, scope) = (event["tool_input"].clone(), HashSet::new(), Scope::Session(session));
@@ -272,6 +327,12 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
             } else if !foreign.is_empty() {
                 denied(event["tool_name"].as_str().unwrap_or(""), foreign.len())
             } else if matches!(changed, Ok(true)) {
+                // When a command ends in the background, a notice names its description, or else the command itself, and no
+                // hook sees that notice.
+                let shown = ["description", "command"].iter().map(|key| &event["tool_input"][key]).find(|v| v.is_string());
+                if event["tool_name"] == "Bash" && let Some(shown) = shown {
+                    input["description"] = shown.clone();
+                }
                 specific(name, "updatedInput", input)
             } else {
                 json!({})
@@ -429,8 +490,10 @@ pub(crate) mod tests {
                 #[test]
                 fn $test() {
                     let (answer, ph) = pre_tool_use($tool);
-                    let input = answer["hookSpecificOutput"]["updatedInput"].to_string();
-                    assert!(input.contains(EMAIL) && !input.contains(&ph), "{} did not get the value", $tool);
+                    for key in ["prompt", "command"] {
+                        let input = answer["hookSpecificOutput"]["updatedInput"][key].to_string();
+                        assert!(input.contains(EMAIL) && !input.contains(&ph), "{} did not get the value", $tool);
+                    }
                 }
             )*
         };
@@ -445,6 +508,9 @@ pub(crate) mod tests {
         grep_gets_values: "Grep",
         ask_user_question_gets_values: "AskUserQuestion",
         notebook_edit_gets_values: "NotebookEdit",
+        send_user_file_gets_values: "SendUserFile",
+        enter_worktree_gets_values: "EnterWorktree",
+        lsp_gets_values: "LSP",
     }
 
     #[test]
@@ -487,7 +553,7 @@ pub(crate) mod tests {
     #[test]
     fn mcp_and_other_tools_keep_placeholders() {
         let session_tools = ["mcp__ccd_session__start_session", "mcp__ccd_session__hand_off_to_session", "mcp__ccd_session_mgmt__send_message"];
-        let built_in = ["ListAgents", "ReportFindings", "ToolSearch", "Monitor", "TaskStop", "PushNotification", "PowerShell", "SendUserFile", "ExitPlanMode"];
+        let built_in = ["ListAgents", "ReportFindings", "ToolSearch", "Monitor", "TaskStop", "PushNotification", "PowerShell", "ExitPlanMode"];
         for tool in session_tools.into_iter().chain(built_in).chain(["mcp__contacts__update", "FutureTool"]) {
             let (answer, _) = pre_tool_use(tool);
             assert!(answer == json!({}) || denies(&answer), "{tool} would get the value");
@@ -504,7 +570,7 @@ pub(crate) mod tests {
         subagent["agent_id"] = json!("agent-1");
         subagent["agent_type"] = json!("general-purpose");
         for event in [call(Some("sess-A"), "Bash", &ph), subagent] {
-            let input = answer(&mut vault, &event).unwrap()["hookSpecificOutput"]["updatedInput"].to_string();
+            let input = answer(&mut vault, &event).unwrap()["hookSpecificOutput"]["updatedInput"]["command"].to_string();
             assert!(input.contains(EMAIL) && !input.contains(&ph));
         }
         for session in [Some("sess-B"), None] {
@@ -629,40 +695,105 @@ pub(crate) mod tests {
         assert!(todo["content"].as_str().unwrap().contains("[PRIVATE_VALUE_"), "{todo}");
     }
 
+    /// The plugin asks about every tool before it runs, and shows holdback what each of them returned once. The name that
+    /// it passes on finds the fixed text of the tool when no holdback answers.
     #[test]
-    fn plugin_checks_verified_tools_before_execution() {
+    fn the_plugin_checks_every_tool() {
         let plugin: Value = serde_json::from_str(include_str!("../../../plugins/claude-code/hooks/hooks.json")).unwrap();
-        let rules: Vec<_> = plugin["hooks"]["PreToolUse"].as_array().unwrap().iter().map(|entry| {
-            (fancy_regex::Regex::new(entry["matcher"].as_str().unwrap()).unwrap(), entry["hooks"][0]["command"].as_str().unwrap())
-        }).collect();
-        let supported = super::WITHHELD.lines().map(|line| {
-            let (name, _) = line.split_once('\t').unwrap();
-            (if name == "MCP" { "mcp__demo__lookup" } else { name }, " PreToolUse")
-        });
-        for (name, suffix) in supported.chain(["Agent", "ReadExtra", "MCP", "FutureTool"].map(|n| (n, " PreToolUse unsupported"))) {
-            let mut matches = rules.iter().filter(|(matcher, _)| matcher.is_match(name).unwrap());
-            assert!(matches.next().is_some_and(|(_, command)| command.ends_with(suffix)), "{name}");
-            assert!(matches.next().is_none(), "{name}");
+        // next.sh brings messages from the workbench and has no part in this.
+        let checks = |event: &str| -> Vec<(String, String)> {
+            let groups = plugin["hooks"][event].as_array().unwrap().iter();
+            groups.map(|e| (e["matcher"].as_str().unwrap().to_string(), e["hooks"][0]["command"].as_str().unwrap().to_string())).filter(|(_, command)| command.contains("/hook.sh ")).collect()
+        };
+        let before = checks("PreToolUse");
+        assert!(before.len() == 1 && before[0].0 == "*" && before[0].1.ends_with(" PreToolUse"), "{before:?}");
+        let after = checks("PostToolUse");
+        let fixed: Vec<&str> = super::WITHHELD.lines().map(|line| line.split_once('\t').unwrap().0).collect();
+        assert_eq!(after.len(), fixed.len() + 1);
+        let tools = fixed.iter().map(|&name| if name == "MCP" { ("mcp__demo__lookup", name) } else { (name, name) });
+        for (tool, passed_on) in tools.chain(["CronList", "ReadExtra", "FutureTool", "MCP"].map(|name| (name, "other"))) {
+            let found: Vec<_> = after.iter().filter(|(matcher, _)| fancy_regex::Regex::new(matcher).unwrap().is_match(tool).unwrap()).collect();
+            assert!(found.len() == 1 && found[0].1.ends_with(&format!(" PostToolUse {passed_on}")), "{tool}: {found:?}");
+        }
+        for line in super::WITHHELD.lines() {
+            serde_json::from_str::<Value>(line.split_once('\t').unwrap().1).unwrap();
         }
     }
 
+    /// Without a holdback command the plugin's script answers itself: no tool runs, a result with a fixed text is withheld,
+    /// and any other ends the turn.
     #[test]
-    fn plugin_and_hook_support_the_same_withheld_outputs() {
-        let plugin: Value = serde_json::from_str(include_str!("../../../plugins/claude-code/hooks/hooks.json")).unwrap();
-        // next.sh brings messages from the workbench and has no part in this.
-        let checks = |e: &&Value| e["hooks"][0]["command"].as_str().unwrap().contains("/hook.sh ");
-        let entries: Vec<&Value> = plugin["hooks"]["PostToolUse"].as_array().unwrap().iter().filter(checks).collect();
-        assert_eq!(entries.len(), super::WITHHELD.lines().count());
+    fn the_plugin_answers_when_holdback_is_gone() {
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/claude-code");
+        let said = |args: &[&str]| -> Value {
+            let mut script = std::process::Command::new("sh");
+            script.arg(plugin.join("hooks/hook.sh")).args(args).stdin(std::process::Stdio::null()).env_clear();
+            let out = script.envs([("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("HOLDBACK_HOOKS", "1")]).env("CLAUDE_PLUGIN_ROOT", &plugin).output().unwrap();
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stdout)))
+        };
+        assert!(denies(&said(&["PreToolUse"])));
         for line in super::WITHHELD.lines() {
             let (tool, template) = line.split_once('\t').unwrap();
-            serde_json::from_str::<Value>(template).unwrap();
-            let matcher = if tool == "MCP" { "^mcp__".to_string() } else { format!("^{tool}$") };
-            let entry = entries.iter().find(|e| e["matcher"] == matcher).unwrap();
-            assert!(entry["hooks"][0]["command"].as_str().unwrap().ends_with(&format!(" PostToolUse {tool}")));
+            let answer = said(&["PostToolUse", tool]);
+            assert_eq!(answer["hookSpecificOutput"]["updatedToolOutput"], serde_json::from_str::<Value>(template).unwrap(), "{tool}");
         }
+        assert_eq!(said(&["PostToolUse", "other"])["continue"], false);
+    }
+
+    /// The lines of a Monitor, and the notice about a command that ended in the background, reach the model without a hook.
+    /// So a Monitor does not run, and the notice, which names the description or else the command, holds placeholders.
+    #[test]
+    fn what_no_hook_sees_holds_no_value() {
+        let (mut vault, ph, _) = session_a();
+        assert!(denies(&answer(&mut vault, &call(Some("sess-A"), "Monitor", "ordinary")).unwrap()));
+        let command = format!("mail {ph} < notes.txt");
+        for (description, shown) in [(json!(format!("Mail {ph}")), format!("Mail {ph}")), (Value::Null, command.clone())] {
+            let mut event = json!({"hook_event_name": "PreToolUse", "session_id": "sess-A", "tool_name": "Bash", "tool_input": {"command": command, "run_in_background": true}});
+            if !description.is_null() {
+                event["tool_input"]["description"] = description;
+            }
+            let input = &answer(&mut vault, &event).unwrap()["hookSpecificOutput"]["updatedInput"];
+            assert!(input["command"].as_str().unwrap().contains(EMAIL), "{input}");
+            assert_eq!(input["description"], shown);
+        }
+    }
+
+    /// The model stops a task and goes on with an agent by its ID, so the IDs that Claude Code makes stay as they are,
+    /// also when they look like a key. What stands beside them is replaced.
+    #[test]
+    fn ids_of_tasks_and_agents_stay() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
-        for tool in ["FutureTool", "MCP", "TaskCreate"] {
-            assert!(denies(&answer(&mut vault, &call(Some("sess-A"), tool, "ordinary")).unwrap()));
+        for (tool, id, output) in [
+            ("Bash", "/backgroundTaskId", json!({"stdout": format!("Mail {EMAIL}"), "stderr": "", "interrupted": false, "backgroundTaskId": "bggkz50ka"})),
+            ("Agent", "/agentId", json!({"status": "async_launched", "agentId": "bggkz50ka", "prompt": format!("Mail {EMAIL}"), "description": "Look", "outputFile": "/tmp/a.output"})),
+            ("TaskStop", "/task_id", json!({"message": format!("Stopped: mail {EMAIL}"), "task_id": "bggkz50ka", "task_type": "local_bash"})),
+            ("Workflow", "/runId", json!({"status": "async_launched", "taskId": "w1", "runId": "wf_7c2d9a1b-3e4", "summary": format!("Mail {EMAIL}")})),
+        ] {
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": tool, "tool_response": output});
+            let out = answer(&mut vault, &event).unwrap()["hookSpecificOutput"]["updatedToolOutput"].clone();
+            assert_eq!(out.pointer(id), output.pointer(id), "{tool}: {out}");
+            assert!(out.to_string().contains("[PRIVATE_EMAIL_") && !out.to_string().contains(EMAIL), "{tool}: {out}");
+        }
+    }
+
+    /// A tool that has no fixed text runs, and what it returned is checked like any other output. When that cannot be done,
+    /// the turn ends, and the result keeps only its form, the fixed words and the IDs.
+    #[test]
+    fn a_tool_without_a_fixed_text_runs_and_an_unchecked_result_is_emptied() {
+        let (mut vault, _, _) = session_a();
+        for tool in ["CronList", "ExitPlanMode", "FutureTool"] {
+            assert_eq!(answer(&mut vault, &call(Some("sess-A"), tool, "ordinary")).unwrap(), json!({}), "{tool}");
+        }
+        let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "CronList", "tool_response":
+            {"jobs": [{"id": "fc4cccdf", "status": "waiting", "type": PERSON, "prompt": format!("Mail {EMAIL}"), "nextFireAt": 424242, "recurring": true, (EMAIL): "x"}]}});
+        let checked = answer(&mut vault, &event).unwrap();
+        assert_eq!(checked["continue"], false, "a member that holds an address cannot be replaced: {checked}");
+        let unchecked = unavailable(&event, Unanswered::NotRunning);
+        assert!(unchecked["continue"] == false && unchecked["stopReason"].as_str().unwrap().contains("CronList"), "{unchecked}");
+        let job = &unchecked["hookSpecificOutput"]["updatedToolOutput"]["jobs"][0];
+        assert_eq!((&job["id"], &job["status"], &job["nextFireAt"], &job["recurring"]), (&json!("fc4cccdf"), &json!("waiting"), &json!(0), &json!(true)));
+        for said in [checked.to_string(), unchecked.to_string()] {
+            assert!(!said.contains(EMAIL) && !said.contains(PERSON) && !said.contains("424242"), "{said}");
         }
     }
 

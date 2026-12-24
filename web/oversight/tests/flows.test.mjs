@@ -290,13 +290,16 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     async (p) => {
       await p.until("document.querySelectorAll('.others .n').length === 2", "the strip");
       await p.js("window.SLOWLY = 400");
-      const now = "[document.querySelector('.proj').textContent, document.querySelector('h1')?.innerText ?? 'nothing', document.querySelector('.others [aria-busy=true]')?.textContent.slice(0, 9)].join()";
-      const was = (await p.js(now)).replace(/,$/, "");
+      const now = "[document.querySelector('.proj').textContent, document.querySelector('h1')?.innerText ?? 'nothing'].join()";
+      const was = await p.js(now);
       await p.js(`(window.SEEN = [], (function look() { const s = ${now}; if (SEEN.at(-1) !== s) SEEN.push(s); requestAnimationFrame(look); })(), 0)`);
+      // A busy computer may draw no frame while the sign is there, so the page itself tells of it.
+      const sign = "document.querySelector('.others [aria-busy=true]')?.textContent.slice(0, 9)";
+      await p.js(`(new MutationObserver(() => (window.SIGN ??= ${sign})).observe(document.body, { subtree: true, childList: true, attributes: true }), 0)`);
       await p.enter("acme-docs");
       await sleep(300);
-      const seen = await p.js("window.SEEN");
-      deepEqual(seen, [`${was},`, `${was},acme-docs`, "acme-docs示例,最相关的排在最前面了。,"], "one step, and a sign that it is on its way");
+      deepEqual(await p.js("window.SEEN"), [was, "acme-docs示例,最相关的排在最前面了。"], "one step");
+      equal(await p.js("window.SIGN"), "acme-docs", "a sign that it is on its way");
     },
     { before: `const real = fetch; window.fetch = async (url, how) => { if (window.SLOWLY && /sessions?[?]/.test(url)) await new Promise((done) => setTimeout(done, window.SLOWLY)); return real(url, how); };` },
   );
