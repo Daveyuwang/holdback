@@ -1011,6 +1011,29 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
+    /// A part of what the user typed can be a private value by itself that the session knows from a file. The user's words stay
+    /// whole all the same, in what they typed and where a tool returns it, also when the detector finds only the parts there.
+    #[test]
+    fn what_the_user_types_is_not_taken_apart() {
+        let mut vault = new_vault();
+        let know = |vault: &mut Vault, text: &str, values: &[(&str, &str)]| {
+            let spans = values.iter().map(|(value, label)| (text.find(value).unwrap(), value.len(), label)).map(|(start, len, label)| crate::detect::Span { start, end: start + len, label: (*label).into() }).collect();
+            vault.remember(text, spans);
+        };
+        for text in ["Ask Okafor or okafor@example.org.", "Then Okafor and okafor@example.org again."] {
+            know(&mut vault, text, &[("Okafor", "private_person"), ("okafor@example.org", "private_email")]);
+            assert!(!returned(&mut vault, "sess-A", "Bash", text).contains("kafor"));
+        }
+        let words = "Mail Maya Okafor, maya.okafor@example.org, today.";
+        know(&mut vault, words, &[("Maya Okafor", "private_person"), ("maya.okafor@example.org", "private_email")]);
+        answer(&mut vault, &typed("sess-A", words)).unwrap();
+        assert_eq!(sent(&mut vault, "sess-A", words), words);
+        let listed = "1. Maya Okafor <maya.okafor@example.org>, 2. Okafor";
+        know(&mut vault, listed, &[("Maya", "private_person"), ("maya", "private_person")]);
+        let shown = returned(&mut vault, "sess-A", "Bash", listed);
+        assert!(shown.starts_with("1. Maya Okafor <maya.okafor@example.org>, 2. ["), "{shown}");
+    }
+
     /// What the agent knows from a file by its placeholder keeps it when the user types it, so that the two match. A tool that
     /// acts elsewhere gets the value, because the user named it, and placeholders for all that nobody gave it.
     #[test]

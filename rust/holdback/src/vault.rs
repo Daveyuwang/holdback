@@ -847,7 +847,7 @@ impl Vault {
             if WHOLE_PLACEHOLDER.is_match(value.trim()).unwrap_or(false)
                 || self.lists.keep.contains(value)
                 || login.as_deref() == Some(value)
-                || hook && self.sent_as_typed(value, session_key) && care(text, &sp) != Care::Guard
+                || hook && (self.sent_as_typed(value, session_key) || self.within_typed(text, sp.start, sp.end, session_key)) && care(text, &sp) != Care::Guard
                 || self.lists.kinds.contains(&sp.label)
                 || listed.iter().any(|&(s, e)| s <= sp.start && sp.end <= e)
             {
@@ -881,7 +881,7 @@ impl Vault {
                 }
                 for at in whole_matches(text, value) {
                     let end = at + value.len();
-                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) {
+                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) && !(hook && self.within_typed(text, at, end, session_key)) {
                         out.push((at, end, self.to_ph[value].clone()));
                     }
                 }
@@ -889,7 +889,7 @@ impl Vault {
         }
         if hook {
             for (start, end, ph) in self.said_again(text, session_key) {
-                if out.iter().all(|&(s, e, _)| e <= start || end <= s) {
+                if out.iter().all(|&(s, e, _)| e <= start || end <= s) && !self.within_typed(text, start, end, session_key) {
                     out.push((start, end, ph));
                 }
             }
@@ -1113,6 +1113,18 @@ impl Vault {
     /// Whether the hook session sends `value` as it is. What holds a value that the user always replaces never goes.
     fn sent_as_typed(&self, value: &str, session: &str) -> bool {
         self.typed.get(session).is_some_and(|typed| typed.values.contains(value)) && self.lists.replace.iter().all(|listed| whole_matches(value, listed).is_empty())
+    }
+
+    /// Whether `start..end` is a part of something that the user typed and the session sends as it is, such as the surname in a
+    /// full name. It stays whole, also where a part of it is a private value by itself.
+    fn within_typed(&self, text: &str, start: usize, end: usize, session: &str) -> bool {
+        let part = &text[start..end];
+        let whole = |typed: &&String| typed.len() > part.len() && typed.contains(part) && self.sent_as_typed(typed, session);
+        let holds = |typed: &String| {
+            // the places where it can stand around the part
+            typed.match_indices(part).any(|(i, _)| start.checked_sub(i).is_some_and(|from| text.as_bytes()[from..].starts_with(typed.as_bytes()) && stands_alone(text, from, from + typed.len())))
+        };
+        self.typed.get(session).is_some_and(|typed| typed.values.iter().filter(whole).any(holds))
     }
 
     fn note_known(&mut self, ph: &str, session: &str, who: &str) {
@@ -1381,13 +1393,16 @@ fn context(text: &str, start: usize, end: usize) -> String {
     format!("{}«{}»{}", &text[from..start], &text[start..end], &text[end..to]).replace(char::is_control, " ")
 }
 
-/// Where `value` occurs in `text` without being part of a longer ASCII word, so "Khan" leaves "Khanate" alone.
-fn whole_matches(text: &str, value: &str) -> Vec<usize> {
+/// Whether `start..end` is not a part of a longer ASCII word, as "user1" is of "user12".
+fn stands_alone(text: &str, start: usize, end: usize) -> bool {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    let inside_word = |i: usize| {
-        word(value.chars().next()) && word(text[..i].chars().next_back()) || word(value.chars().next_back()) && word(text[i + value.len()..].chars().next())
-    };
-    memmem::find_iter(text.as_bytes(), value.as_bytes()).filter(|&i| !inside_word(i)).collect()
+    let value = &text[start..end];
+    !(word(value.chars().next()) && word(text[..start].chars().next_back()) || word(value.chars().next_back()) && word(text[end..].chars().next()))
+}
+
+/// Where `value` occurs in `text` without being part of a longer ASCII word.
+fn whole_matches(text: &str, value: &str) -> Vec<usize> {
+    memmem::find_iter(text.as_bytes(), value.as_bytes()).filter(|&i| stands_alone(text, i, i + value.len())).collect()
 }
 
 /// Restores placeholders in text that arrives in pieces, holding back a tail that may be an unfinished placeholder.
