@@ -1,10 +1,11 @@
 //! Line-coverage mapping onto changed diff hunks (LCOV, coverage.py JSON, cargo llvm-cov JSON, Go coverprofile).
 use crate::oversight::config::OversightConfig;
 use crate::oversight::git::{RepoContext, is_logic_rel};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const DEFAULT_COVERAGE_PATHS: &[&str] = &[
@@ -228,7 +229,7 @@ pub fn lines_run(repo: &RepoContext, config: &OversightConfig, explicit: Option<
     let (mut out, mut any) = (BTreeMap::new(), false);
     for path in reports(repo, config, explicit) {
         let Some(written) = changed(&path) else { continue };
-        let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+        let mut read = READ.lock();
         let known = read.get(&path).filter(|(at, _)| *at == written).map(|(_, l)| l.clone());
         let lines = known.unwrap_or_else(|| {
             let mut lines = Lines::new();

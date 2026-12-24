@@ -8,10 +8,11 @@ use crate::oversight::mail::{Mailbox, now_ms};
 use crate::oversight::open::{self, Text};
 use crate::oversight::picture::{Doing, SILENT, at_work};
 use crate::oversight::trace::{Recent, SessionInfo, SessionTrace};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Sessions that went on within this many seconds count.
@@ -98,7 +99,7 @@ impl Desk {
     fn projects(&self, dir: Option<&str>) -> Vec<(PathBuf, Vec<Late>)> {
         let mut found = vec![(self.main(&self.repo(dir)), Vec::new())];
         let (now, known) = (now_ms() / 1000, self.notes.look(&self.home));
-        let mut other = self.around.other.lock().expect("lock");
+        let mut other = self.around.other.lock();
         if other.0.is_none_or(|at| at.elapsed() > OTHER) {
             *other = (Some(Instant::now()), HashSet::new());
         }
@@ -141,7 +142,7 @@ impl Desk {
         let mut stale = false;
         let now = now_ms() / 1000;
         let projects = self.projects(dir);
-        let known = self.around.known.lock().expect("lock");
+        let known = self.around.known.lock();
         let (mut rows, mut calls) = (Vec::new(), Vec::new());
         for (i, (main, sessions)) in projects.iter().enumerate() {
             let name = main.file_name().map(|n| n.to_string_lossy().to_string());
@@ -184,12 +185,12 @@ impl Desk {
     /// Judges the sessions that stopped since the last time, on one thread, so that the page and the agents come first.
     pub fn catch_up(&self, dir: Option<&str>) {
         static CALM: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-        let Ok(_busy) = self.around.busy.try_lock() else { return };
+        let Some(_busy) = self.around.busy.try_lock() else { return };
         let Some(calm) = CALM.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).build().ok()) else { return };
         calm.install(|| {
             for (main, sessions) in self.projects(dir) {
                 let still: Vec<&Late> = sessions.iter().filter(|l| !l.doing.running()).collect();
-                let known = |l: &&Late| self.around.known.lock().expect("lock").get(&l.s.path).is_some_and(|b| b.on.0 == l.s.stamp && b.on.1 == l.head);
+                let known = |l: &&Late| self.around.known.lock().get(&l.s.path).is_some_and(|b| b.on.0 == l.s.stamp && b.on.1 == l.head);
                 if !still.iter().all(known) {
                     self.judge_still(&main, &still);
                 }
@@ -209,7 +210,7 @@ impl Desk {
         });
         let (all, kept) = (self.read_all(list.collect()), self.saved());
         let (now, _) = self.judge_all(main, &all, &kept);
-        let mut known = self.around.known.lock().expect("lock");
+        let mut known = self.around.known.lock();
         for l in still {
             // One that cannot be read says nothing, and is not read again until it changes.
             let mut brief = Brief { on: (l.s.stamp, l.head.clone()), open: 0, first: None, wants: None, done: None };

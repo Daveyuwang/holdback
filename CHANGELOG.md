@@ -15,6 +15,12 @@ One page now follows the agents in all your projects, and tells you when one of 
   says so in any case. [What to expect](docs/en/several-agents.md)
 - **At work or not, as Claude Code says it.** holdback reads the status that Claude Code keeps for its open sessions, so
   one that you closed or interrupted no longer counts as at work.
+- **Fix: a wide space no longer stops the proxy.** A name right after a full-width or no-break space, as at the start of a
+  Chinese paragraph, made holdback fail. From then on it refused every request until it was restarted. This was so in
+  every release since 1.0.0.
+- **A bug stays where it is.** Should holdback run into one of its own, that one request is not sent or that one session
+  is marked as unreadable, and all others go on. The log names the place in the source and none of your text. The tests now
+  send 20,000 texts and 300 sessions with unusual characters through holdback.
 - **Quick, and still light.** Another project opens in 0.03 seconds, and a question of an agent there reaches the page
   in 0.1 seconds. An idle minute still takes about a quarter of a second of processor time.
   [Table and conditions](docs/benchmarks.md#session-review)

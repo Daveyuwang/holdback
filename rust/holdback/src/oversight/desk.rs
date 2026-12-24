@@ -9,11 +9,12 @@ use crate::oversight::open::{self, Later, request};
 use crate::oversight::picture::{Doing, Shown, View, at_work};
 use crate::oversight::trace::{self, Finder, Reading, SessionInfo, SessionTrace, stamp_of};
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A message that woke an agent shows up in its record within this many seconds, or it was lost.
@@ -41,8 +42,14 @@ struct Known {
     reading: Option<Reading>,
 }
 
+/// What `f` makes, or nothing when a bug stops it, so that one session does not take the others with it.
+fn unless_stopped<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+}
+
 /// A session as it was judged, on which files, and a hash of all that the judgement rests on.
 struct Seen {
+    trace: Arc<SessionTrace>,
     files: Arc<Vec<PathBuf>>,
     key: u64,
     view: Arc<View>,
@@ -72,11 +79,11 @@ struct Look {
 
 impl Look {
     fn stamp(&self, path: &Path) -> Option<Stamp> {
-        *self.stamps.lock().expect("lock").entry(path.to_path_buf()).or_insert_with(|| stamp(path))
+        *self.stamps.lock().entry(path.to_path_buf()).or_insert_with(|| stamp(path))
     }
 
     fn head(&self, repo: &RepoContext) -> Option<String> {
-        self.heads.lock().expect("lock").entry(repo.root.clone()).or_insert_with(|| repo.head()).clone()
+        self.heads.lock().entry(repo.root.clone()).or_insert_with(|| repo.head()).clone()
     }
 }
 
@@ -191,23 +198,26 @@ impl Desk {
     /// Reads a session, or what is new in it. Hands out what was read before when nothing changed since.
     pub(super) fn parse(&self, path: &Path, cfg: &OversightConfig) -> Result<Arc<SessionTrace>> {
         let key = (path.to_path_buf(), hash(format!("{:?}{:?}", cfg.custom_runners, cfg.tracks)));
-        let slot = self.read.lock().expect("lock").entry(key).or_default().clone();
-        let mut known = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = self.read.lock().entry(key).or_default().clone();
+        let mut known = slot.lock();
         let now = stamp_of(path);
         if let Some(t) = known.trace.as_ref().filter(|_| known.stamp == now) {
             return Ok(t.clone());
         }
         let mut reading = known.reading.take();
-        if !matches!(reading.as_mut().map(|r| r.go_on(cfg)), Some(Ok(true))) {
-            reading = Reading::of(path, cfg)?;
-        }
-        let trace = Arc::new(match reading {
-            Some(r) if (now.1 / 1_000_000_000) as u64 + GOES_ON > now_ms() / 1000 => known.reading.insert(r).trace(cfg),
-            Some(r) => r.done(cfg),
-            None => trace::parse_session_with_config(path, cfg)?,
-        });
+        let read = || -> Result<SessionTrace> {
+            if !matches!(reading.as_mut().map(|r| r.go_on(cfg)), Some(Ok(true))) {
+                reading = Reading::of(path, cfg)?;
+            }
+            Ok(match reading {
+                Some(r) if (now.1 / 1_000_000_000) as u64 + GOES_ON > now_ms() / 1000 => known.reading.insert(r).trace(cfg),
+                Some(r) => r.done(cfg),
+                None => trace::parse_session_with_config(path, cfg)?,
+            })
+        };
+        let trace = Arc::new(unless_stopped(read).unwrap_or_else(|| Ok(SessionTrace::stopped(path, String::new(), None)))?);
         if !trace.cwd.is_empty() {
-            self.folders.lock().expect("lock").insert(path.to_path_buf(), trace.cwd.clone());
+            self.folders.lock().insert(path.to_path_buf(), trace.cwd.clone());
         }
         (known.stamp, known.trace) = (now, Some(trace.clone()));
         Ok(trace)
@@ -215,13 +225,13 @@ impl Desk {
 
     /// Forgets the records at `paths`, which nobody has on a page.
     pub(super) fn forget(&self, paths: &[PathBuf]) {
-        self.read.lock().expect("lock").retain(|(p, _), _| !paths.contains(p));
-        self.seen.lock().expect("lock").retain(|p, _| !paths.contains(p));
+        self.read.lock().retain(|(p, _), _| !paths.contains(p));
+        self.seen.lock().retain(|p, _| !paths.contains(p));
     }
 
     /// Whether the record at `path` was read and is in memory.
     pub(super) fn holds(&self, path: &Path) -> bool {
-        self.read.lock().expect("lock").keys().any(|(p, _)| p == path)
+        self.read.lock().keys().any(|(p, _)| p == path)
     }
 
     /// The repository at `dir`, or the one that this desk started in.
@@ -255,7 +265,7 @@ impl Desk {
         if self.explicit {
             return Ok(self.repo(None));
         }
-        let known = self.folders.lock().expect("lock").get(path).cloned();
+        let known = self.folders.lock().get(path).cloned();
         let cwd = known.map_or_else(|| self.parse(path, &OversightConfig::default()).map(|t| t.cwd.clone()), Ok)?;
         Ok(self.place(&cwd))
     }
@@ -338,10 +348,12 @@ impl Desk {
         };
         // It was taken, and nothing in the record followed.
         let lost = sent.last().is_some_and(|s| s.woke && s.taken.is_some_and(|t| now > t + ARRIVES && trace.marks.ended.unwrap_or(0) < t));
-        let last = self.seen.lock().expect("lock").get(&s.path).filter(|l| Arc::ptr_eq(&l.view.trace, trace)).map(|l| (l.files.clone(), l.key, l.view.clone()));
+        let last = self.seen.lock().get(&s.path).filter(|l| Arc::ptr_eq(&l.trace, trace)).map(|l| (l.files.clone(), l.key, l.view.clone()));
+        let of = |trace| Arc::new(View::new(trace, repo, cfg, self.report.as_deref(), &later, sent.clone(), doing, now));
+        let draw = || unless_stopped(|| of(trace.clone())).unwrap_or_else(|| of(Arc::new(SessionTrace::stopped(&s.path, trace.cwd.clone(), trace.marks.ended))));
         let mut fresh = None;
         let files = last.as_ref().map(|(files, ..)| files.clone()).unwrap_or_else(|| {
-            let view = fresh.insert(Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent.clone(), doing, now)));
+            let view = fresh.insert(draw());
             Arc::new(view.log.files.iter().map(|r| repo.root.join(r)).collect())
         });
         let reports = super::coverage::reports(repo, cfg, self.report.as_deref());
@@ -352,8 +364,8 @@ impl Desk {
         if let Some((_, _, view)) = last.filter(|l| l.1 == key) {
             return Now { view, reach, lost, waiting, mark };
         }
-        let view = fresh.unwrap_or_else(|| Arc::new(View::new(trace.clone(), repo, cfg, self.report.as_deref(), &later, sent, doing, now)));
-        self.seen.lock().expect("lock").insert(s.path.clone(), Seen { files, key, view: view.clone() });
+        let view = fresh.unwrap_or_else(draw);
+        self.seen.lock().insert(s.path.clone(), Seen { trace: trace.clone(), files, key, view: view.clone() });
         Now { view, reach, lost, waiting, mark }
     }
 
@@ -438,6 +450,7 @@ impl Desk {
         let beside: Vec<&Read> = all.iter().filter(|(_, r, _)| r.root == repo.root).collect();
         let read = (s, repo.clone(), trace);
         let now = self.judge(&read, &cfg, &beside, &repo.commits(), &self.saved(), &self.look_around());
+        now.view.trace.check()?;
         Ok((read.0, now, repo))
     }
 
@@ -627,13 +640,13 @@ impl Desk {
             bail!("nobody asked about this command");
         }
         let before = OversightConfig::remember(&repo.root, command, test)?;
-        *self.before.lock().expect("lock") = Some((repo.root.clone(), before));
+        *self.before.lock() = Some((repo.root.clone(), before));
         Ok(())
     }
 
     /// Puts the repository's configuration back as it was before the last answer.
     pub fn unanswer(&self) -> Result<()> {
-        let (root, before) = self.before.lock().expect("lock").take().context("nothing to undo")?;
+        let (root, before) = self.before.lock().take().context("nothing to undo")?;
         OversightConfig::restore(&root, before.as_deref())
     }
 
@@ -824,6 +837,26 @@ pub(crate) mod tests {
 
     const OPEN: &str = "e src/a.rs; + cargo test; e src/a.rs; s All tests pass.";
     const CLEAN: &str = "e src/a.rs; + cargo test; s All tests pass.";
+
+    /// A bug that stops holdback at one session leaves the others as they are. The session itself says so, and nothing of
+    /// what it holds.
+    #[test]
+    fn a_bug_stops_at_one_session_alone() {
+        let c = Computer::new("desk-bug");
+        let fine = c.session("fine", 9000, OPEN);
+        let bad = [c.session("read", 500, "e src/a.rs; s a bug in the reader"), c.session("drawn", 700, "e src/a.rs; s a bug in the picture")];
+        let desk = c.desk();
+        for _ in 0..2 {
+            let list = desk.sessions(None);
+            let open: Vec<(&str, &Value)> = list["sessions"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), &s["open"])).collect();
+            assert_eq!(open, [(bad[0].as_str(), &json!(0)), (bad[1].as_str(), &json!(0)), (fine.as_str(), &json!(1))]);
+            for id in &bad {
+                let told = desk.session(id, None, None).unwrap_err().to_string();
+                assert!(told.contains("a bug in holdback") && !told.contains("a bug in the"), "{told}");
+            }
+            assert_eq!(desk.session(&fine, None, None).unwrap()["open"].as_array().unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn the_list_says_what_each_session_left_open() {

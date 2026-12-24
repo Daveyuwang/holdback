@@ -7,6 +7,7 @@ use crate::native::sgemm;
 use crate::pieces::Tokenizer;
 use anyhow::{Context, Result, anyhow, bail};
 use memmap2::{Mmap, MmapMut};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -15,7 +16,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 /// Tokens per window, without the start and end token; the windows the model was trained on.
 const BODY: usize = 254;
@@ -73,13 +74,13 @@ impl Student {
     /// Test-only: forget every labelled window, so the next call classifies all of its windows.
     #[cfg(test)]
     pub fn forget_windows(&mut self) -> usize {
-        std::mem::take(&mut *self.labelled.lock().unwrap()).len()
+        std::mem::take(&mut *self.labelled.lock()).len()
     }
 
     /// Test-only: how many windows the cache holds.
     #[cfg(test)]
     pub fn remembered_windows(&self) -> usize {
-        self.labelled.lock().unwrap().len()
+        self.labelled.lock().len()
     }
 
     /// Private-value spans of each text, with byte offsets into it, non-overlapping and sorted.
@@ -92,7 +93,7 @@ impl Student {
         let read = texts.iter().map(read).collect::<Result<Vec<_>>>()?;
         // a window that repeats is classified once
         let (mut keys, mut labels, mut new, mut unlabelled, mut seen) = (vec![], Labelled::new(), vec![], vec![], HashSet::new());
-        let labelled = self.labelled.lock().unwrap();
+        let labelled = self.labelled.lock();
         for (text, (ids, offsets)) in texts.iter().zip(&read) {
             let windows = cuts(text, offsets).into_iter().map(|(a, b)| {
                 let window = &ids[a..b];
@@ -113,7 +114,7 @@ impl Student {
         drop(labelled);
         let best = |logits: &[f32]| logits.chunks(self.model.classes).map(|r| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8).collect();
         let fresh: Labelled = new.into_iter().zip(self.model.each(&unlabelled, (self.cls, self.sep), best)?).collect();
-        let mut labelled = self.labelled.lock().unwrap();
+        let mut labelled = self.labelled.lock();
         if labelled.len() + fresh.len() > self.remembered {
             *labelled = HashMap::new();
         }

@@ -6,6 +6,8 @@ mod detect;
 mod hooks;
 mod models;
 mod native;
+#[cfg(test)]
+mod odd;
 mod oversight;
 mod pieces;
 mod precision;
@@ -674,6 +676,11 @@ fn parse_init_options(args: &[String], preset_harness: Option<&str>) -> Result<s
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // What a bug stops at can hold the text at hand, and that must not reach a log.
+    std::panic::set_hook(Box::new(|bug| {
+        let at = bug.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        eprintln!("holdback {} has a bug at {at}. Please report it at https://github.com/Daveyuwang/holdback/issues", setup::VERSION);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     // After `run` and the name of an agent, the question is for that agent.
     if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {

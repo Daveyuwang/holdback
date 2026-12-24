@@ -868,6 +868,7 @@ dependencies = [
  "matrixmultiply",
  "memchr",
  "memmap2",
+ "parking_lot",
  "rayon",
  "reqwest",
  "serde",

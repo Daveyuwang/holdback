@@ -6,12 +6,13 @@ use crate::oversight::desk::Desk;
 use crate::oversight::mail::{self, Mailbox, now_ms};
 use crate::oversight::scribe::{Scribe, iso};
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the pretend agent takes for a step.
@@ -106,7 +107,7 @@ impl Place {
     }
 
     fn git(&self, at: u64, args: &[&str]) -> Result<()> {
-        let _turn = self.git.lock().expect("lock");
+        let _turn = self.git.lock();
         let mut git = Command::new("git");
         // Nothing of the user's own settings, such as signed commits or hooks, belongs in here.
         git.args(["-c", "user.name=Demo", "-c", "user.email=demo@example.invalid"]).args(args).current_dir(&self.repo);
@@ -134,7 +135,7 @@ impl Place {
 
     /// Writes the coverage report anew, as a test run does.
     fn measure(&self) -> Result<()> {
-        let tested = self.tested.lock().expect("lock");
+        let tested = self.tested.lock();
         let mut report = String::new();
         for (rel, gap) in UNTESTED {
             report += &format!("SF:{rel}\n");
@@ -239,7 +240,7 @@ impl Agent {
     /// Changes a file of `PLAIN` a little.
     fn touch(&mut self, rel: &str) -> Result<()> {
         let k = {
-            let mut touched = self.place.touched.lock().expect("lock");
+            let mut touched = self.place.touched.lock();
             let k = touched.entry(rel.to_string()).or_default();
             *k += 1;
             *k - 1
@@ -303,7 +304,7 @@ impl Agent {
         let mut covered = text.to_string();
         for (i, (name, _)) in COVERED.iter().enumerate().filter(|(_, (name, _))| text.contains(&format!("<{name}>"))) {
             covered = covered.replace(&format!("<{name}>"), &stand_in(i));
-            self.place.covered.lock().expect("lock").push((i, self.w.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+            self.place.covered.lock().push((i, self.w.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
         }
         let file = self.place.repo.join(rel);
         let id = self.w().call("Read", json!({"file_path": file}));
@@ -468,7 +469,7 @@ impl Example {
         let first = discount.id();
         let seen = json!({"sessions": {queue.id(): {"seen": now - 254 * 60, "at": now}}});
         crate::vault::write_private(&place.state.join("workbench.json"), seen.to_string().as_bytes())?;
-        let covered = place.covered.lock().expect("lock").clone();
+        let covered = place.covered.lock().clone();
         let sessions = |i: usize| covered.iter().filter(|(k, _)| *k == i).map(|(_, s)| s.clone()).collect::<Vec<_>>();
         let values: serde_json::Map<String, Value> = COVERED.iter().enumerate().map(|(i, (_, v))| (stand_in(i), json!(v))).collect();
         let meta: serde_json::Map<String, Value> = (0..COVERED.len()).map(|i| (stand_in(i), json!({"sessions": sessions(i)}))).collect();
@@ -576,7 +577,7 @@ fn discount(place: &Arc<Place>, now: u64) -> Result<Agent> {
     let mut a = Agent::new(place, 1, now - 41 * 60, |a, text, items, did| {
         if names(items, "discount.rs") {
             a.edit("tests/billing_test.rs", "#[test]\nfn enterprise_discount", "#[test]\nfn enterprise_over_500() {\n    assert_eq!(compute_discount(60_000, Tier::Enterprise), 15_000);\n}\n\n#[test]\nfn enterprise_discount")?;
-            a.place.tested.lock().expect("lock").push(UNTESTED[0].0);
+            a.place.tested.lock().push(UNTESTED[0].0);
             did.push(("line 10 has a test now", "第 10 行补了测试"));
         }
         if names(items, "ci.yml") {
@@ -639,7 +640,7 @@ fn split(place: &Arc<Place>, now: u64) -> Result<Agent> {
     let mut a = Agent::new(place, 2, now - 262 * 60, |a, text, items, did| {
         if names(items, "retry.rs") {
             a.touch("service/tests/store_test.rs")?;
-            a.place.tested.lock().expect("lock").push(UNTESTED[1].0);
+            a.place.tested.lock().push(UNTESTED[1].0);
             did.push(("giving up has a test now", "放弃重试那一行补了测试"));
         }
         if names(items, "Cargo.toml") {

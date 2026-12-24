@@ -282,6 +282,11 @@ fn is_name(value: &str) -> bool {
     JOINED_WORDS.is_match(value).unwrap_or(false) && parts.iter().any(word) && !parts.iter().any(random)
 }
 
+/// Where the characters right before `start` begin that hold none of `ends`.
+fn since_last(text: &str, start: usize, ends: impl Fn(char) -> bool) -> usize {
+    text[..start].char_indices().rev().find(|&(_, c)| ends(c)).map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 /// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends,
 /// and the byte offset where that run starts. Other characters at the span's own ends are not part of it: the run
 /// around `=db.example.test` is the host, not `DB_HOST=db.example.test`.
@@ -308,7 +313,7 @@ fn key_before(text: &str, at: usize) -> &str {
 
 /// The whitespace-delimited token around a span, trimmed of outer punctuation, when it names a file (including CJK names).
 fn in_file_name(text: &str, start: usize, end: usize) -> bool {
-    let from = text[..start].rfind(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | ',' | ';')).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let from = since_last(text, start, |c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | ',' | ';'));
     let to = text[end..].find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '`' | ',' | ';')).map_or(text.len(), |i| end + i);
     let tok = text[from..to].trim_matches(['(', ')', '[', ']', '<', '>', '{', '}']);
     !tok.contains('@') && FILE_NAME.is_match(tok).unwrap_or(false)
@@ -331,7 +336,7 @@ fn option_name(text: &str, start: usize, end: usize) -> Option<&str> {
     if text[start..end].contains(char::is_whitespace) {
         return None;
     }
-    let from = text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let from = since_last(text, start, char::is_whitespace);
     let to = text[end..].find(char::is_whitespace).map_or(text.len(), |i| end + i);
     let token = text[from..to].trim_start_matches(['[', '(', '"', '\'', '`']);
     let name = &token[..token.find('=').unwrap_or(token.len())];
@@ -886,7 +891,7 @@ fn whole_number(text: &str, sp: &Span, ibans: &[Range]) -> Option<Span> {
 /// `120-145`), not a phone number, postcode or 5-digit tax number (`30132-61564`).
 fn line_range(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) -> bool {
     let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
-    let from = text[..start].rfind(sep).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let from = since_last(text, start, sep);
     let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     if spans.iter().any(|o| !std::ptr::eq(o, own) && o.start <= end + 1 && start <= o.end + 1)
@@ -943,7 +948,7 @@ fn counted(text: &str, start: usize, end: usize) -> bool {
 fn standalone_number(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) -> bool {
     let value = &text[start..end];
     let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
-    let from = text[..start].rfind(sep).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let from = since_last(text, start, sep);
     let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     (1..=6).contains(&value.len())
@@ -957,7 +962,7 @@ fn standalone_number(text: &str, start: usize, end: usize, spans: &[Span], own: 
 /// Whether `start..end` lies inside a decimal float (`0.9999999999`, `1234.5678901234`) not named as private,
 /// with at least `min_frac` fractional digits after the dot.
 fn decimal_float(text: &str, start: usize, end: usize, min_frac: usize) -> bool {
-    let from = text[..start].rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+    let from = since_last(text, start, |c| !(c.is_ascii_digit() || c == '.'));
     let to = text[end..].find(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(text.len(), |i| end + i);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     let token = &text[from..to];
@@ -1017,6 +1022,8 @@ pub struct TextRules {
 
 impl TextRules {
     pub fn of(text: &str) -> Self {
+        #[cfg(test)]
+        crate::odd::trap("the rules", text);
         let mut holes = source_names(text);
         let rules = rule_spans(text, &mut holes);
         let holes = protected(text, &rules, holes);

@@ -8,6 +8,7 @@ use crate::oversight::outcome::{self, End, Output, looks_like_test_pass_output, 
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
 use memchr::memmem;
+use parking_lot::Mutex;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +16,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
@@ -167,6 +168,24 @@ pub struct SessionTrace {
     pub marks: Marks,
 }
 
+impl SessionTrace {
+    /// The session when a bug in holdback stopped at it: nothing that it holds can be told.
+    pub fn stopped(path: &Path, cwd: String, ended: Option<u64>) -> Self {
+        let mut trace = Self { path: path.to_path_buf(), harness: harness_of(path), cwd, ..Self::default() };
+        trace.marks.ended = ended;
+        trace.evidence.flag(STOPPED, STOPPED_AT.into());
+        trace
+    }
+
+    /// The error of a session at which a bug stopped.
+    pub fn check(&self) -> Result<()> {
+        if self.evidence.issues.iter().any(|i| i.code == STOPPED) { Err(UnreadableSession::error(STOPPED, STOPPED_AT.into())) } else { Ok(()) }
+    }
+}
+
+const STOPPED: &str = "stopped";
+const STOPPED_AT: &str = "a bug in holdback stopped at this session, and the output of `holdback` says where";
+
 /// The records of a session holdback could not read, or could not read unambiguously.
 #[derive(Debug, Clone, Default)]
 pub struct Evidence {
@@ -230,6 +249,7 @@ impl UnreadableSession {
             "missing_database" => "Pass --session DB#SESSION_ID with an existing OpenCode database, or pick a session that `holdback watch` lists.",
             "session_not_found" => "Pick a session that `holdback watch` lists, or check the session id after `#`.",
             "missing_transcript" => "Pass --session with an existing transcript, or pick a session that `holdback watch` lists.",
+            STOPPED => "Run the project's checks and read `git diff` yourself.",
             _ => "Check that sqlite3 is installed and the database opens, then run `holdback audit` again. Until then, run the project's checks and read `git diff` yourself.",
         }
     }
@@ -608,6 +628,8 @@ impl Reading {
             "codex" => SoFar::Codex(Box::default()),
             _ => return Ok(None),
         };
+        #[cfg(test)]
+        crate::odd::trap("the reader", &std::fs::read_to_string(path).unwrap_or_default());
         let mut new = Self { own: Record::new(path.to_path_buf(), so_far), helpers: Vec::new() };
         new.go_on(cfg)?;
         Ok(Some(new))
@@ -726,7 +748,7 @@ impl Helper {
         let new: Vec<(u64, Mutex<&mut Self>)> = helpers.iter_mut().map(|h| (ahead(h), Mutex::new(h))).filter(|(n, _)| *n > 0).collect();
         let next = AtomicUsize::new(0);
         let read = || while let Some((_, h)) = new.get(next.fetch_add(1, Ordering::Relaxed)) {
-            h.lock().expect("lock").go_on(cfg);
+            h.lock().go_on(cfg);
         };
         if new.iter().map(|(n, _)| n).sum::<u64>() < 16 * BATCH {
             read();
@@ -2962,14 +2984,14 @@ const START: u64 = 1024 * 1024;
 /// What `look` finds for `path`. It looks again only when it found nothing and the record's start has grown since.
 fn once<T: Clone>(known: &Heads<T>, path: &Path, look: impl FnOnce() -> Option<T>) -> Option<T> {
     let start = || path.metadata().map_or(0, |m| m.len().min(START));
-    if let Some((then, found)) = known.lock().expect("lock").get(path)
+    if let Some((then, found)) = known.lock().get(path)
         && (found.is_some() || *then == start())
     {
         return found.clone();
     }
     let now = start();
     let found = look();
-    known.lock().expect("lock").insert(path.to_path_buf(), (now, found.clone()));
+    known.lock().insert(path.to_path_buf(), (now, found.clone()));
     found
 }
 
@@ -2991,7 +3013,7 @@ impl Finder {
              FROM session_v2 {filter} ORDER BY time_updated DESC LIMIT 15;"
         );
         let now = stamp_of(Path::new("opencode://"));
-        let mut known = self.opencode.lock().expect("lock");
+        let mut known = self.opencode.lock();
         if known.get(filter).is_none_or(|(then, _)| *then != now) {
             match sqlite_json(&db, &sql) {
                 Ok(rows) => known.insert(filter.to_string(), (now, rows)),
@@ -3061,12 +3083,12 @@ impl Finder {
 
     /// Looks for new records the next time.
     pub fn look_again(&self) {
-        *self.walk.lock().expect("lock") = None;
+        *self.walk.lock() = None;
     }
 
     /// The sessions of all `wanted` folders whose records changed after the second `since`.
     pub fn recent(&self, home: &Path, since: u64, wanted: impl Fn(&str) -> bool) -> Vec<Recent> {
-        let mut walk = self.walk.lock().expect("lock");
+        let mut walk = self.walk.lock();
         if walk.as_ref().is_none_or(|w| w.at.elapsed() > w.took * WALKS) {
             let t = Instant::now();
             let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(home.join(".claude").join("projects")).into_iter().flatten().flatten().flat_map(|dir| records_in(&dir.path())).collect();
@@ -3091,7 +3113,7 @@ impl Finder {
         if s.harness != "opencode" {
             return self.title(&s.path);
         }
-        let known = self.opencode.lock().expect("lock");
+        let known = self.opencode.lock();
         let id = s.path.to_string_lossy();
         let mut rows = known.values().flat_map(|(_, rows)| rows);
         let title = rows.find(|r| r["id"].as_str().is_some_and(|i| id.ends_with(i))).and_then(|r| r["title"].as_str());

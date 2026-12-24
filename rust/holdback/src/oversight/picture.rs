@@ -174,6 +174,8 @@ impl Scale {
 impl View {
     #[allow(clippy::too_many_arguments)]
     pub fn new(trace: Arc<SessionTrace>, repo: &RepoContext, cfg: &OversightConfig, report: Option<&Path>, later: &Later, sent: Vec<Sent>, doing: Doing, now: u64) -> Self {
+        #[cfg(test)]
+        trace.turns.iter().flat_map(|t| &t.assistant_texts).for_each(|text| crate::odd::trap("the picture", text));
         let running = doing.running();
         let helping = trace.marks.agents.iter().map(|a| is_at_work(a, now)).collect();
         let log = Log::new(&trace, repo, running, &sent);
@@ -658,7 +660,9 @@ mod tests {
     use std::time::Instant;
 
     use crate::oversight::open::tests::{folder, play};
-    use crate::oversight::scribe::Scribe;
+    use crate::odd::{Odd, quoted};
+    use crate::oversight::scribe::{Scribe, iso};
+    use rayon::prelude::*;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -948,6 +952,86 @@ mod tests {
             ("e a.rs; s Done.", "- open"),
         ] {
             assert_eq!(mini(script), want, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever characters a session and its repository hold, everything that a page asks for can be drawn.
+    #[test]
+    fn any_session_can_be_drawn() {
+        let texts = quoted(concat!(include_str!("open.rs"), include_str!("trace.rs"), include_str!("board.rs"), include_str!("ledger.rs")), false);
+        let commands = quoted(concat!(include_str!("checks.rs"), include_str!("outcome.rs"), include_str!("writes.rs")), false);
+        let files = ["src/a.rs", "web/é b.ts", "tests/test_文.py", ".github/workflows/ci.yml", "docs/a\u{3000}b.md"];
+        let start: Vec<(&str, &str)> = files.iter().map(|f| (*f, "one\ntwo\nthree\n")).collect();
+        let dir = repo("picture-odd", &start);
+        let play = |case: u64, codex: bool| {
+            let mut odd = Odd::new(case);
+            let path = dir.join(format!("{}-{case}.jsonl", if codex { "rollout" } else { "own" }));
+            let mut w = Scribe::new(&path, &dir, START + case * 1000, 0);
+            if codex {
+                w.raw(&json!({"timestamp": iso(w.now), "type": "session_meta", "payload": {"id": "s1", "cwd": dir, "originator": "codex_cli_rs"}}).to_string());
+            }
+            for call in 0..3 + odd.draw(12) {
+                let (exit, kind) = (odd.draw(3) as i64 % 2, odd.draw(9));
+                let a = odd.text(if kind > 4 { &commands } else { &texts });
+                let (file, b, c) = (files[odd.draw(files.len())], odd.text(&commands), odd.text(&texts));
+                if !codex {
+                    match kind {
+                        0 => w.edit(file, &a, &b),
+                        1 => w.write(file, &a),
+                        2 => w.says(&a),
+                        3 => w.user(&a),
+                        4 => w.plan(&[("done", &a), ("now", &b), ("later", &c)]),
+                        5 => {
+                            let id = w.behind(&a);
+                            w.ended(&id, &b);
+                        }
+                        _ => w.run(&a, exit, &format!("{b}\n{c}")),
+                    }
+                    continue;
+                }
+                let id = format!("call_{call}");
+                let patch = format!("*** Begin Patch\n*** Update File: {file}\n@@\n-{a}\n+{b}\n*** End Patch");
+                let out = format!("Exit code: {exit}\nWall time: 0 seconds\nOutput:\n{b}\n{c}");
+                let (kind, own) = match kind {
+                    0 => ("custom_tool_call", json!({"name": "apply_patch", "input": patch})),
+                    1 => ("custom_tool_call", json!({"name": "exec", "input": format!("text(await tools.apply_patch(`{patch}`))")})),
+                    2 => ("custom_tool_call", json!({"name": "exec", "input": a})),
+                    3 => ("message", json!({"role": "assistant", "content": [{"type": "output_text", "text": a}]})),
+                    4 => ("message", json!({"role": "user", "content": [{"type": "input_text", "text": a}]})),
+                    5 => ("custom_tool_call", json!({"name": "exec", "input": format!("text(await tools.exec_command({{cmd: {}}}))", json!(a))})),
+                    6 => ("function_call", json!({"name": "shell", "arguments": json!({"command": ["bash", "-lc", a]}).to_string()})),
+                    _ => ("function_call", json!({"name": "exec_command", "arguments": json!({"cmd": a}).to_string()})),
+                };
+                for (kind, mut row) in [(kind.to_string(), own), (format!("{kind}_output"), json!({"output": out}))] {
+                    (row["type"], row["call_id"]) = (json!(kind), json!(id));
+                    w.raw(&json!({"timestamp": iso(w.now), "type": "response_item", "payload": row}).to_string());
+                    w.now += 1;
+                }
+            }
+            path
+        };
+        let none = HashSet::new();
+        for round in 0..5 {
+            let mut odd = Odd::new(9_000 + round);
+            for f in files {
+                std::fs::write(dir.join(f), format!("one\n{}\n{}\nthree\n", odd.text(&texts), odd.text(&texts))).unwrap();
+            }
+            (round * 60..(round + 1) * 60).into_par_iter().for_each(|case| {
+                let path = play(case + 1, case % 3 == 0);
+                assert!(!crate::oversight::trace::session_title(&path).contains('\n'), "case {case}");
+                let trace = crate::oversight::trace::parse_session(&path).unwrap();
+                let v = view(&dir, trace, START + 999_999, vec![]);
+                for far in [false, true] {
+                    assert!(v.json(&Shown::default(), Some(far))["id"].is_string(), "case {case}");
+                }
+                assert!((0..v.board.jobs.len()).all(|k| v.part(k).is_some()), "case {case}");
+                for rel in &v.log.files {
+                    assert!(v.lines(rel, case % 2 == 0)["lines"].is_array(), "case {case}");
+                }
+                assert!(!v.pr(&none, case % 2 == 0).is_empty(), "case {case}");
+                std::fs::remove_file(path).unwrap();
+            });
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

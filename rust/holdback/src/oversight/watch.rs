@@ -12,10 +12,11 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -46,13 +47,13 @@ struct Bench {
 impl Bench {
     /// Runs `f` at the desk that `name`, a repository or a session, belongs to.
     fn at<T>(&self, name: &str, f: impl FnOnce(&Desk) -> T) -> T {
-        let example = self.examples.lock().expect("lock").iter().find(|e| e.holds(name)).cloned();
+        let example = self.examples.lock().iter().find(|e| e.holds(name)).cloned();
         f(example.as_ref().map_or(&self.desk, |e| &e.desk))
     }
 
     /// The made-up project, which is made when someone asks for it first.
     fn example(&self, zh: bool) -> Result<Value> {
-        let mut made = self.examples.lock().expect("lock");
+        let mut made = self.examples.lock();
         if let Some(e) = made.iter().find(|e| e.zh == zh) {
             return Ok(e.show());
         }

@@ -17,11 +17,12 @@ use axum::{
     serve::ListenerExt,
 };
 use futures_util::StreamExt;
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Instant;
 
 const DEFAULT_UPSTREAMS: &[(&str, &str)] = &[
@@ -296,25 +297,25 @@ async fn status(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
         return refuse_secret(&st, &Method::GET, "/_holdback/status");
     }
     let (distinct, active, retired, through, lists_error) = {
-        let mut v = st.vault.lock().unwrap();
+        let mut v = st.vault.lock();
         let error = v.refresh().err().map(|e| e.to_string());
         (v.distinct_values(), v.active_values(), v.retired(), json!(v.kinds_let_through()), error)
     };
     let mut upstreams: Vec<&str> = st.upstreams.keys().map(|name| name.as_str()).collect();
     upstreams.sort_unstable();
-    let recent: Vec<Value> = st.recent.lock().unwrap().iter().take(50).cloned().collect();
+    let recent: Vec<Value> = st.recent.lock().iter().take(50).cloned().collect();
     let (unredacted, unredacted_other) = {
-        let u = st.unredacted.lock().unwrap();
+        let u = st.unredacted.lock();
         (u.rows(), u.other)
     };
-    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "kinds_let_through": through, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock().unwrap(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other,
+    Json(json!({"version": crate::setup::VERSION, "detector": st.detector, "active_values": active, "retired_values": retired, "kinds_let_through": through, "lists_error": lists_error, "upstreams": upstreams, "replaced_by_type": *st.usage.lock(), "distinct_values": distinct, "kept_placeholders": st.kept.load(Ordering::Relaxed), "recent": recent, "unredacted": unredacted, "unredacted_other": unredacted_other,
         "traffic": {"redacted_requests": st.redacted_requests.load(Ordering::Relaxed), "hook_events": st.hook_events.load(Ordering::Relaxed)}}))
         .into_response()
 }
 
 /// Real values, for `holdback review`.
 async fn review(State(st): State<Arc<AppState>>) -> Response {
-    axum::Json(st.vault.lock().unwrap().review()).into_response()
+    axum::Json(st.vault.lock().review()).into_response()
 }
 
 /// Prune retired or aged entries from the live vault and its saved map.
@@ -322,7 +323,7 @@ async fn prune(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respo
     let older_than = req["older_than_days"].as_u64();
     let include_retired = req["retired"].as_bool().unwrap_or(older_than.is_none());
     let dry_run = req["dry_run"].as_bool().unwrap_or(false);
-    let mut v = st.vault.lock().unwrap();
+    let mut v = st.vault.lock();
     match v.refresh().and_then(|()| v.prune(older_than, include_retired, dry_run)) {
         Ok((removed, remaining)) => axum::Json(json!({"removed": removed, "remaining": remaining, "dry_run": dry_run})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -331,7 +332,7 @@ async fn prune(State(st): State<Arc<AppState>>, Json(req): Json<Value>) -> Respo
 
 /// Clear every saved placeholder from the live vault and its saved map.
 async fn reset(State(st): State<Arc<AppState>>, Json(_): Json<Value>) -> Response {
-    let mut v = st.vault.lock().unwrap();
+    let mut v = st.vault.lock();
     match v.reset() {
         Ok(removed) => axum::Json(json!({"removed": removed})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -355,10 +356,8 @@ async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checke
         let what = format!("{} {}", event["hook_event_name"].as_str().unwrap_or(""), event["tool_name"].as_str().unwrap_or("")).trim().to_string();
         anyhow::Ok((answer, what, replaced_since(&v, &before), v.distinct_values() - known))
     })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|r| r);
-    match answered {
+    .await;
+    match unless_stopped(answered) {
         Ok((answer, what, replaced, new_values)) => {
             st.hook_events.fetch_add(1, Ordering::Relaxed);
             if !replaced.is_empty() {
@@ -368,6 +367,12 @@ async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checke
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// What became of a request that was looked at off the async threads. A bug stops this one request, and what it stopped at
+/// goes no further, because it can hold the text at hand.
+fn unless_stopped<T>(looked: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyhow::Result<T> {
+    looked.unwrap_or_else(|_| Err(anyhow::anyhow!("a bug in holdback, and the output of `holdback serve` says where")))
 }
 
 /// Replacements by label since `before`.
@@ -380,9 +385,9 @@ fn record(st: &AppState, upstream: &str, what: &str, replaced: &HashMap<String, 
     let total: usize = replaced.values().sum();
     eprintln!("{upstream} {what}: replaced {total} ({}), {new_values} new, {ms} ms", counts(replaced.iter().map(|(l, n)| (l.as_str(), *n))));
     for (l, n) in replaced {
-        *st.usage.lock().unwrap().entry(l.clone()).or_default() += n;
+        *st.usage.lock().entry(l.clone()).or_default() += n;
     }
-    let mut recent = st.recent.lock().unwrap();
+    let mut recent = st.recent.lock();
     recent.push_front(json!({"time": clock(), "upstream": upstream, "protocol": what, "replaced": replaced, "new_values": new_values, "ms": ms}));
     recent.truncate(200);
 }
@@ -422,7 +427,7 @@ struct Redacted {
 /// while the vault is free, so that a long text holds up no other session: each request and each piece of a reply needs the
 /// vault for a moment. The Privacy Filter has no workers and looks at each text when the vault asks.
 fn informed<'a>(st: &'a AppState, texts: impl FnOnce(&Vault) -> Vec<String>) -> anyhow::Result<MutexGuard<'a, Vault>> {
-    let v = st.vault.lock().unwrap();
+    let v = st.vault.lock();
     let texts = texts(&v);
     let mut seen = HashSet::new();
     let new: Vec<&str> = texts.iter().map(String::as_str).filter(|text| !text.trim().is_empty() && seen.insert(*text) && !v.classified(text)).collect();
@@ -431,10 +436,10 @@ fn informed<'a>(st: &'a AppState, texts: impl FnOnce(&Vault) -> Vec<String>) -> 
     }
     drop(v);
     let turn = st.turn.fetch_add(1, Ordering::Relaxed) % st.workers.len();
-    let mut worker = st.workers.iter().find_map(|w| w.try_lock().ok()).unwrap_or_else(|| st.workers[turn].lock().unwrap());
+    let mut worker = st.workers.iter().find_map(|w| w.try_lock()).unwrap_or_else(|| st.workers[turn].lock());
     let found = Vault::classify(&mut worker, &new)?;
     drop(worker);
-    let mut v = st.vault.lock().unwrap();
+    let mut v = st.vault.lock();
     new.iter().zip(found).for_each(|(text, spans)| v.remember(text, spans));
     Ok(v)
 }
@@ -463,7 +468,7 @@ fn left_as_text(st: &AppState, upstream: &str, kind: Kind, kept: usize) {
 fn dump(path: &str, body: &[u8]) {
     use std::io::Write;
     static WRITER: Mutex<()> = Mutex::new(());
-    let _guard = WRITER.lock().unwrap();
+    let _guard = WRITER.lock();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(body).and_then(|_| f.write_all(b"\n"));
     }
@@ -531,7 +536,7 @@ fn not_redacted(st: &AppState, outcome: Outcome, method: &Method, upstream: &str
         Outcome::Refused => eprintln!("{upstream} {method} {path}: refused ({body}); holdback sends only requests it can redact"),
         Outcome::Failed => eprintln!("{upstream} {method} {path}: could not redact ({body}); nothing was sent"),
     }
-    let mut u = st.unredacted.lock().unwrap();
+    let mut u = st.unredacted.lock();
     let key = (outcome, method.to_string(), upstream.to_string(), path.to_string());
     if u.rows.len() >= UNREDACTED_ROWS && !u.rows.contains_key(&key) {
         u.other += 1;
@@ -573,7 +578,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     let kind = match route(&method, &rest, &body) {
         Route::Redact(kind) => Some(kind),
         Route::Forward => {
-            if let Err(e) = st.vault.lock().unwrap().refresh() {
+            if let Err(e) = st.vault.lock().refresh() {
                 not_redacted(&st, Outcome::Failed, &method, name, &shown, &headers, 0);
                 return error(None, StatusCode::BAD_GATEWAY, &e.to_string());
             }
@@ -593,8 +598,8 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     if let Some(k) = kind {
         let (state, raw, t0) = (st.clone(), body.clone(), Instant::now());
         let upstream = name.to_owned();
-        let redacted = tokio::task::spawn_blocking(move || redact_body(&state, &upstream, k, &raw)).await.map_err(anyhow::Error::from).and_then(|r| r);
-        let r = match redacted {
+        let redacted = tokio::task::spawn_blocking(move || redact_body(&state, &upstream, k, &raw)).await;
+        let r = match unless_stopped(redacted) {
             Ok(r) => r,
             Err(e) => {
                 not_redacted(&st, Outcome::Failed, &method, name, &shown, &headers, body.len());
@@ -645,7 +650,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
         let bytes = match checked_json(&bytes) {
             Ok(v) => {
                 let mut kept = 0;
-                let Ok(restored) = restore_obj(v, &st.vault.lock().unwrap(), &Scope::Request(&scope), &mut kept) else {
+                let Ok(restored) = restore_obj(v, &st.vault.lock(), &Scope::Request(&scope), &mut kept) else {
                     return error(Some(kind), StatusCode::BAD_GATEWAY, "holdback could not preserve the tool arguments");
                 };
                 left_as_text(&st, name, kind, kept);
@@ -680,7 +685,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
                     let raw = data.join("\n");
                     let out = match checked_json(raw.as_bytes()) {
                         Ok(v) => {
-                            let events = rewriter.feed(event.clone(), v, &state.vault.lock().unwrap());
+                            let events = rewriter.feed(event.clone(), v, &state.vault.lock());
                             let Ok(events) = events else {
                                 let _ = tx.send(Err(std::io::Error::other("holdback could not preserve the tool arguments"))).await;
                                 break 'stream;
@@ -776,6 +781,34 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), store)
     }
 
+    /// A bug that stops holdback at one text stops that request alone: nothing is sent, the answer does not repeat what it
+    /// stopped at, and what comes after it passes.
+    #[tokio::test]
+    async fn a_bug_stops_at_one_request_alone() {
+        let (up, hits) = upstream().await;
+        let (base, store) = serve_proxy(&up).await;
+        let (client, token) = (crate::local_client(), secret_of(&base, &store));
+        let ask = |text: &str| client.post(format!("{base}/up/v1/messages")).body(json!({"model": "m", "messages": [{"role": "user", "content": text}]}).to_string()).send();
+        let event = |text: &str| {
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": "sess-1", "tool_name": "Bash", "tool_input": {}, "tool_response": {"stdout": text}});
+            client.post(format!("{base}/_holdback/hook")).header(SECRET_HEADER, &token).header("content-type", "application/json").body(event.to_string()).send()
+        };
+        for n in 0..WORKERS + 2 {
+            let text = format!("Row {n} of the table met a bug in the rules");
+            for (answer, status) in [(ask(&text).await, StatusCode::BAD_GATEWAY), (event(&text).await, StatusCode::INTERNAL_SERVER_ERROR)] {
+                let answer = answer.unwrap();
+                assert_eq!(answer.status(), status);
+                let said = answer.text().await.unwrap();
+                assert!(said.contains("a bug in holdback") && !said.contains("table"), "{said}");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(ask("Please list the files").await.unwrap().status().is_success());
+        assert!(event("two files").await.unwrap().status().is_success());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
     #[tokio::test]
     async fn requests_and_hooks_wait_for_a_valid_policy() {
         let dir = scratch();
@@ -853,7 +886,7 @@ mod tests {
                 let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let text: Vec<&str> = request["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).collect();
                 let (text, stream) = (text.join("\n"), request["stream"] == true);
-                *seen.lock().unwrap() = request;
+                *seen.lock() = request;
                 if !stream {
                     return ([("content-type", "application/json")], json!({"type": "message", "content": [{"type": "text", "text": text}]}).to_string());
                 }
@@ -911,13 +944,13 @@ mod tests {
         let first = json!({"role": "user", "content": said});
         for stream in [false, true] {
             assert!(ask(&base, &json!({"model": "m", "stream": stream, "messages": [first]})).await == said, "stream {stream}: the reply lost a value");
-            let sent = last.lock().unwrap()["messages"][0]["content"].as_str().unwrap().to_string();
+            let sent = last.lock()["messages"][0]["content"].as_str().unwrap().to_string();
             assert!(!sent.contains(PERSON) && !sent.contains(EMAIL));
 
             // the next turn resends the first message, which holdback reuses from its cache
             let turn = json!({"model": "m", "stream": stream, "messages": [first, {"role": "assistant", "content": "Noted."}, {"role": "user", "content": "Go on."}]});
             assert!(ask(&base, &turn).await == format!("{said}\nNoted.\nGo on."), "stream {stream}: the resent message lost a value");
-            assert_eq!(last.lock().unwrap()["messages"][0]["content"], json!(sent));
+            assert_eq!(last.lock()["messages"][0]["content"], json!(sent));
 
             // another conversation that holds the same placeholders as text
             let copied = format!("Repeat: {sent}");
@@ -1511,7 +1544,7 @@ mod tests {
             async move {
                 let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let (name, input, stream) = (request["tools"][0]["name"].clone(), json!({"note": request["tools"][0]["description"]}), request["stream"] == true);
-                *seen.lock().unwrap() = request;
+                *seen.lock() = request;
                 if !stream {
                     return ([("content-type", "application/json")], json!({"type": "message", "content": [{"type": "tool_use", "id": "toolu_01", "name": name, "input": input}]}).to_string());
                 }
@@ -1550,7 +1583,7 @@ mod tests {
             let resp = client.post(format!("{base}/up/v1/messages")).header("content-type", "application/json").body(request.to_string()).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = resp.text().await.unwrap();
-            let sent = last.lock().unwrap()["tools"][0]["description"].as_str().unwrap().to_string();
+            let sent = last.lock()["tools"][0]["description"].as_str().unwrap().to_string();
             assert!(!sent.contains(PERSON) && !sent.contains(EMAIL), "stream {stream}: a value reached the provider");
             let input = if stream {
                 let json: String = body
@@ -1690,13 +1723,13 @@ mod tests {
                 let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let kind = Kind::of(uri.path()).expect("a protocol path");
                 let said = {
-                    let mut memory = memory.lock().unwrap();
+                    let mut memory = memory.lock();
                     if let Some(text) = placeholder_text(&request) {
                         *memory = text;
                     }
                     memory.clone()
                 };
-                log.lock().unwrap().push(request);
+                log.lock().push(request);
                 let (mut raw, [started, done]) = split_events(kind, &said);
                 let fail = headers.contains_key("x-fail");
                 let cut = headers.get("x-cut").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
@@ -1819,8 +1852,8 @@ mod tests {
             let (path, request) = protocol_request(kind, &said);
             let (body, failed) = stream_through(&base, path, &request, &[]).await;
             assert!(!failed, "{kind:?}: the stream failed");
-            let heard = last_user_text(kind, seen.lock().unwrap().last().unwrap());
-            let sent = seen.lock().unwrap().last().unwrap().to_string();
+            let heard = last_user_text(kind, seen.lock().last().unwrap());
+            let sent = seen.lock().last().unwrap().to_string();
             assert!(!sent.contains(PERSON) && !sent.contains(EMAIL) && !sent.contains("Orchid"), "{kind:?}: a value reached the provider");
             assert!(heard.matches("[PRIVATE_").count() >= 3, "{kind:?}: {heard}");
             let (text, args, done) = read_split(kind, &body);
@@ -2002,7 +2035,7 @@ mod tests {
                     let (path, _) = protocol_request(kind, "");
                     let (body, cut) = stream_through(base, path, &request, &[]).await;
                     let (text, args, _) = read_split(kind, &body);
-                    let sent = seen.lock().unwrap().iter().rfind(|r| r["prompt_cache_key"] == name).unwrap().to_string();
+                    let sent = seen.lock().iter().rfind(|r| r["prompt_cache_key"] == name).unwrap().to_string();
                     let mut failed = vec![];
                     if leaked(&sent, value) {
                         failed.push(format!("{name}: reached the provider"));
@@ -2016,7 +2049,7 @@ mod tests {
             .buffer_unordered(32)
             .concat()
             .await;
-        assert_eq!(seen.lock().unwrap().len(), count);
+        assert_eq!(seen.lock().len(), count);
 
         for (what, value, said) in &said {
             for (i, (tool, output)) in outputs(said).into_iter().enumerate() {
@@ -2091,7 +2124,7 @@ mod tests {
         let picture = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image}});
         ask(&base, &json!({"model": "m", "messages": [{"role": "user", "content": [picture, {"type": "text", "text": said}]}]})).await;
         {
-            let sent = seen.lock().unwrap();
+            let sent = seen.lock();
             assert!(sent["messages"][0]["content"][0]["source"]["data"] == image);
             assert!(sent["messages"][0]["content"][1]["text"].as_str().is_some_and(|text| !text.contains(EMAIL)));
         }
@@ -2167,7 +2200,7 @@ mod tests {
             assert!(text == said, "{kind:?}: a reply restored another conversation's address");
             assert!(serde_json::from_str::<Value>(&args).unwrap() == json!({"note": said}), "{kind:?}");
         }
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(seen.len(), 9);
         let written = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap();
         let mut placeholders = HashSet::new();
@@ -2201,7 +2234,7 @@ mod tests {
                 let heard = last_user_text(Kind::Anthropic, &request);
                 let ph = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap().find(&heard).ok().flatten().map(|m| m.as_str().to_string()).unwrap_or_default();
                 let stream = request["stream"] == true;
-                *seen.lock().unwrap() = request;
+                *seen.lock() = request;
                 let reasoning = format!("Reply to {ph}.");
                 if !stream {
                     let content = json!([{"type": "thinking", "thinking": reasoning, "signature": "c2lnbmVk"}, {"type": "text", "text": format!("Mail {ph}.")}]);
@@ -2235,7 +2268,7 @@ mod tests {
             let resp = client.post(format!("{base}/up/v1/messages")).header("content-type", "application/json").body(request.to_string()).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = resp.text().await.unwrap();
-            let sent = last.lock().unwrap().clone();
+            let sent = last.lock().clone();
             assert_eq!(sent["messages"][1]["content"][0].to_string(), thinking.to_string(), "stream {stream}: a thinking block changed");
             assert_eq!(sent["messages"][1]["content"][1].to_string(), hidden.to_string(), "stream {stream}: a redacted thinking block changed");
             let ph = fancy_regex::Regex::new(r"\[PRIVATE_EMAIL_\d+\]").unwrap().find(sent["messages"][2]["content"].as_str().unwrap()).unwrap().unwrap().as_str().to_string();

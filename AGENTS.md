@@ -29,6 +29,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `oversight/scribe.rs`, `example.rs` | Writes transcripts for tests and for the made-up project of `holdback demo` |
 | `oversight/ledger.rs`, `steer.rs` | The finding codes `A0` to `A7` of `holdback audit`, and locks |
 | `rust/holdback/tests/next.rs` | The built program and the plugin's scripts with a pretend client |
+| `rust/holdback/src/odd.rs` | Test-only: texts with characters of several bytes. `any_text_comes_back_as_it_was` and `any_session_can_be_drawn` send thousands of them through the rules, the vault and the page |
 | `web/oversight/` | The workbench page in React and TypeScript, embedded as one file (`dist/index.html`). `src/motion.ts` and `styles.css` show what just changed, within 0.3 s. `src/logo.tsx` draws the logo; `docs/logo.svg` and `docs/logo-dark.svg` are the same shapes. `tests/` drives it in Chrome, and `record.mjs` makes the pictures in `docs/` |
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
@@ -87,6 +88,8 @@ locally before a normal push.
   message does not arrive, the page says so.
 - **One list of what is open.** All judgement is in Rust, and the page only draws. What holdback cannot tell, it shows as
   unknown or asks about.
+- **A bug stays where it is.** It stops one request or one session, never the others. The log names the place in the
+  source and never the text at hand, so no panic message goes to a log or an answer.
 - **Stable placeholders.** A value keeps its placeholder for the life of the process, so resent history is
   byte-identical and prompt caching keeps working.
 - **Thinking blocks pass through untouched.** Providers sign them.

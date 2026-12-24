@@ -2,10 +2,10 @@
 //! processes keeps one small file, in the terminal, in the desktop app and in editors. Where there is none, as with other
 //! clients, holdback goes by the record alone.
 use crate::oversight::git::{Stamp, stamp};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub enum Live {
@@ -42,7 +42,7 @@ impl Notes {
     pub fn look(&self, home: &Path) -> HashMap<String, Live> {
         let files = std::fs::read_dir(home.join(".claude").join("sessions")).into_iter().flatten().flatten().map(|e| e.path());
         let files: Vec<(PathBuf, Stamp)> = files.filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| Some((stamp(&p)?, p))).map(|(s, p)| (p, s)).collect();
-        let mut known = self.0.lock().expect("lock");
+        let mut known = self.0.lock();
         known.retain(|path, _| files.iter().any(|(p, _)| p == path));
         for (path, now) in files {
             if known.get(&path).is_none_or(|(then, _)| *then != now) {

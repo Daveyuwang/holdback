@@ -49,6 +49,10 @@ holdback counts a run when it covers the failure: the same command or a larger o
 
 Hook mode refuses tool calls when it cannot check them. Run `holdback doctor`. If the `holdback` command is gone, install it again or switch hook mode off in `~/.claude/settings.json`.
 
+## An answer names a bug in holdback
+
+holdback stopped at this one request or session. Nothing of the request was sent, and everything else goes on. The output of `holdback serve` or of the workbench names the place in the source and none of your text. Please [report that line](https://github.com/Daveyuwang/holdback/issues). For the background service, `holdback service status` says where its log is.
+
 ## A value is missed or wrongly replaced
 
 [Correct it](correct.md), and [report it](correct.md#report-a-mistake) with a made-up example.

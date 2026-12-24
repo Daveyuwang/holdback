@@ -5,10 +5,10 @@ use crate::oversight::trace::SessionTrace;
 use crate::setup::{self, Env, InitOptions};
 use crate::vault;
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// What each switch for a kind of values covers. Keys, passwords and account numbers have none.
 const GROUPS: [(&str, &[&str]); 2] = [("contact", &["private_email", "private_phone"]), ("names", &["private_person", "private_address", "private_url", "private_date"])];
@@ -62,7 +62,7 @@ impl Guard {
     fn clients(&self, root: &Path) -> Vec<(&'static str, bool, bool)> {
         match self.env(root) {
             Some(env) => setup::covered(&env, self.port).into_iter().map(|(name, on)| (name, on, on || name != "codex" || env.set_vars.contains(setup::CODEX_KEY_ENV))).collect(),
-            None => self.pretend.lock().expect("lock").iter().map(|(name, on)| (*name, *on, true)).chain([("codex", false, false)]).collect(),
+            None => self.pretend.lock().iter().map(|(name, on)| (*name, *on, true)).chain([("codex", false, false)]).collect(),
         }
     }
 
@@ -92,7 +92,7 @@ impl Guard {
     /// is not as asked afterwards.
     pub async fn switch(&self, root: &Path, client: &str, on: bool) -> Result<Option<String>> {
         let Some(env) = self.env(root) else {
-            *self.pretend.lock().expect("lock").iter_mut().find(|(name, _)| **name == client).context("no such client")?.1 = on;
+            *self.pretend.lock().iter_mut().find(|(name, _)| **name == client).context("no such client")?.1 = on;
             return Ok(None);
         };
         let ask = |names: Vec<String>| InitOptions { harnesses: names, port: self.port, proxy: false, install_service: self.service, dry_run: false, as_json: false, undo: !on };
