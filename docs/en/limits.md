@@ -4,11 +4,11 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 
 ## What the detector misses
 
-- On the two public sets of personal data that the distilled `v3` model never trained on, holdback misses 0.7% (PrivacyBench, all names) and 5.3% (the English rows of ai4privacy, mostly cities, usernames, dates of birth, building numbers and postcodes) of labeled values.
-- In French, German, Italian, Spanish and Dutch the distilled `v3` model misses 5.3% to 8.1% of labeled values (beating the 0.9 GB Privacy Filter on DE, ES, IT and NL; the Privacy Filter still leaks slightly less on French, 3.9% vs 5.3%; 100 rows of ai4privacy per language, `distill/heldout.py`). Other scripts, such as Korean, Arabic or Hindi, are untested.
-- In Chinese text the distilled `v3` model sometimes takes a common word for a name: 1.1% of the other characters in news text (against 0.6% for the Privacy Filter) and 0.3% in developer requests (`distill/heldout.py`). On zero-separator back-to-back name rosters in MSRA, sharper boundaries miss more adjacent names than `v2` (14.1% aggregate leak vs 8.7%, while non-concatenated names improved from 8.6% to 7.5%).
+- On the two public sets of personal data that the distilled `v3` model never trained on, holdback misses 0.8% (PrivacyBench, all names) and 5.2% (the English rows of ai4privacy, mostly cities, usernames, dates of birth, building numbers and postcodes) of labeled values.
+- In French, German, Italian, Spanish and Dutch the distilled `v3` model misses 5.4% to 7.4% of labeled values (beating the 0.9 GB Privacy Filter on DE, ES, IT and NL; the Privacy Filter still leaks less on French, 3.9% vs 5.4%; 100 rows of ai4privacy per language, `distill/heldout.py`). Other scripts, such as Korean, Arabic or Hindi, are untested.
+- In Chinese text the distilled `v3` model sometimes takes a common word for a name: 1.1% of the other characters in news text (against 0.6% for the Privacy Filter) and 0.3% in developer requests (`distill/heldout.py`). On zero-separator back-to-back name rosters in MSRA, sharper boundaries miss more adjacent names than `v2` (13.2% aggregate leak vs 8.7%).
 - In an `authors` list the distilled model keeps a lone first name or a one-word handle: 2 of the 14 names in `bench/dev_eval.py --authors`.
-- On the public [CredData](https://github.com/Samsung/CredData) sample, the default configuration missed 292 of 998 labeled credentials and only partly covered another 65. UUIDs outside credential fields often stay visible. Use `holdback replace` for values you need to hide.
+- On the public [CredData](https://github.com/Samsung/CredData) sample, the default configuration missed 289 of 998 labeled credentials and only partly covered another 35. Of the 289, 257 are UUIDs, nonces or application IDs, which stay visible because agents use them. An ordinary word that is a password is found only where the text shows it, as in `password: ...` or a connection string. Use `holdback replace` for values you need to hide.
 - Names of public figures are sometimes replaced.
 
 ## What still leaves your computer

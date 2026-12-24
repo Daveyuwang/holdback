@@ -34,8 +34,9 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `rust/holdback/src/models.rs` | The two detectors' models: pinned revisions and SHA-256 sums, the choice by `HOLDBACK_DETECTOR`, the download and the cache's revision marker |
 | `rust/holdback/src/native.rs` | The Privacy Filter runtime: memory-mapped q4 weights, Accelerate on macOS, `gemm` elsewhere |
 | `rust/holdback/src/detect.rs` | The Privacy Filter's tokenizing, 128-token windows that end at a line break, separator or space where they can, Viterbi decoding into spans; `Detector` is either detector |
-| `rust/holdback/src/student.rs`, `pieces.rs` | The distilled model, the default detector: a 6-layer BERT encoder run from its memory-mapped safetensors file, 254-token windows, short ones together, BIO labels into spans. `pieces.rs` holds its vocabulary in 1 MB and cuts words into pieces as the `tokenizers` crate does |
+| `rust/holdback/src/student.rs`, `pieces.rs` | The distilled model, the default detector: a 6-layer BERT encoder run from its memory-mapped safetensors file, 254-token windows, short ones together, BIO labels into spans, each word judged as a whole. `pieces.rs` holds its vocabulary in 1 MB and cuts words into pieces as the `tokenizers` crate does |
 | `rust/holdback/src/precision.rs` | Rules that keep hosts, ports, paths, dates and IDs and replace only the secret part |
+| `rust/holdback/src/credentials.rs` | Rules that find credentials by the place where they are written, and tell names, types and stand-ins in code from values. `testdata/secret_forms.json` has the ways to write one |
 | `rust/holdback/src/vault.rs` | Placeholder assignment, the known-values pass, the user's keep and replace lists, restore, the saved map for hook mode |
 | `rust/holdback/src/hooks.rs` | Hook mode: Claude Code hook events in, hook answers out |
 | `rust/holdback/src/service.rs` | Background proxy service (`holdback service install\|uninstall\|status`): LaunchAgent on macOS, `systemd --user` on Linux |
@@ -46,7 +47,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, carries messages from the workbench (`hooks/next.sh`), and adds `/holdback:status`, `/holdback:next` and `/holdback:board` |
 | `docs/en`, `docs/zh` | The guide. `contract::the_guide_matches_the_program` compares its commands, flags and variables with the program |
 | `website` | The [documentation site](https://daveyuwang.github.io/holdback/), built by `build.py`. A new page needs a place in its `GROUPS`. `demo.mjs` records `holdback demo`, and `demo.js` plays the record on the start page. CI publishes the site from `main` |
-| `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `latency.py` times the proxy and the hooks and `speed.mjs` the workbench; CI runs both beside the last release. `review_eval.py` plays stories whose open items are known, with real shell commands and the recorded output in `tool_output.json`, and `sessions.py` writes them as each client does |
+| `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `latency.py` times the proxy and the hooks and `speed.mjs` the workbench; CI runs both beside the last release. `credential_eval.py` writes made-up secrets in all these ways and draws lines of public code that hold none. `review_eval.py` plays stories whose open items are known, with real shell commands and the recorded output in `tool_output.json`, and `sessions.py` writes them as each client does |
 | `bench/manual` | Checks that call a model or need a signed-in client. Run them when the detector, a rule or a client changes |
 | `distill` | The distilled student's training data from pinned public sources, its training, and test sets beyond the benchmarks; see `distill/README.md` |
 
@@ -109,7 +110,8 @@ Run the checks that cover what changed.
 | `student.rs` | `cargo test --release`, then the benchmarks |
 | `distill/` | Rebuild the data and train; then the benchmarks with `HOLDBACK_STUDENT_DIR` set to the new model (`bench/dev_eval.py --authors` among them) and `distill/heldout.py`, against the model card's numbers |
 | `people()` or the crate lists in `bench/dev_eval.py` | They also decide the distilled model's training labels and the crates it leaves out: rebuild the data and look at the rows that changed |
-| `precision.rs` | `bench/detect_eval.py` (also `--seed 11`), `bench/public_eval.py` and `bench/dev_eval.py` (also `--held-out`), for the default detector and with `HOLDBACK_DETECTOR=privacy-filter` |
+| `precision.rs`, `credentials.rs` | `bench/credential_eval.py --check`, then `bench/detect_eval.py` (also `--seed 11`), `bench/public_eval.py` and `bench/dev_eval.py` (also `--held-out`), for the default detector and with `HOLDBACK_DETECTOR=privacy-filter` |
+| A pattern of the rules | A search looks for a match only where a simpler pattern without look-around finds one. So begin with `\b` or with a character that the match takes and a group leaves out, not with a look-behind before an unbounded repeat, and give each look-ahead a limit. `cargo test --release a_search_by_places a_long_line` shows a pattern that misses something or takes time out of proportion |
 | `vault.rs`, the known-values pass | `bench/public_eval.py --sequence`, which runs each set through one map in order |
 | `protocols.rs`, `server.rs` | `bench/latency.py --bin OLD --bin NEW --check`, `bench/check_harnesses.py`, `bench/manual/check_proxy.py`, then `bench/manual/check_agents.py` with Claude Code, Codex, OpenCode and `dsh` |
 | `setup.rs`, `service.rs` | `cargo test --release`, `bench/check_harnesses.py`, and clean-HOME `install.sh` + `init` + `doctor` verification (with `HOLDBACK_NO_SERVICE_CTL=1` and isolated port) |

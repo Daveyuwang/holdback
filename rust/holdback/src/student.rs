@@ -53,6 +53,10 @@ impl Student {
         let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let names = (0..model.classes).map(|i| cfg["id2label"][i.to_string()].as_str().map(String::from)).collect::<Option<Vec<_>>>();
         let names = names.context("config.json has no label names (id2label)")?;
+        let pair = |pair: &[String]| matches!(pair, [b, i] if b.strip_prefix("B-").is_some_and(|name| i.strip_prefix("I-") == Some(name)));
+        if names[0] != "O" || !names[1..].chunks(2).all(pair) {
+            bail!("the labels in config.json are not O and then B- and I- for each category");
+        }
         let id = |t: &str| tok.token_to_id(t).with_context(|| format!("tokenizer has no {t}"));
         Ok(Student { cls: id("<s>")?, sep: id("</s>")?, model: Arc::new(model), tok: Arc::new(tok), names, labelled: Default::default(), hashes: Default::default(), remembered: REMEMBERED })
     }
@@ -112,8 +116,7 @@ impl Student {
             keys.push(windows.collect::<Vec<_>>());
         }
         drop(labelled);
-        let best = |logits: &[f32]| logits.chunks(self.model.classes).map(|r| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u8).collect();
-        let fresh: Labelled = new.into_iter().zip(self.model.each(&unlabelled, (self.cls, self.sep), best)?).collect();
+        let fresh: Labelled = new.into_iter().zip(self.model.each(&unlabelled, (self.cls, self.sep), |window, logits| self.judge(window, logits))?).collect();
         let mut labelled = self.labelled.lock();
         if labelled.len() + fresh.len() > self.remembered {
             *labelled = HashMap::new();
@@ -123,6 +126,28 @@ impl Student {
         labels.extend(fresh);
         let path = |keys: &[[u64; 2]]| keys.iter().flat_map(|key| labels[key].iter().copied()).collect::<Vec<u8>>();
         Ok(texts.iter().zip(&read).zip(&keys).map(|((text, (_, offsets)), keys)| self.spans(text, offsets, &path(keys))).collect())
+    }
+
+    /// The label of each token of a window, from its class logits. The pieces of a word are judged together, by the mean of
+    /// their chances: a word is private as a whole or not at all, and it is private when that is as likely as not.
+    fn judge(&self, window: &[u32], logits: &[f32]) -> Box<[u8]> {
+        let classes = self.model.classes;
+        let mut chances = logits.to_vec();
+        chances.chunks_mut(classes).for_each(|row| softmax(row, 1.0));
+        let mut rest = &chances[..];
+        let mut labels = vec![];
+        for word in window.chunk_by(|a, b| self.tok.get_model().joined(*a, *b)) {
+            let (rows, after) = rest.split_at(word.len() * classes);
+            rest = after;
+            let sum = |label: usize| rows.iter().skip(label).step_by(classes).sum::<f32>();
+            // the ids of a category's two labels are neighbours, B- first
+            let of = |begin: usize| sum(begin) + sum(begin + 1);
+            let begin = (1..classes).step_by(2).max_by(|&a, &b| of(a).total_cmp(&of(b))).unwrap();
+            let private = 2.0 * sum(0) <= word.len() as f32;
+            let first = if rows[begin] >= rows[begin + 1] { begin } else { begin + 1 };
+            labels.extend((0..word.len()).map(|i| if !private { 0 } else if i == 0 { first as u8 } else { begin as u8 + 1 }));
+        }
+        labels.into()
     }
 
     /// The spans that the labels of a text's tokens make up: a B- label opens a span; an I- label continues an open span
@@ -267,7 +292,7 @@ impl Bert {
 
     /// What `read` makes of each window's class logits, `[tokens, classes]`, in the order of the windows. A window is
     /// wrapped in the start and end tokens and attends only to itself.
-    fn each<T: Send>(&self, windows: &[&[u32]], ends: (u32, u32), read: impl Fn(&[f32]) -> T + Sync) -> Result<Vec<T>> {
+    fn each<T: Send>(&self, windows: &[&[u32]], ends: (u32, u32), read: impl Fn(&[u32], &[f32]) -> T + Sync) -> Result<Vec<T>> {
         // Short windows go through the model together, up to the size of a full one, because each pass reads all weights.
         let mut order: Vec<usize> = (0..windows.len()).collect();
         order.sort_by_key(|&i| Reverse(windows[i].len()));
@@ -316,7 +341,7 @@ impl Bert {
     }
 
     /// What `read` makes of the class logits of each window in a load, without those of the start and end tokens.
-    fn encode<T>(&self, windows: &[&[u32]], (cls, sep): (u32, u32), room: &mut [f32], share: usize, read: impl Fn(&[f32]) -> T) -> Result<Vec<T>> {
+    fn encode<T>(&self, windows: &[&[u32]], (cls, sep): (u32, u32), room: &mut [f32], share: usize, read: impl Fn(&[u32], &[f32]) -> T) -> Result<Vec<T>> {
         // the rows of each window, one window after the other
         let mut n = 0;
         let rows: Vec<Range<usize>> = windows.iter().map(|window| (n, n += window.len() + 2).0..n).collect();
@@ -385,7 +410,7 @@ impl Bert {
         }
         let mut out = vec![0.0; n * self.classes];
         self.linear(x, h, "classifier", 0.0, &mut out, self.classes)?;
-        Ok(rows.iter().map(|rows| read(&out[(rows.start + 1) * self.classes..(rows.end - 1) * self.classes])).collect())
+        Ok(windows.iter().zip(&rows).map(|(window, rows)| read(window, &out[(rows.start + 1) * self.classes..(rows.end - 1) * self.classes])).collect())
     }
 
     /// Numbers of a token in the widest place: its query, key and value, and after the attention the middle of the layer.
@@ -492,7 +517,7 @@ mod tests {
         assert!(crate::models::DISTILLED.cached(), "the cache does not hold the pinned model; run `holdback serve` once to download it");
         let student = super::Student::load(&crate::models::DISTILLED.cache_dir()).unwrap();
         let refs: Vec<&[u32]> = windows.iter().map(Vec::as_slice).collect();
-        let logits = |windows: &[&[u32]]| student.model.each(windows, (student.cls, student.sep), <[f32]>::to_vec).unwrap().concat();
+        let logits = |windows: &[&[u32]]| student.model.each(windows, (student.cls, student.sep), |_, logits| logits.to_vec()).unwrap().concat();
         // short windows go through the model together, and that changes nothing
         for got in [logits(&refs), refs.iter().flat_map(|window| logits(&[window])).collect()] {
             assert_eq!(got.len(), want.len());
@@ -520,5 +545,40 @@ mod tests {
         assert!(found > 100, "the texts hold private values: {found}");
         small.forget_windows();
         assert!(full.remembered_windows() > 0);
+    }
+
+    /// A word is private as a whole or not at all, by the mean of what the model says of its pieces.
+    #[test]
+    fn a_word_is_judged_as_a_whole() {
+        let student = super::Student::load(&crate::models::DISTILLED.cache_dir()).unwrap();
+        let read = student.tok.encode("Ask Grenwaldterson about Brockhurstville-Ost, 42nd floor", false).unwrap();
+        let (ids, pieces) = (read.get_ids(), student.tok.get_model());
+        // what the model would have to say for a piece to be of a category with this chance
+        let judge = |chances: &[(f32, usize)]| {
+            let row = |&(chance, begin): &(f32, usize)| (0..student.names.len()).map(move |label| if label == 0 { 1.0 - chance } else if label == begin { chance } else { 0.0 }.ln());
+            student.judge(ids, &chances.iter().flat_map(row).collect::<Vec<_>>())
+        };
+        let word: Vec<usize> = (1..ids.len()).take_while(|&i| i == 1 || pieces.joined(ids[i - 1], ids[i])).collect();
+        assert!(word.len() > 2, "a long name has several pieces");
+        for (likely, private) in [(word.len(), true), (word.len() - 1, true), (1, false), (0, false)] {
+            let chances: Vec<_> = (0..ids.len()).map(|i| (if word.iter().take(likely).any(|&at| at == i) { 0.98 } else { 0.0 }, 1)).collect();
+            let labels = judge(&chances);
+            let want: Vec<u8> = (0..ids.len()).map(|i| if !private || !word.contains(&i) { 0 } else if i == word[0] { 1 } else { 2 }).collect();
+            assert_eq!(&labels[..], want, "{likely} of {} pieces look private", word.len());
+        }
+        // whatever the model says, no label changes within a word
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for _ in 0..2_000 {
+            let chances: Vec<_> = ids.iter().map(|_| (next(), 1 + (next() * (student.names.len() - 1) as f32) as usize)).collect();
+            for (pair, labels) in ids.windows(2).zip(judge(&chances).windows(2)) {
+                let (before, after) = (labels[0], labels[1]);
+                let goes_on = after > 0 && after % 2 == 0 && (before == after || before + 1 == after);
+                assert!(!pieces.joined(pair[0], pair[1]) || (before == 0 && after == 0) || goes_on, "label {after} after {before}");
+            }
+        }
     }
 }

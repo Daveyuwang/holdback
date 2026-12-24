@@ -1,6 +1,6 @@
 [package]
 name = "holdback"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2024"
 description = "Shows what your coding agent missed, and keeps private data on your computer"
 license = "Apache-2.0"

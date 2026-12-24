@@ -3,6 +3,7 @@
 //! A value maps to the same placeholder for the life of the process, so an agent that resends its whole
 //! history every turn sends byte-identical redacted history (prompt caching keeps working), and a value the
 //! detector missed in one context is still replaced once it has been seen elsewhere.
+use crate::credentials::name_like;
 use crate::detect::{Detector, Span};
 use crate::precision::{TextRules, detect_prose, high_confidence_secrets, refine, refine_with};
 use anyhow::{Context, Result, bail, ensure};
@@ -70,7 +71,8 @@ struct Lists {
 
 /// What the saved map keeps beside each placeholder: the session that first met the value, where spreading looks
 /// after a restart; the hook sessions that holdback handed the placeholder to, the only sessions where it
-/// restores; and timestamps for pruning. `saved` marks an entry that belongs in `values.json`: one that a hook
+/// restores; and timestamps for pruning. `doubtful` marks a secret that reads as a name in the code, which the detector
+/// alone found, in one text so far: it does not spread. `saved` marks an entry that belongs in `values.json`: one that a hook
 /// answer handed out, or that was in the file already. Values that only proxy requests met stay in memory.
 #[derive(Clone, Default)]
 struct EntryMeta {
@@ -78,6 +80,7 @@ struct EntryMeta {
     sessions: Vec<String>,
     created: u64,
     used: u64,
+    doubtful: bool,
     saved: bool,
 }
 
@@ -93,6 +96,9 @@ impl EntryMeta {
         }
         if self.used > 0 {
             obj.insert("used".into(), json!(self.used));
+        }
+        if self.doubtful {
+            obj.insert("doubtful".into(), json!(true));
         }
         Value::Object(obj)
     }
@@ -120,7 +126,8 @@ impl EntryMeta {
                 }
             },
         };
-        Some(EntryMeta { session, sessions, created: time("created"), used: time("used"), saved: true })
+        let doubtful = saved.is_some_and(|e| e["doubtful"] == true);
+        Some(EntryMeta { session, sessions, created: time("created"), used: time("used"), doubtful, saved: true })
     }
 }
 
@@ -654,9 +661,9 @@ impl Vault {
         if self.lists.kinds.contains(&placeholder_label(ph)) {
             return false;
         }
-        let high_precision = ph.starts_with("[PRIVATE_EMAIL_")
+        let high_precision = (ph.starts_with("[PRIVATE_EMAIL_") && value.contains('@'))
             || (ph.starts_with("[PRIVATE_PERSON_") && value.contains(char::is_whitespace))
-            || (ph.starts_with("[SECRET_") && chars >= 8 && !value.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            || (ph.starts_with("[SECRET_") && chars >= 8 && !value.chars().all(|c| c.is_ascii_digit() || c == '.') && !self.meta.get(ph).is_some_and(|m| m.doubtful))
             || (ph.starts_with("[ACCOUNT_NUMBER_") && chars >= 8)
             || (ph.starts_with("[PRIVATE_PHONE_") && value.chars().filter(|c| c.is_ascii_digit()).count() >= 7);
         high_precision || matches!(self.seen.get(value).and_then(|s| s.evidence.get(session)), Some(TextEvidence::Repeated))
@@ -728,6 +735,7 @@ impl Vault {
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
         let mut logged = HashSet::new();
+        let mut by_rule: Option<Vec<Span>> = None; // asked for only when a secret reads as a name
         for &(start, end) in &listed {
             let value = &text[start..end];
             out.push((start, end, self.placeholder_in(value, "private_value", session)?));
@@ -748,7 +756,13 @@ impl Vault {
             if log && !saved && logged.insert(value) {
                 self.log_sighting(&sp.label, value, &context(text, sp.start, sp.end))?;
             }
+            let fresh = !self.to_ph.contains_key(value);
             let ph = self.placeholder_in(value, &sp.label, session)?;
+            if sp.label == "secret" && name_like(value) && let Some(meta) = self.meta.get_mut(&ph) && (fresh || meta.doubtful) {
+                let sure = by_rule.get_or_insert_with(|| high_confidence_secrets(text)).iter().any(|r| r.start <= sp.start && sp.end <= r.end);
+                self.dirty |= meta.saved && meta.doubtful && sure;
+                meta.doubtful = !sure;
+            }
             let seen = self.seen.entry(value.to_string()).or_default();
             seen.detected += 1;
             let evidence = seen.evidence.entry(session_key.to_owned()).or_insert(TextEvidence::First(text_id));
@@ -815,6 +829,11 @@ impl Vault {
     pub fn redact_credential(&mut self, text: &str, session: &str, wrote: &mut HashSet<String>) -> Result<String> {
         let span = Span { start: 0, end: text.len(), label: "secret".into() };
         let found = self.replace_spans(text, vec![span], Some(session), false)?;
+        for (.., ph) in &found {
+            if let Some(meta) = self.meta.get_mut(ph) {
+                meta.doubtful = false; // the name of its argument says what it is
+            }
+        }
         Ok(Self::substitute(text, &found, wrote))
     }
 

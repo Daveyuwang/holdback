@@ -37,6 +37,7 @@ jobs:
         run: |
           python3 -m unittest discover -s bench -p test_benchmarks.py
           python3 bench/quick.py edit
+          python3 bench/credential_eval.py --lines 150 --check
           python3 bench/oversight_eval.py --check
           python3 bench/review_eval.py --most 500 --check
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0

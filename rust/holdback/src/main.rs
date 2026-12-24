@@ -2,6 +2,7 @@
 mod checked_json;
 #[cfg(test)]
 mod contract;
+mod credentials;
 mod detect;
 mod hooks;
 mod models;

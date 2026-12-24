@@ -21,11 +21,18 @@ pub struct Pieces {
     byte: Vec<u8>,
     piece: Vec<u32>,
     scores: Vec<f64>,
+    /// Whether each piece begins, and whether it ends, with a letter or digit of a script that puts spaces between words.
+    edges: Vec<[bool; 2]>,
     /// The piece for a character that is in no other, and its score.
     unknown: (u32, f64),
 }
 
 impl Pieces {
+    /// True where piece `b` right after piece `a` goes on with the same word.
+    pub fn joined(&self, a: u32, b: u32) -> bool {
+        self.edges[a as usize][1] && self.edges[b as usize][0]
+    }
+
     fn child(&self, node: usize, byte: u8) -> Option<usize> {
         let from = self.first[node] as usize;
         self.byte[from..self.first[node + 1] as usize].binary_search(&byte).ok().map(|i| from + i)
@@ -67,8 +74,10 @@ impl<'de> Deserialize<'de> for Pieces {
         }
         first.push(nodes.len() as u32);
         let scores: Vec<f64> = vocab.iter().map(|(_, score)| *score).collect();
+        let of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{590}');
+        let edges = vocab.iter().map(|(text, _)| [of_word(text.0.chars().next()), of_word(text.0.chars().next_back())]).collect();
         let least = scores.iter().copied().fold(f64::INFINITY, f64::min);
-        Ok(Self { first, byte, piece, scores, unknown: (unk_id, least - 10.0) })
+        Ok(Self { first, byte, piece, scores, edges, unknown: (unk_id, least - 10.0) })
     }
 }
 

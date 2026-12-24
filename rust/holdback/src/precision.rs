@@ -4,16 +4,23 @@
 //! strings, URLs, dates, IDs. Here we (1) protect tokens an agent needs and that identify nobody, cutting
 //! them out of detector spans, and (2) add precise spans for secrets the detector misses, replacing only the
 //! secret part of a URL, connection string, config line or path. All offsets are byte offsets.
+use crate::credentials::{self, COMPOUND, SECRET_KEY, URL_CRED, URL_KEY_AT, group_spans, key_before, reference, type_name, words};
 use crate::detect::Span;
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-fn re(p: &str) -> Regex {
-    Regex::new(p).expect("valid pattern")
+/// Compiles a pattern, in which `\d` is a digit from 0 to 9: with every digit of Unicode the patterns take 4 MB more. A pattern that
+/// looks at what stands around a match would be tried at every character. With `seek`, a plain one without these looks finds the
+/// places first, which makes the rules five times as fast.
+pub fn re(p: &str) -> Regex {
+    let p = p.replace(r"\d", "[0-9]");
+    #[cfg(test)]
+    tests::PATTERNS.lock().insert(p.clone());
+    RegexBuilder::new(&p).seek(true).build().expect("valid pattern")
 }
 
-fn all(patterns: &[&str]) -> Vec<Regex> {
+pub fn all(patterns: &[&str]) -> Vec<Regex> {
     patterns.iter().map(|p| re(p)).collect()
 }
 
@@ -22,7 +29,7 @@ fn all(patterns: &[&str]) -> Vec<Regex> {
 static DATES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     all(&[
         r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b",
-        r"\b\d{4}年\d{1,2}月\d{1,2}日",
+        r"\b[\d０-９]{4}年[\d０-９]{1,2}月[\d０-９]{1,2}日",
         r"\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),? )?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* {1,2}\d{1,2}(?:,? \d{2}:\d{2}(?::\d{2})?(?: [A-Z]{2,5})?)?(?:,? {1,2}\d{4})?\b",
         r"\b\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{4}:\d{2}:\d{2}:\d{2}",
     ])
@@ -36,13 +43,12 @@ static OPAQUE_IDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // timestamped run or build ids such as `20261126-085032-a1b2`
         r"\b(?:19|20)\d{6}-\d{6}-[0-9a-zA-Z]{3,12}\b",
         // a colour in CSS or a design file; `#1204` and `#3F4` may be flats
-        r"(?:^|[^\w&/#])(#(?:[0-9a-fA-F]{2}){3,4})\b",
-        // long unbroken base64 payloads (binary or media data inline in tool output); JWTs, NTLM tokens and secret-named values stay replaced
-        r"(?<![A-Za-z0-9+/=_-])(?!eyJ|TlRMTVNT)(?=[A-Za-z0-9+/=_-]*[A-Z])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*\d)(?:(?=[A-Za-z0-9+/=_-]*[+/=])[A-Za-z0-9+/]{64,}|[A-Za-z0-9+/]{128,})={0,2}(?![A-Za-z0-9+/=_-])",
+        r"(?:^|[^A-Za-z0-9_&/#])(#(?:[0-9a-fA-F]{2}){3,4})\b",
     ])
 });
 static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let scoped = r"(@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*)";
+    let runner = r"\b(?:npm|pnpm|yarn|bun|npx|pnpx|bunx)[ \t]";
     let inside = r#"[^{}\n|"']"#;
     let filter = format!(r"(?:\|[ \t]*([A-Za-z_]\w*){inside}*)?");
     all(&[
@@ -64,9 +70,9 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bClaude (?:Code|Opus|Sonnet|Haiku|Fable)\b(?: \d+(?:\.\d+)*)?", // the agent's own name, as in a commit trailer
         r"(?m)^\s*[-*] ([a-z][a-z0-9_-]*):(?= )", // the key of a definition list, as in a list of skills or commands
         // a checksum: hex after a word that says so, as in a lockfile, and the algorithm in front of it
-        r"(?i)(?:checksum|sha(?:1|256|384|512)|md5|hash|digest|integrity)\W{1,12}([0-9a-f]{32,128})\b",
+        r"(?i)(?:checksum|sha(?:1|256|384|512)|md5|hash|digest|integrity)[^A-Za-z0-9_]{1,12}([0-9a-f]{32,128})\b",
         r"(?i)\b(?:sha(?:1|224|256|384|512)|md5):[0-9a-f]{32,128}\b", // uv.lock hashes, image digests
-        r"\b[a-z0-9][\w./:-]*@sha256:[0-9a-f]{64}\b", // and the image in front of its digest
+        r"\b[a-z0-9][A-Za-z0-9_./:-]*@sha256:[0-9a-f]{64}\b", // and the image in front of its digest
         // a Subresource Integrity hash, as npm and yarn lockfiles and HTML integrity attributes write it
         r"\bsha(?:1|256|384|512)-[A-Za-z0-9+/]{27,}={0,2}",
         // a line of a Python wheel's RECORD file: path, hash and size
@@ -77,10 +83,18 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // a published package under a scope of npm, which a lockfile or its version shows: `"@babel/core": "^7.26.0"`,
         // `@types/node@22.1.0`; elsewhere, as in `"@jhalvorsen/notes": "workspace:*"`, the scope may be somebody's login
         &format!(r#"node_modules/{scoped}|["']{scoped}["']:?\s*(?:["'](?:npm:|[\^~<>=*\d])|specifier:|\{{)|(?:^|[\s"'`(/]){scoped}@(?:npm:)?[\^~\d]"#),
+        // the same in an import, in a link to its page and in the command that installs it
+        &format!(r#"(?:\bfrom|\bimport|\brequire\(|\bimport\(|\bnpm:|\bnpmjs\.com/package/|\bunpkg\.com/|\bjsdelivr\.net/npm/|\besm\.sh/)[ \t]*["'`]?{scoped}"#),
+        // the module that a line imports: `import Card from '../home/Card'`; a path from the root may name a home folder
+        r#"(?m)^[ \t\d:→+>-]*(?:import|export|\})[^\n'"`]*\bfrom[ \t]*["']([a-z0-9._][A-Za-z0-9_./-]*)["']"#,
+        r#"\b(?:require\(|import\(|import)[ \t]*["'`]([a-z0-9._][A-Za-z0-9_./-]*)["'`]"#,
+        &format!(r#"{runner}[^\n@]*{scoped}(?:[^\n@]*{scoped})?(?:[^\n@]*{scoped})?"#),
+        &format!(r"(?:^|[^\w@])(@(?:{SCOPES}))/[a-z0-9]"),
         // functions in a template, and the number the first one is given: `{{ randAlphaNum 32 | b64enc | quote }}`
         &format!(r#"\{{\{{-?[ \t]*(?:\$\w+[ \t]*:=[ \t]*)?([A-Za-z]+[ \t]+\d{{1,4}}\b)?{inside}*{filter}{filter}{filter}\}}\}}"#),
         // a size in binary units: `5.0Gi`, `0Bi`; `221B` may be a house and `5GB` the end of a postcode
         r"(?:^|\s)(\d{1,5}(?:\.\d{1,3})?[KMGTPEB]iB?)\b",
+        r#"["'`](\d{1,5} ?(?:ms|[smhdw]|sec|min|hours?|days?|minutes?|seconds?|[KMGT]i?B?))["'`]"#, // a time or a size in quotes
         // ASCII character ranges in a raw regular expression, including the leading class of an email pattern.
         r#"\br["']\(?\^\[((?:[A-Za-z0-9]-[A-Za-z0-9]){2,}[_.+\-]*)\]"#,
         // A compiler diagnostic line number.
@@ -106,10 +120,28 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?i)\bdata:(?:image|audio|video|font|application/(?:pdf|octet-stream|wasm|zip|gzip|x-font))[^,\s"']*;base64,[A-Za-z0-9+/=_-]{16,}"#,
         // existing holdback placeholders so the detector never replaces a number or word inside one
         r"\[[A-Z][A-Z_]*_\d+\]",
+        // the lines of a picture in SVG
+        r#"["'`](?=[^"'`\\]{5})(?=[^"'`\\]*[ ,.])([Mm][ ]?-?[\d.][\dMmLlHhVvCcSsQqTtAaZzeE\s,.+-]*)\\?["'`]"#,
+        r#"\b(?:points|viewBox)=\{?\\?["'`]([-\d\s,.eE]+)\\?["'`]"#,
+        // the short key of an element in a list, as React wants one
+        r#"\bkey["']?[ \t]*[:=][ \t]*\{?\\?["'`]([^"'`\\\s]{1,8})\\?["'`]"#,
+        // a number in hexadecimal, a name with its module or type and an array of one value
+        r"\b0x[0-9A-Fa-f_]{1,16}(?:[iu](?:8|16|32|64|128|size))?\b",
+        r"\b(?![0-9A-Fa-f:]{2,45}(?![\w:]))[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+",
+        r"\[[ \t]*[\w:]+;[ \t]*[\w:]+[ \t]*\]",
+        r"\*(?:const|mut)[ ]\w+",
         // bracketed transcript or log timestamp ranges such as `[12.34-56.78]`
         r"\[(\d{1,4}\.\d{2}-\d{1,4}\.\d{2})\]",
     ])
 });
+/// Scopes of npm that hold published packages. Any other may be somebody's login.
+const SCOPES: &str = "types|babel|jridgewell|rollup|esbuild|swc|vitejs|vitest|typescript-eslint|eslint|eslint-community|humanwhocodes|testing-library|jest|playwright|storybook\
+    |angular|vue|vueuse|nuxt|svelte|sveltejs|solidjs|preact|astrojs|remix-run|next|vercel|nestjs|fastify|hapi|koa|trpc|tanstack|reduxjs|apollo|graphql-tools|graphql-codegen|prisma|drizzle-team\
+    |radix-ui|headlessui|heroicons|tailwindcss|mui|emotion|mantine|chakra-ui|fluentui|ant-design|floating-ui|popperjs|dnd-kit|lucide|fortawesome|fontsource|iconify|codemirror|lezer|tiptap|lexical|mdx-js|docusaurus\
+    |aws-sdk|aws-cdk|smithy|google-cloud|google|azure|firebase|supabase|cloudflare|stripe|shopify|sentry|datadog|opentelemetry|octokit|actions|slack|notionhq|modelcontextprotocol|anthropic-ai|openai|huggingface|langchain\
+    |microsoft|nodelib|isaacs|napi-rs|emnapi|parcel|oxc-project|rolldown|biomejs|changesets|commitlint|semantic-release|nx|expo|react-native|react-navigation|react-aria|react-stately|react-spring|react-three\
+    |tauri-apps|electron|electron-forge|capacitor|ionic|bufbuild|grpc|noble|scure|ethersproject|solana|sinclair|standard-schema|socket\\.io|sindresorhus|ungap|tootallnate|tybys|unocss|unhead|volar";
+
 // Names in import statements and decorator paths are code. Stop at the opening parenthesis
 // so the detector and credential rules still see every decorator argument.
 static SOURCE_NAMES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -151,73 +183,13 @@ static BIRTH: LazyLock<Regex> = LazyLock::new(|| {
 static NUMBER_NAMED: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)account|acct|\ba/c\b|iban|card|routing|\bssn\b|social security|passport|licen[cs]e|member|customer|employee|policy|patient|\bmrn\b|\btax\b|\bbank|banca|bancari|\bswift\b|\bid\b|identification|identity|national|record|medical|health|insurance|serial|device|vehicle|claim|confirmation|booking|reservation|\bpin\b|\bcvv|\bcvc|security code|verification|\botp\b|zip|postal|post ?code|address|building|\bapt\b|apartment|suite|unit|house|floor|room|street|avenue|boulevard|road|lane|p\.o\.|phone|\btel\b|mobile|fax|ext\.?|账号|账户|卡号|身份证|工号|会员|客户|编号|密码|验证码|邮编|电话|手机|地址|nummer|numero|número|numéro|conto|cuenta|compte|konto|rekening|contraseña|passwort|wachtwoord|mot de passe|documento|tarjeta|carta|carte|karte|codice|código|telefon|teléfono|téléphone|adres|indirizzo|dirección|\bcap\b|\bplz\b")
 });
-static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:secret|token|passw|pwd|nonce|salt|credential|key|auth|authorization|authenticate|ntlm|basic)s?\W{1,8}$"));
+static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:secret|token|passw(?:or)?d|passphrase|pwd|nonce|salt|credential|key|auth|authorization|authenticate|ntlm|basic)s?[^A-Za-z0-9_]{1,8}$"));
 const SURNAMES: &str = "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤";
 static ZH_SPEAKER: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?m)^([{SURNAMES}][\x{{4e00}}-\x{{9fff}}]{{1,2}})[：:]")));
 
-static SECRET_RE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    all(&[
-        r"\bAKIA[0-9A-Z]{16}\b",
-        r"\bASIA[0-9A-Z]{16}\b",
-        r"\bghp_[A-Za-z0-9]{30,}\b",
-        r"\bgithub_pat_[A-Za-z0-9_]{40,}\b",
-        r"\bglpat-[A-Za-z0-9_-]{20,}\b",
-        r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b",
-        r"\b[rs]k_live_[A-Za-z0-9]{16,}\b",
-        r"(?i)(?<=\bBearer )[A-Za-z0-9._~+/-]{16,}=*",
-        r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b",
-        r"\bAIza[0-9A-Za-z_-]{35}\b",
-        r"\bnpm_[A-Za-z0-9]{30,}\b",
-        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----",
-        r"(?<=hooks\.slack\.com/services/)[A-Za-z0-9/]+",
-    ])
-});
-static URL_CRED: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=://)([^/\s:@]+):([^@\s/]+)@"));
-static URL_KEY_AT: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=://)([0-9a-f]{16,})@"));
-static QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)[?&](?:code|token|access_token|refresh_token|id_token|key|api_key|apikey|secret|sig|signature|password|pwd|auth)=([^&\s#]+)")
-});
-const SECRET_KEY_NAME: &str = r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|PASSPHRASE|PWD|SECRET|(?:(?<![A-Za-z])TOKEN|(?-i:(?<=[a-z])Token|(?<=[A-Z])TOKEN))(?![A-Za-z])|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|_KEY|AUTH(?![a-z]))[A-Za-z0-9_.-]*";
-/// A key name that says its value is a secret, as `API_KEY`, `apiKey` or `auth`.
-static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i)^{SECRET_KEY_NAME}$")));
-// Read the key before interpreting the right-hand side. The same text can be a type, a lookup or a literal.
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)(?:^|[ \t,{(])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*([:=])[ \t]*"#));
-static CREDENTIAL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[_.-])(?:pass|password|passphrase|passwd|pwd|secret|token|(?:access|refresh|auth|id)[_-]?token|(?:api|access|private|secret)[_-]?key)$|(?-i:[a-z](?:Token|Password|Secret|ApiKey|PrivateKey))$")
-});
-static QUOTED: LazyLock<Regex> = LazyLock::new(|| re(r#"^(?:"((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)')"#));
-// Only recognize the lookup itself. A literal following a comma, `or`, `??` or `.unwrap_or`
-// is a separate value, even if the environment variable or property is harmless.
-static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?x)^ (?:
-        (?:os\.(?:getenv|environ\.get)|getenv|(?:std::)?env::var|System\.getenv|config\.get|get_secret|read_secret)
-            \(\s*["'][A-Za-z_][A-Za-z_0-9]*["']\s*[,)]
-        | (?:os\.environ|process\.env)\[\s*["'][A-Za-z_][A-Za-z_0-9]*["']\s*\]
-        | process\.env\.[A-Za-z_][A-Za-z_0-9]*\b
-        | (?:this|self|settings|config)(?:\.[A-Za-z_]+)+ (?=$|[\s;,)\]|?])
-        | (?:input|getpass(?:\.getpass)?)\(\s*["'](?:[Pp]assword|[Tt]oken):?\s*["']\s*\)
-    )"#)
-});
-static TYPED_DEFAULT: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w\[\]<>,& \t]+)=[ \t]*(?:\([ \t]*\r?\n[ \t]*)?"));
-static MASK: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\[(?:SECRET|PRIVATE_[A-Z_]+)_\d+\]|\[REDACTED\]|<REDACTED>)$"));
-/// A password on a command line: `--password=...`, `mysql -p...` with the password joined to the flag, `redis-cli -a ...`.
-static CLI_SECRET: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    let value = r#"(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'-][^\s"']*))"#;
-    vec![
-        re(&format!(r#"(?i)(?:^|[\s"'])--(?:[a-z]+-)?(?:password|passwd)={value}"#)),
-        re(&format!(r#"(?m)(?:^|[\s;&|(/])(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)(?=[ \t])[^\n|;&]*?\s-p{value}"#)),
-        re(&format!(r#"(?m)(?:^|[\s;&|(/])redis-cli(?=[ \t])[^\n|;&]*?\s-a[ \t]+{value}"#)),
-    ]
-});
 /// The author column of `git blame`, with the date as `--date=short` or the default writes it.
 static BLAME_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?m)^\^?[0-9a-f]{7,40}(?:[ \t]+\S+)?[ \t]+\(([^()\n]+?)[ \t]+\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2} [+-]\d{4})?[ \t]+\d+\)")
-});
-// Only curl's -u/--user option takes a user:password pair. Preserve the login and any colons in the password.
-static CURL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)(?:^|[ \t;&|(/])curl[ \t](?:[^\n;&|"']|"[^"\n]*"|'[^'\n]*')*"#));
-static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?:^|[ \t])(?:-u[ \t]*|--user(?:=|[ \t]+))(?:"[^":\r\n]*:([^"\r\n]+)"|'[^':\r\n]*:([^'\r\n]+)'|[^\s:"']*:([^\s"']+))"#)
 });
 /// Marks that end a path in prose, in Markdown or in a list, Chinese ones included.
 const PATH_END: &str = r#"\s"'`<>|,;:，。；：、！？（）《》「」“”‘’…"#;
@@ -234,7 +206,7 @@ static NOT_A_HOME: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?ix)(?:
         \b(?:GET|POST|PUT|PATCH|DELETE|HEAD)[ ] | ://(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?
         | (?:\bhref=|\baction=|Link[ ]to=|\b(?:(?:app|router)\.\w+|navigate|redirect)\()["']
-        | (?<![\w.-])(?:\.\.|src|app|ui|api|pages|views|screens|components|features?|modules|sections|layouts|routes|controllers|templates|static|assets|styles|tests?|docs)
+        | (?<![\w.-])(?:\.{1,2}|src|app|ui|api|pages|views|screens|components|features?|modules|sections|layouts|routes|controllers|templates|static|assets|styles|tests?|docs)
     )$"#)
 });
 /// The owner column of `ls -l`, also with sizes as `ls -lh` writes them.
@@ -250,10 +222,11 @@ fn system_account(name: &str) -> bool {
     ACCOUNTS.contains(&name) || name.starts_with('_') || name.chars().all(|c| c.is_ascii_digit())
 }
 static URL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#));
-static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"(?<![\w:/.])~?/(?!/)[^\s"'`<>:]+|\b[A-Za-z]:\\[^\s"'`<>]+"#));
+static FILE_PATH: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(?:^|[^\w:/.])(~?/[^/\s"'`<>:][^\s"'`<>:]*)|\b([A-Za-z]:\\[^\s"'`<>]+)"#));
 /// Field names sit where values sit, so the detector sometimes tags them. They are never private values.
 const FIELD_WORDS: &[&str] = &["name", "email", "phone", "address", "user", "username", "date", "city", "id", "port"];
-static CSV_FIELD: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z_][A-Za-z0-9_ -]{0,40}$"));
+pub static CSV_FIELD: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z_][A-Za-z0-9_ -]{0,40}$"));
 static EMAIL_IN: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"));
 /// Lowercase words joined by - _ or . with no spaces: a build target, a package, a model or a folder name.
 static JOINED_WORDS: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+$"));
@@ -265,14 +238,13 @@ static SECRET_NEAR: LazyLock<Regex> = LazyLock::new(|| {
 static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^[\w().-]+\.(?:toml|lock|rs|md|json|jsonl|ya?ml|txt|py|js|jsx|ts|tsx|sh|cfg|ini|conf|html|css|go|java|rb|c|h|cpp|hpp|sql|xml|csv|log|env|orig|pdf|png|jpe?g|gif|webp|svg|tex|bib|docx|xlsx|pptx|zip|tar|gz|whl|mp3|mp4|wav)$")
 });
-static PLACEHOLDER_CRED: LazyLock<Regex> = LazyLock::new(|| re(r"^\\?\[[A-Z][A-Z0-9_\[\]*+-]*\\?\]$"));
 static FLOAT_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:0|[1-9]\d{0,5})\.\d{1,20}$"));
 /// Numeric timestamps, durations, decimals and ranges mistaken for URLs (`99`, `99.99`, `12.34-56.78`), not
 /// multi-dot SSNs (`179.03.7418`), dotted phone numbers or IP addresses (`203.0.113.42`).
 static NUMERIC_URL: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,5}(?:\.\d{1,4})?(?:-\d{1,5}(?:\.\d{1,4})?)?$"));
 /// An IBAN, also in groups of four as it is printed.
 static IBAN: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b"));
-static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
+pub static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
 /// True for a name such as `aarch64-apple-darwin` or `privacy-filter-q4`: it has a plain word in it and no
 /// long part that mixes letters and digits, as a random token would.
 fn is_name(value: &str) -> bool {
@@ -282,9 +254,20 @@ fn is_name(value: &str) -> bool {
     JOINED_WORDS.is_match(value).unwrap_or(false) && parts.iter().any(word) && !parts.iter().any(random)
 }
 
+/// How far the text around a place is read. In a line of a minified file no token or phrase may end for a megabyte, and it would be
+/// read again for each value in it.
+pub const NEAR: usize = 500;
+
 /// Where the characters right before `start` begin that hold none of `ends`.
-fn since_last(text: &str, start: usize, ends: impl Fn(char) -> bool) -> usize {
-    text[..start].char_indices().rev().find(|&(_, c)| ends(c)).map_or(0, |(i, c)| i + c.len_utf8())
+pub fn since_last(text: &str, start: usize, ends: impl Fn(char) -> bool) -> usize {
+    let near = text.floor_char_boundary(start.saturating_sub(NEAR));
+    text[near..start].char_indices().rev().find(|&(_, c)| ends(c)).map_or(near, |(i, c)| near + i + c.len_utf8())
+}
+
+/// Where the characters right after `end` stop that hold none of `ends`.
+pub fn until_next(text: &str, end: usize, ends: impl Fn(char) -> bool) -> usize {
+    let near = text.floor_char_boundary(end + NEAR);
+    text[end..near].find(ends).map_or(near, |i| end + i)
 }
 
 /// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends,
@@ -296,25 +279,17 @@ fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
     let lead = span.len() - span.trim_start_matches(|c: char| !name_char(c)).len();
     let tail = span.len() - span.trim_end_matches(|c: char| !name_char(c)).len();
     let (start, end) = if lead + tail < span.len() { (start + lead, end - tail) } else { (start, end) };
-    let s = text[..start].char_indices().rev().take_while(|&(_, c)| name_char(c)).last().map_or(start, |(i, _)| i);
-    let e = end + text[end..].chars().take_while(|&c| name_char(c)).count();
+    let (s, e) = (since_last(text, start, |c| !name_char(c)), until_next(text, end, |c| !name_char(c)));
     let raw = &text[s..e];
     let trimmed = raw.trim_start_matches(['.', '-', '_']);
     let lead = raw.len() - trimmed.len();
     (s + lead, trimmed.trim_end_matches(['.', '-', '_']))
 }
 
-/// The key that the value at byte offset `at` is assigned to: `API_KEY` in `API_KEY=value`, `apiKey` in `apiKey = "value"`.
-fn key_before(text: &str, at: usize) -> &str {
-    let head = text[..at].trim_end_matches([' ', '\t', '=', ':', '"', '\'']);
-    let from = head.char_indices().rev().take_while(|&(_, c)| c.is_ascii_alphanumeric() || "-_.".contains(c)).last().map_or(head.len(), |(i, _)| i);
-    &head[from..]
-}
-
 /// The whitespace-delimited token around a span, trimmed of outer punctuation, when it names a file (including CJK names).
 fn in_file_name(text: &str, start: usize, end: usize) -> bool {
     let from = since_last(text, start, |c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | ',' | ';'));
-    let to = text[end..].find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '`' | ',' | ';')).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, |c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '`' | ',' | ';'));
     let tok = text[from..to].trim_matches(['(', ')', '[', ']', '<', '>', '{', '}']);
     !tok.contains('@') && FILE_NAME.is_match(tok).unwrap_or(false)
 }
@@ -324,10 +299,8 @@ const AGENT_NAMES: &[&str] = &["claude", "codex", "bash", "glob", "grep"];
 
 /// `start..end` with the letters, digits and underscores right around it: `PathBuf` for a tag on `Buf`.
 fn word_around(text: &str, start: usize, end: usize) -> &str {
-    let part = |c: &char| c.is_alphanumeric() || *c == '_';
-    let before: usize = text[..start].chars().rev().take_while(part).map(char::len_utf8).sum();
-    let after: usize = text[end..].chars().take_while(part).map(char::len_utf8).sum();
-    &text[start - before..end + after]
+    let other = |c: char| !c.is_alphanumeric() && c != '_';
+    &text[since_last(text, start, other)..until_next(text, end, other)]
 }
 
 /// The name of the command-line option a span lies in, without its dashes: `belnstuv` for `bel` in
@@ -337,7 +310,7 @@ fn option_name(text: &str, start: usize, end: usize) -> Option<&str> {
         return None;
     }
     let from = since_last(text, start, char::is_whitespace);
-    let to = text[end..].find(char::is_whitespace).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, char::is_whitespace);
     let token = text[from..to].trim_start_matches(['[', '(', '"', '\'', '`']);
     let name = &token[..token.find('=').unwrap_or(token.len())];
     let bare = name.trim_start_matches('-').trim_end_matches([']', ')', '"', '\'', '`', ',', ';']);
@@ -347,7 +320,7 @@ fn option_name(text: &str, start: usize, end: usize) -> Option<&str> {
 /// `plugin:skill`, `image:tag`, `package:target`: lowercase names joined by a colon, with a hyphen or underscore
 /// somewhere. A person found inside one is an identifier, unless a field name comes before the colon (`user:`).
 static NAMESPACED: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?<![\w@./:-])(?=[a-z0-9:]*[-_])([a-z0-9]+(?:[-_][a-z0-9]+)*):[a-z0-9]+(?:[-_][a-z0-9]+)*(?![\w@/-])"));
+    LazyLock::new(|| re(r"\b(?<![\w@./:-])(?=[a-z0-9:]*[-_])([a-z0-9]+(?:[-_][a-z0-9]+){0,20}):[a-z0-9]+(?:[-_][a-z0-9]+)*(?![\w@/-])"));
 /// Ordinary words that stand beside a count in reports and logs, without the `s` or `es` of a plural. Any other word
 /// there may be a name, as in `maria 34` or in `22 mkowalczyk` from `uniq -c`.
 const COUNT_WORDS: &str = "of held kept left used unused free total passed skipped failed ignored filtered measured added removed changed \
@@ -378,319 +351,12 @@ static HAS_CJK: LazyLock<Regex> = LazyLock::new(|| re(r"[\x{4e00}-\x{9fff}]"));
 static HAS_ALNUM: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z0-9]"));
 const STRIP: &[char] = &[' ', '\t', '\n', ':', '@', '/', '=', ',', ';', '.', '\'', '"', '(', ')', '[', ']', '<', '>', '#', '-', '_'];
 
-type Range = (usize, usize);
+pub type Range = (usize, usize);
 
-/// The first group of a match that took part: the value, where a rule has one group per way to quote it.
-fn value_of<'t>(c: &fancy_regex::Captures<'t, str>) -> fancy_regex::Match<'t> {
-    (1..c.len()).find_map(|g| c.get(g)).expect("a value group")
-}
 
-fn group_spans(rx: &Regex, text: &str, group: usize, label: &str, out: &mut Vec<Span>) {
-    for c in rx.captures_iter(text).flatten() {
-        if let Some(m) = c.get(group) {
-            out.push(Span { start: m.start(), end: m.end(), label: label.to_string() });
-        }
-    }
-}
-
-/// Type names that a field named like a secret is declared with in code.
-const TYPE_WORDS: &[&str] = &[
-    "String", "string", "str", "bool", "boolean", "number", "int", "integer", "float", "double", "char", "bytes", "Bytes", "i8", "i16", "i32",
-    "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "Option", "Optional", "Vec", "Box", "Arc", "Rc", "Cow",
-    "SecretStr", "SecretString", "SecretBytes", "Secret", "Zeroizing", "PathBuf", "Path", "Uuid", "UUID", "static", "Any", "any", "unknown",
-    "object", "None",
-];
-
-/// A variable that a template, a shell or a format string fills in: `${DB_PASSWORD}`, `$TOKEN`, `{secret}`,
-/// `{{ api_key }}`, `${{ secrets.TOKEN }}`, `{{ .Values.token | quote }}`. A default after it, as in
-/// `${DB_PASSWORD:-...}`, is a value and does not match, and neither does a value that only starts with `$`, as
-/// `$uperS3cret` in a dotenv file.
-static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    let name = r"([A-Za-z_][A-Za-z0-9_.]*)";
-    re(&format!(
-        r"^(?:\$?\{{\{{[ \t]*\.?([A-Za-z_][A-Za-z0-9_.-]*)(?:[ \t]*\|{{1,2}}[ \t]*[A-Za-z_.][A-Za-z0-9_.-]*)*[ \t]*\}}\}}|\$?\{{[ \t]*{name}[ \t]*\}}|\$([A-Z_][A-Z0-9_]*))$"
-    ))
-});
-
-/// Whether `start..end`, with the braces and `$` right around it, names a variable instead of holding a value. A
-/// name that mixes letters and digits like a random token (`{k7Qz9fPw2}`) may be a value in braces.
-fn reference(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].len() - text[..start].trim_end_matches(['$', '{', ' ']).len();
-    let after = text[end..].len() - text[end..].trim_start_matches(['}', ' ']).len();
-    let token = text[start - before.min(3)..end + after.min(3)].trim();
-    let Ok(Some(c)) = REFERENCE.captures(token) else { return false };
-    let name = value_of(&c).as_str();
-    // An environment variable name is words joined by underscores. A name with digits and no underscore, or a long
-    // one that mixes digits with lowercase letters, reads as a value, so it stays replaced.
-    let digits = name.contains(|c: char| c.is_ascii_digit());
-    let random = digits && (!name.contains('_') || (name.len() >= 8 && name.contains(|c: char| c.is_ascii_lowercase())));
-    token.matches('{').count() == token.matches('}').count() && !random
-}
-
-/// An unquoted right-hand side that is code and holds no value itself: a call, a lookup by key, a function, a shell
-/// command, a string with variables in it, a template expression, `<your token>`. `Xy7(kL9)mn` goes on after its
-/// bracket as no call does, so it stays a value.
-static CODE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?xm)\A(?:
-        \$\([^\r\n]+\) | `[^`\r\n]*\$\{[^`\r\n]*`
-        | ((?:(?:await|new)[ ])?[A-Za-z_$][\w$]*(?:(?:\?\.|\.|::)[A-Za-z_$][\w$]*)*)
-            (?:\((?:[(\[{\ \t]*\r?$|[^\r\n]*\)(?=$|[\s;,.)\]\[?]))|\[[^\]\r\n]+\](?=$|[\s;,.)\]!?(]))
-        | \([\w,\ \t]*\)[ ]*(?:=>|->|\{)
-        | \$?\{\{[^{}\r\n]*\}\} | \$\{[A-Za-z_]\w*:?\?[^}\r\n]*\} | <[A-Za-z][A-Za-z\ _-]*>
-    )"#)
-});
-/// Names joined by dots, none with a digit: `var.db_password`, `req.body.token`.
-static MEMBER: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z_$]+(?:\.[A-Za-z_$]+)+$"));
-
-/// If an unquoted right-hand side is code, the length of the name it starts with: `jwt.encode` in a call, or the whole of
-/// a variable, which may have the name of its field, as in `self.token = token`.
-fn code_name(field: &str, rhs: &str, value: &str, dotenv: bool) -> Option<usize> {
-    let name = value.trim_end_matches([';', ')', '}', ']']);
-    if field.rsplit('.').next() == Some(name) || (MEMBER.is_match(name).unwrap_or(false) && SECRET_KEY.is_match(name).unwrap_or(false)) {
-        return Some(name.len());
-    }
-    let code = CODE.captures(rhs).ok().flatten().filter(|c| !dotenv || c.get(1).is_none())?;
-    // a name with a digit in it is left to the detector
-    Some(code.get(1).filter(|m| !m.as_str().contains(|c: char| c.is_ascii_digit())).map_or(0, |m| m.end()))
-}
-
-/// A key that says where a secret is or what kind it is, or the key of a table, a queue or a cache: `token_type: bearer`,
-/// `secret_name = "app-db"`, `AUTH_HEADER=X-Api-Key`, `sort_key: createdAt`. A user name is still one.
-static DESCRIBES: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?x)
-        (?i:[_.-](?:header|env|var|field|param|prefix|type|kind|provider|method|mode|scheme|url|uri|endpoint|route|path|file|dir)$)
-        | [a-z](?:Header|Env|Var|Field|Param|Prefix|Type|Kind|Provider|Method|Mode|Scheme|Url|URL|Uri|URI|Endpoint|Route|Path|File|Dir)$
-        | (?i:(?<!user)[_.-]name$) | (?<!ser)Name$
-        | (?i:(?:^|[_.-])(?:primary|foreign|sort|partition|hash|range|routing|cache|group|index)_?key$)")
-});
-/// A name, a path or an address without a random part: `X-Auth-Token`, `/oauth/token`, `https://auth.example.com/v1/token`.
-static PLAIN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?!.*[A-Za-z]{25})(?:https?://[\w.-]+(?::\d{2,5})?)?(?:/v\d|[A-Za-z_./: -])+$"));
-/// What stands where a secret goes: `auth: required`, `id-token: write`, `API_KEY=your-api-key`, `<your token>`, or a
-/// shell command that reads it, but not one that is given it to print.
-static STAND_IN: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^(?:required|optional|enabled|disabled|none|read|write|your[-_][a-z_-]+|<[a-z][a-z _-]*>|\$\((?!\s*(?:echo|printf)\b)[^\r\n]+\))$")
-});
-/// Not a value: `)` after the last argument of a call, `{}`, `...`, `~`, or the mark in front of a block of YAML.
-static SYNTAX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[(){}\[\]]{1,2}|\.{3}|[~?\\]|[|>][+-]?)$"));
-/// What stands before a value that has the next line to itself: `(` or `\`, or `|` and `>` in YAML. A block of YAML with
-/// more than one word in its first line is a text.
-static NEXT_LINE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^(?:[(\\][ \t]*\r?\n[ \t]*|[|>][+-]?[ \t]*\r?\n[ \t]+(?=\S+[ \t]*(?:\r?\n|$)))"));
-/// A key that counts or measures: `token_count`, `access_token_ttl`, `passwordMinLength`.
-static MEASURES: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i:[_.-](?:count|limit|budget|usage|size|length|ttl|lifetime|timeout|expires_in)$)|[a-z](?:Count|Limit|Budget|Usage|Size|Length|Ttl|TTL|Lifetime|Timeout|ExpiresIn)$"));
-
-/// Whether `value` is only a type, as in `api_key: String,`, `token: Option<String>` or `apiKey: string;`: a secret
-/// in no context, and a word that would be replaced all over the code once it is a known value.
-fn type_name(value: &str) -> bool {
-    let mut words = value.split(|c: char| "<>[]&,;'() ".contains(c)).filter(|w| !w.is_empty()).peekable();
-    words.peek().is_some() && words.all(|w| TYPE_WORDS.contains(&w))
-}
-
-/// A field that holds a credential, distinct from fields such as max_tokens or token_type.
-fn credential_field(key: &str) -> bool {
-    CREDENTIAL_FIELD.is_match(key).unwrap_or(false)
-}
-
-fn token_value(value: &str) -> bool {
-    // The plural "tokens" can also describe syntax. Require more evidence for that field.
-    value.len() >= 12 && value.contains(|c: char| c.is_ascii_digit())
-}
-
-fn hex_parameter(value: &str) -> bool {
-    value.len() >= 16 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Tool arguments arrive as separate keys and values. Apply the same evidence as a quoted assignment,
-/// without ever treating the bare value as a secret in other messages or sessions.
-pub fn credential_argument(field: &str, value: &str) -> bool {
-    !value.trim().is_empty()
-        && (credential_field(field)
-            || (field.eq_ignore_ascii_case("tokens") && token_value(value))
-            || ((field.eq_ignore_ascii_case("nonce") || field.eq_ignore_ascii_case("salt")) && hex_parameter(value)))
-        && !reference(value, 0, value.len())
-}
-
-fn literal(out: &mut Vec<Span>, text: &str, start: usize, end: usize) {
-    if start < end && !reference(text, start, end) {
-        out.push(Span { start, end, label: "secret".into() });
-    }
-}
-
-fn fallback(tail: &str, argument: bool) -> Option<&str> {
-    let tail = tail.trim_start();
-    let value = if argument {
-        tail.strip_prefix("default").and_then(|s| s.trim_start().strip_prefix('=')).unwrap_or(tail)
-    } else {
-        tail.strip_prefix("or ").or_else(|| tail.strip_prefix("||")).or_else(|| tail.strip_prefix("??"))
-            .or_else(|| tail.strip_prefix(".unwrap_or("))?
-    };
-    Some(value.trim_start())
-}
-
-fn credential_list(text: &str, mut rest: &str, plural: bool, out: &mut Vec<Span>) {
-    loop {
-        rest = rest.trim_start();
-        let off = text.len() - rest.len();
-        if let Ok(Some(item)) = QUOTED.captures(rest) {
-            let m = value_of(&item);
-            if !plural || token_value(m.as_str()) {
-                literal(out, text, off + m.start(), off + m.end());
-            }
-            rest = &rest[item.get(0).unwrap().end()..];
-        } else {
-            // A YAML flow sequence can also contain bare tokens. Do not swallow a nested object.
-            let Some(stop) = rest.find([',', ']', '\r', '\n']) else { return };
-            let value = rest[..stop].trim_end();
-            if value.is_empty() || value.contains(['{', '[', ':', '"', '\'']) {
-                return;
-            }
-            if token_value(value) {
-                literal(out, text, off, off + value.len());
-            }
-            rest = &rest[stop..];
-        }
-        let Some(next) = rest.trim_start().strip_prefix(',') else { return };
-        rest = next;
-    }
-}
-
-/// A named credential can contain a short string or an opaque ID that would normally be kept. Preserve
-/// the syntax around the literal, including the quotes, so a tool can still edit the neighbouring field.
-fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
-    for c in ASSIGNMENT.captures_iter(text).flatten() {
-        let key = c.get(1).unwrap();
-        let field = key.as_str();
-        let credential = credential_field(field);
-        let nonce = field.eq_ignore_ascii_case("nonce") || field.eq_ignore_ascii_case("salt");
-        let plural = field.eq_ignore_ascii_case("tokens");
-        let head = &text[..key.start()];
-        let quoted_key = head.ends_with(['"', '\'']);
-        let prefix = head.trim_end_matches(['"', '\'', ' ', '\t']);
-        let prefix = prefix.strip_suffix("export").unwrap_or(prefix).trim_end_matches([' ', '\t']);
-        let config = prefix.is_empty() || prefix.ends_with('\n');
-        if !credential && !nonce && !plural && !((config || quoted_key) && SECRET_KEY.is_match(field).unwrap_or(false)) {
-            continue;
-        }
-        let colon = c.get(2).unwrap().as_str() == ":";
-        let mut rhs = &text[c.get(0).unwrap().end()..];
-        if let Ok(Some(mark)) = NEXT_LINE.find(rhs) && (colon || !rhs.starts_with(['|', '>'])) {
-            rhs = &rhs[mark.end()..];
-        }
-        if rhs.starts_with(['=', ':', '>']) || (field.eq_ignore_ascii_case("pass") && !config && !quoted_key) {
-            continue;
-        }
-        if rhs.starts_with(['\r', '\n']) {
-            let next = rhs.trim_start();
-            // An empty assignment must not take the next field as its value.
-            if next.is_empty() || ASSIGNMENT.find(next).ok().flatten().is_some_and(|m| m.start() == 0) {
-                continue;
-            }
-            rhs = next;
-        }
-        // The length is checked here, because `{1,64}` in the pattern would cost 5 MB for its tables.
-        if colon && let Ok(Some(cap)) = TYPED_DEFAULT.captures(rhs) && cap[1].chars().count() <= 64 && type_name(&cap[1]) {
-            rhs = &rhs[cap.get(0).unwrap().end()..];
-        }
-        if let Ok(Some(read)) = LOOKUP.find(rhs) {
-            let end = text.len() - rhs.len() + read.end();
-            holes.push((key.start(), end));
-            let Some(default) = fallback(&text[end..], read.as_str().ends_with(',')) else { continue };
-            rhs = default;
-        }
-        // the prefix of a string in Python or Rust: `b"..."`, `rb'...'`, `f"..."`
-        let prefix = rhs.bytes().take(2).take_while(|b| b"bfruBFRU".contains(b)).count();
-        let prefix = if rhs[prefix..].starts_with(['"', '\'']) { prefix } else { 0 };
-        let format = rhs[..prefix].contains(['f', 'F']);
-        rhs = &rhs[prefix..];
-        let mut start = text.len() - rhs.len();
-        if let Some(rest) = rhs.strip_prefix('[') && (credential || plural) {
-            if let Some(end) = rhs.find(']') && MASK.is_match(&rhs[..=end]).unwrap_or(false) {
-                holes.push((key.start(), start + end + 1));
-            } else {
-                credential_list(text, rest, plural, out);
-            }
-            continue;
-        }
-        if plural {
-            continue;
-        }
-        let value = if let Ok(Some(cap)) = QUOTED.captures(rhs) {
-            let m = value_of(&cap);
-            start += m.start();
-            m.as_str()
-        } else if config && !nonce {
-            // Even a truncated quoted config line can contain a credential.
-            let bare = rhs.strip_prefix(['"', '\'']).unwrap_or(rhs);
-            start = text.len() - bare.len();
-            let value = bare.split(|c: char| c.is_whitespace() || "\"'#,".contains(c)).next().unwrap_or("");
-            if (colon && type_name(value)) || matches!(value, "{" | "None" | "null" | "true" | "false") {
-                continue;
-            }
-            // `KEY=value` without a space is a dotenv file or a shell: nothing is called there, so `Summer(2024)` is a value
-            let dotenv = c.get(0).unwrap().end() == key.end() + 1 && !colon && (head.is_empty() || head.ends_with('\n') || head.ends_with("export "));
-            if let Some(name) = code_name(field, bare, value, dotenv) {
-                holes.push((key.start(), start + name));
-                continue;
-            }
-            value
-        } else {
-            continue;
-        };
-        if format && value.contains('{') {
-            continue; // a variable goes in there
-        }
-        if MASK.is_match(value).unwrap_or(false)
-            || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && MEASURES.is_match(field).unwrap_or(false))
-        {
-            holes.push((key.start(), start + value.len()));
-            continue;
-        }
-        if (nonce && !hex_parameter(value)) || (!credential && value.chars().count() < 6) {
-            continue;
-        }
-        holes.push((key.start(), start));
-        let lower = field.to_ascii_lowercase();
-        if (DESCRIBES.is_match(field).unwrap_or(false) && PLAIN.is_match(value).unwrap_or(false))
-            || STAND_IN.is_match(value).unwrap_or(false)
-            || SYNTAX.is_match(value).unwrap_or(false)
-            // Keep explicit path syntax eligible for the normal detector and home-directory rules. A shell sets `PWD`,
-            // `OLDPWD` and `SSH_AUTH_SOCK` itself.
-            || ((["_file", "_path", "_dir", "_sock"].iter().any(|end| lower.ends_with(end)) || matches!(field, "PWD" | "OLDPWD"))
-                && value.starts_with(['/', '~']))
-        {
-            continue;
-        }
-        literal(out, text, start, start + value.len());
-    }
-}
 
 fn rule_spans(text: &str, holes: &mut Vec<Range>) -> Vec<Span> {
-    let mut out = vec![];
-    for rx in SECRET_RE.iter() {
-        group_spans(rx, text, 0, "secret", &mut out);
-    }
-    for c in URL_CRED.captures_iter(text).flatten() {
-        if let Some(m) = c.get(2)
-            && !PLACEHOLDER_CRED.is_match(m.as_str()).unwrap_or(false)
-        {
-            out.push(Span { start: m.start(), end: m.end(), label: "secret".into() });
-        }
-    }
-    group_spans(&URL_KEY_AT, text, 1, "secret", &mut out);
-    assignments(text, &mut out, holes);
-    for cmd in CURL.find_iter(text).flatten() {
-        for cap in CURL_USER.captures_iter(cmd.as_str()).flatten() {
-            let m = value_of(&cap);
-            literal(&mut out, text, cmd.start() + m.start(), cmd.start() + m.end());
-        }
-    }
-    for rx in std::iter::once(&*QUERY_SECRET).chain(CLI_SECRET.iter()) {
-        for c in rx.captures_iter(text).flatten() {
-            let m = value_of(&c);
-            literal(&mut out, text, m.start(), m.end());
-        }
-    }
+    let mut out = credentials::find(text, holes);
     for c in BLAME_AUTHOR.captures_iter(text).flatten() {
         let m = c.get(1).unwrap();
         if m.as_str() != "Not Committed Yet" {
@@ -715,9 +381,20 @@ fn rule_spans(text: &str, holes: &mut Vec<Range>) -> Vec<Span> {
 static MEDIA_DATA_URI: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?i)\bdata:(?:image|audio|video|font|application/(?:pdf|octet-stream|wasm|zip|gzip|x-font))[^,\s"']*;base64,[A-Za-z0-9+/=_-]{16,}"#)
 });
-static LONG_BASE64_BLOB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?<![A-Za-z0-9+/=_-])(?!eyJ|TlRMTVNT)(?=[A-Za-z0-9+/=_-]*[A-Z])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/]{256,}={0,2}(?![A-Za-z0-9+/=_-])")
-});
+
+/// Long base64 that stands alone, such as a picture in the output of a tool: at this length it has capital and small letters
+/// and digits. Web tokens, NTLM messages and values named as secrets are no such data.
+fn base64_runs(text: &str) -> impl Iterator<Item = Range> + '_ {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z0-9+/=_-]{64,}"));
+    let picture = |run: &str| {
+        let body = run.strip_suffix("==").or(run.strip_suffix('=')).unwrap_or(run);
+        let long = body.len() >= 128 || body.len() >= 64 && (body.len() < run.len() || body.contains(['+', '/']));
+        let mixed = [char::is_ascii_uppercase, char::is_ascii_lowercase, char::is_ascii_digit].iter().all(|kind| body.chars().any(|c| kind(&c)));
+        long && mixed && !body.contains(['=', '_', '-']) && !["eyJ", "TlRMTVNT"].iter().any(|start| run.starts_with(start))
+    };
+    let named = |at: usize| SECRET_NAME.is_match(chars_before(text, at, 24)).unwrap_or(false);
+    RUN.find_iter(text).flatten().filter(move |m| picture(m.as_str()) && !named(m.start())).map(|m| (m.start(), m.end()))
+}
 
 /// Non-prose binary blobs (inline media data URIs and >=256-char raw base64 payloads not named as secrets) that can
 /// be bypassed before running the neural detector so large encoded payloads do not burn CPU or evict the window cache.
@@ -731,27 +408,14 @@ pub fn skippable_blobs(text: &str) -> Vec<(usize, usize)> {
             ranges.push((m.start(), m.end()));
         }
     }
-    if text.len() >= 256 {
-        for m in LONG_BASE64_BLOB.find_iter(text).flatten() {
-            if !SECRET_NAME.is_match(chars_before(text, m.start(), 24)).unwrap_or(false) {
-                ranges.push((m.start(), m.end()));
-            }
-        }
-    }
+    ranges.extend(base64_runs(text).filter(|&(s, e)| e - s >= 256));
     if ranges.is_empty() {
         return ranges;
     }
     let rules = rule_spans(text, &mut vec![]);
-    ranges.retain(|&(s, e)| !rules.iter().any(|r| r.start < e && s < r.end));
-    ranges.sort();
-    let mut merged: Vec<(usize, usize)> = vec![];
-    for (s, e) in ranges {
-        match merged.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged.push((s, e)),
-        }
-    }
-    merged
+    let rules = in_order(rules.iter().map(|rule| (rule.start, rule.end)).collect());
+    ranges.retain(|&(s, e)| across(&rules, s, e).is_empty());
+    in_order(ranges)
 }
 
 /// Runs `detector` on each text without its large inline binary/base64 blobs.
@@ -825,7 +489,25 @@ fn chars_before(text: &str, at: usize, n: usize) -> &str {
     &head[start..]
 }
 
+/// Whether `start..end` is a whole argument of a function without quotes.
+fn argument(text: &str, start: usize, end: usize) -> bool {
+    let line = &text[since_last(text, start, |c| c == '\n')..start];
+    let mut open = 0;
+    let call = line.char_indices().rev().find(|&(_, c)| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        open > 0
+    });
+    line.trim_end().ends_with(['(', ',']) && text[end..].starts_with([')', ',']) && call.is_some_and(|(at, _)| line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// The first or the second group of a match.
+fn either(c: &fancy_regex::Captures<str>) -> Range {
+    let m = c.get(1).or_else(|| c.get(2)).unwrap();
+    (m.start(), m.end())
+}
+
 fn protected(text: &str, rules: &[Span], mut out: Vec<Range>) -> Vec<Range> {
+    out.extend(base64_runs(text));
     for (patterns, unless_after) in [(&*DATES, Some(&*BIRTH)), (&*OPAQUE_IDS, Some(&*SECRET_NAME)), (&*STRUCTURE, None)] {
         for rx in patterns {
             let groups = if rx.captures_len() > 1 { 1..rx.captures_len() } else { 0..1 };
@@ -839,8 +521,7 @@ fn protected(text: &str, rules: &[Span], mut out: Vec<Range>) -> Vec<Range> {
         }
     }
     for c in CONTEXT_ID.captures_iter(text).flatten().chain(NAMED_ID.captures_iter(text).flatten()) {
-        let m = c.get(1).or_else(|| c.get(2)).unwrap();
-        out.push((m.start(), m.end()));
+        out.push(either(&c));
     }
     // the header of a CSV, such as `name,email,plan`: the first line of a block of lines with the same number of
     // commas, made of field names, one of them a word like name or email
@@ -866,25 +547,64 @@ fn protected(text: &str, rules: &[Span], mut out: Vec<Range>) -> Vec<Range> {
         out.push((base, base + scheme_end));
         out.push((base + host_start, base + q));
     }
-    out.retain(|&(s, e)| !rules.iter().any(|r| r.start < e && s < r.end));
-    out
+    let rules = in_order(rules.iter().map(|rule| (rule.start, rule.end)).collect());
+    out.retain(|&(s, e)| across(&rules, s, e).is_empty());
+    in_order(out)
 }
 
-/// The whole run of digits around an account number that is only a piece of it, or the whole IBAN that it is a piece of.
+/// The whole number around a private number that is only a piece of it, with the points and dashes between its groups, or the
+/// whole IBAN that it is a piece of.
 fn whole_number(text: &str, sp: &Span, ibans: &[Range]) -> Option<Span> {
-    if sp.label != "account_number" {
+    if !matches!(sp.label.as_str(), "account_number" | "private_phone") {
         return None;
     }
-    if let Some(&(s, e)) = ibans.iter().find(|&&(s, e)| s < sp.end && sp.start < e) {
+    if let Some(&(s, e)) = across(ibans, sp.start, sp.end).first() {
         let (start, end) = (s.min(sp.start), e.max(sp.end));
         return (start < sp.start || end > sp.end).then(|| Span { start, end, label: sp.label.clone() });
     }
-    if !text[sp.start..sp.end].bytes().all(|b| b.is_ascii_digit()) {
+    let part = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-');
+    if !text[sp.start..sp.end].chars().all(part) {
         return None;
     }
-    let start = sp.start - text[..sp.start].bytes().rev().take_while(u8::is_ascii_digit).count();
-    let end = sp.end + text[sp.end..].bytes().take_while(u8::is_ascii_digit).count();
-    (start < sp.start || end > sp.end).then(|| Span { start, end, label: sp.label.clone() })
+    let before = text[..sp.start].trim_end_matches(part);
+    let after = text[sp.end..].trim_start_matches(part);
+    let (start, end) = (before.len(), text.len() - after.len());
+    let run = &text[start..end];
+    let (start, end) = (end - run.trim_start_matches(['.', '-']).len(), start + run.trim_end_matches(['.', '-']).len());
+    (start < sp.start || end > sp.end).then(|| Span { start: start.min(sp.start), end: end.max(sp.end), label: sp.label.clone() })
+}
+
+/// The whole token around a secret that is only a piece of it, as the detector finds it in a long key: up to a character that
+/// no key in base64 or hexadecimal has, or to a `/` with a word behind it, as in a path.
+fn whole_token(text: &str, sp: &Span) -> Option<Span> {
+    let part = |c: char| c.is_ascii_alphanumeric() || "+_-".contains(c);
+    let value = text[sp.start..sp.end].trim_end_matches('=');
+    if sp.label != "secret" || value.len() < 8 || !value.chars().all(|c| part(c) || c == '/') || words(value) {
+        return None;
+    }
+    let of_key = |run: &str| run.len() >= 8 && !words(run);
+    let (mut start, mut end) = (sp.start, sp.start + value.len());
+    loop {
+        start = text[..start].trim_end_matches(part).len();
+        let Some(rest) = text[..start].strip_suffix('/') else { break };
+        if !of_key(&rest[rest.trim_end_matches(part).len()..]) {
+            break;
+        }
+        start -= 1;
+    }
+    loop {
+        end = text.len() - text[end..].trim_start_matches(part).len();
+        let Some(rest) = text[end..].strip_prefix('/') else { break };
+        if !of_key(&rest[..rest.len() - rest.trim_start_matches(part).len()]) {
+            break;
+        }
+        end += 1;
+    }
+    let padding = text[end..].bytes().take(2).take_while(|&b| b == b'=').count();
+    if !text[end + padding..].starts_with(|c: char| part(c) || c == '=') {
+        end += padding;
+    }
+    (start < sp.start || end > sp.end).then(|| Span { start, end: end.max(sp.end), label: sp.label.clone() })
 }
 
 /// Whether `start..end` is a short ascending line range (`120-145`, including a partial capture like `120-14` inside
@@ -892,9 +612,9 @@ fn whole_number(text: &str, sp: &Span, ibans: &[Range]) -> Option<Span> {
 fn line_range(text: &str, start: usize, end: usize, spans: &[Span], own: &Span) -> bool {
     let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
     let from = since_last(text, start, sep);
-    let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, sep);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
-    if spans.iter().any(|o| !std::ptr::eq(o, own) && o.start <= end + 1 && start <= o.end + 1)
+    if beside(spans, own, start, end)
         || NUMBER_NAMED.is_match(line).unwrap_or(false)
         || SECRET_NEAR.is_match(line).unwrap_or(false)
     {
@@ -923,7 +643,7 @@ fn counted(text: &str, start: usize, end: usize) -> bool {
     let mark = |c: char| "\"'`|\n".contains(c);
     let before = chars_before(text, start, 200);
     let from = start - before.len() + before.rfind(mark).map_or(0, |i| i + 1);
-    let to = text[end..].find(mark).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, mark);
     let phrase = text[from..to].trim_matches([' ', '\t', '\r', ',']);
     let phrase = phrase.strip_prefix(['-', '*']).unwrap_or(phrase).trim_start();
     if !COUNTS.is_match(phrase).unwrap_or(false) {
@@ -949,12 +669,12 @@ fn standalone_number(text: &str, start: usize, end: usize, spans: &[Span], own: 
     let value = &text[start..end];
     let sep = |c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'');
     let from = since_last(text, start, sep);
-    let to = text[end..].find(sep).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, sep);
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     (1..=6).contains(&value.len())
         && value.bytes().all(|b| b.is_ascii_digit())
         && !text[from..start].chars().chain(text[end..to].chars()).any(char::is_alphanumeric)
-        && !spans.iter().any(|o| !std::ptr::eq(o, own) && o.start <= end + 1 && start <= o.end + 1)
+        && !beside(spans, own, start, end)
         && !NUMBER_NAMED.is_match(line).unwrap_or(false)
         && !SECRET_NEAR.is_match(line).unwrap_or(false)
 }
@@ -963,7 +683,7 @@ fn standalone_number(text: &str, start: usize, end: usize, spans: &[Span], own: 
 /// with at least `min_frac` fractional digits after the dot.
 fn decimal_float(text: &str, start: usize, end: usize, min_frac: usize) -> bool {
     let from = since_last(text, start, |c| !(c.is_ascii_digit() || c == '.'));
-    let to = text[end..].find(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(text.len(), |i| end + i);
+    let to = until_next(text, end, |c: char| !(c.is_ascii_digit() || c == '.'));
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
     let token = &text[from..to];
     token.split_once('.').is_some_and(|(_, frac)| frac.len() >= min_frac)
@@ -984,23 +704,42 @@ fn lines_of(text: &str, start: usize, end: usize) -> Vec<Range> {
     out
 }
 
-fn subtract(span: &Span, holes: &[Range]) -> Vec<Range> {
-    let mut pieces = vec![(span.start, span.end)];
-    for &(hs, he) in holes {
-        let mut next = vec![];
-        for (ps, pe) in pieces {
-            if he <= ps || hs >= pe {
-                next.push((ps, pe));
-                continue;
-            }
-            if hs > ps {
-                next.push((ps, hs));
-            }
-            if he < pe {
-                next.push((he, pe));
-            }
+/// Ranges in their order and without overlaps, so that `across` finds those at a place.
+fn in_order(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_unstable();
+    let mut merged: Vec<Range> = vec![];
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
-        pieces = next;
+    }
+    merged
+}
+
+/// Those of some ordered ranges that share a part with `start..end`.
+fn across(ranges: &[Range], start: usize, end: usize) -> &[Range] {
+    let from = ranges.partition_point(|range| range.1 <= start);
+    &ranges[from..from + ranges[from..].partition_point(|range| range.0 < end)]
+}
+
+/// Whether another of the ordered spans lies within one character of `start..end`.
+fn beside(spans: &[Span], own: &Span, start: usize, end: usize) -> bool {
+    let from = spans.partition_point(|other| other.end + 1 < start);
+    spans[from..].iter().take_while(|other| other.start <= end + 1).any(|other| !std::ptr::eq(other, own))
+}
+
+/// What some ordered ranges leave of a span.
+fn subtract(span: &Span, holes: &[Range]) -> Vec<Range> {
+    let (mut pieces, mut from) = (vec![], span.start);
+    for &(start, end) in across(holes, span.start, span.end) {
+        if from < start {
+            pieces.push((from, start));
+        }
+        from = end;
+    }
+    if from < span.end {
+        pieces.push((from, span.end));
     }
     pieces
 }
@@ -1027,7 +766,7 @@ impl TextRules {
         let mut holes = source_names(text);
         let rules = rule_spans(text, &mut holes);
         let holes = protected(text, &rules, holes);
-        let paths: Vec<Range> = FILE_PATH.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
+        let paths: Vec<Range> = FILE_PATH.captures_iter(text).flatten().map(|c| either(&c)).collect();
         let ibans: Vec<Range> = IBAN.find_iter(text).flatten().map(|m| (m.start(), m.end())).collect();
         let namespaced: Vec<Range> = NAMESPACED
             .captures_iter(text)
@@ -1043,22 +782,22 @@ impl TextRules {
 pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
     let TextRules { rules, holes, paths, ibans, namespaced } = found;
     let mut kept = vec![];
-    for sp in spans {
+    for own in spans {
         // a piece of a longer number stands for the whole number: `43` alone in the constant
         // `76624777043294442917917351357515459181` would break it, and would then be replaced wherever 43 appears
         let whole;
-        let sp = match whole_number(text, sp, &ibans) {
+        let sp = match whole_number(text, own, &ibans).or_else(|| whole_token(text, own)) {
             Some(run) => {
                 whole = run;
                 &whole
             }
-            None => sp,
+            None => own,
         };
         // a file path is not a URL; replacing it leaves an agent unable to name the files next to it
-        if sp.label == "private_url" && paths.iter().any(|&(s, e)| s < sp.end && sp.start < e) {
+        if sp.label == "private_url" && !across(&paths, sp.start, sp.end).is_empty() {
             continue;
         }
-        if matches!(sp.label.as_str(), "private_person" | "private_url") && namespaced.iter().any(|&(s, e)| s <= sp.start && sp.end <= e) {
+        if matches!(sp.label.as_str(), "private_person" | "private_url") && across(&namespaced, sp.start, sp.end).iter().any(|&(s, e)| s <= sp.start && sp.end <= e) {
             continue;
         }
         // a build target or a folder name is not a secret or an address, unless the text calls it a secret; a span
@@ -1071,6 +810,12 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
         let named_secret = [sp.start, name_start].iter().any(|&at| SECRET_NEAR.is_match(chars_before(text, at, 32)).unwrap_or(false))
             || ((value.starts_with(punct) || value.ends_with(punct)) && SECRET_KEY.is_match(key_before(text, name_start)).unwrap_or(false));
         if matches!(sp.label.as_str(), "secret" | "private_address") && is_name(name) && !named_secret {
+            continue;
+        }
+        // a piece of a constant's name or of a name made of words is no value of its own: `2048` in `RSA_PKCS1_2048_8192`;
+        // a mention may hold a name (`<@U0123_ALICE>` in Slack)
+        let piece = name.len() > value.len() && !text[..name_start].ends_with('@');
+        if piece && ((CONSTANT.is_match(name).unwrap_or(false) && !matches!(sp.label.as_str(), "private_email" | "private_url")) || (sp.label == "secret" && !named_secret && words(name))) {
             continue;
         }
         // a constant in code or a file name is not a person or address: `SWIGLU_ALPHA`, `Cargo.toml`, `Ch1-笔记.pdf`;
@@ -1098,8 +843,22 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
         if sp.label == "secret" && (type_name(around) || (around == value && reference(text, sp.start, sp.end))) {
             continue;
         }
-        // a short cluster of flags is not a secret: `fsS` in `curl -fsS`; `-pS3cret` may still hold a password
-        if sp.label == "secret" && !named_secret && option.is_some_and(|o| o.len() <= 5 && o.chars().all(|c| c.is_ascii_alphabetic())) {
+        // nor is a name or a small number that is given to a function: `isinstance(key, NotGiven)`, `token_hex(32)`
+        let small = value.len() < 4 && value.bytes().all(|b| b.is_ascii_digit());
+        let names = |name: &str| COMPOUND.is_match(name).unwrap_or(false) || (name.contains('_') && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        if (small && argument(text, sp.start, sp.end) && !matches!(sp.label.as_str(), "private_date" | "private_address"))
+            || (sp.label == "secret" && names(name) && argument(text, name_start, name_start + name.len()))
+        {
+            continue;
+        }
+        // a short cluster of flags is not a secret, nor a part of an option's name: `fsS` in `curl -fsS`, `stdin` in
+        // `--password-stdin`; `-pS3cret` may still hold a password
+        let flags = |o: &str| !named_secret && o.len() <= 5 && o.chars().all(|c| c.is_ascii_alphabetic());
+        if sp.label == "secret" && option.is_some_and(|o| flags(o) || (o.contains('-') && o.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))) {
+            continue;
+        }
+        // three letters are a name in code or an abbreviation: `ctx`, `jwt`
+        if sp.label == "secret" && value.len() < 4 && value.bytes().all(|b| b.is_ascii_alphabetic()) {
             continue;
         }
         // shell syntax is not a secret: `&& cat` in `ls -la && cat -A notes.txt`
@@ -1145,7 +904,7 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
                 at.0 += 1;
             }
             if matches!(sp.label.as_str(), "account_number" | "secret" | "private_address" | "private_phone")
-                && line_range(text, at.0, at.1, spans, sp)
+                && line_range(text, at.0, at.1, spans, own)
             {
                 continue;
             }
@@ -1185,6 +944,37 @@ mod tests {
     use crate::models::DISTILLED;
     use crate::vault::Vault;
     use serde_json::Value;
+
+    /// Every pattern that has been compiled.
+    pub static PATTERNS: parking_lot::Mutex<std::collections::BTreeSet<String>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+    /// The search by places finds what a try at every character finds, group by group. The library calls it an experiment, and
+    /// what it skipped would leave the computer.
+    #[test]
+    fn a_search_by_places_skips_nothing() {
+        let files: Value = serde_json::from_str(include_str!("testdata/unchanged.json")).unwrap();
+        let forms: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!("testdata/secret_forms.json")).unwrap();
+        let mut texts: Vec<String> = files["unchanged"].as_object().unwrap().values().flat_map(|kind| kind.as_array().unwrap()).map(|text| text.as_str().unwrap().into()).collect();
+        texts.extend(forms.values().map(|form| ["{v}", "{q}", "{p}", "{b}"].iter().fold(form.clone(), |form, mark| form.replace(mark, "k7Qp2vXw9Lz4Rt8Ns3Bd6Hf1"))));
+        texts.extend(crate::odd::quoted(include_str!("precision.rs"), false));
+        let odd: Vec<String> = (0..2_000).map(|case| crate::odd::Odd::new(case).text(&texts)).collect();
+        texts.extend(odd);
+        super::refine(&texts.join("\n"), &[Span { start: 0, end: 4, label: "secret".into() }]);
+        super::skippable_blobs(&texts.join("\n"));
+        let patterns = PATTERNS.lock().clone();
+        assert!(patterns.len() > 120, "{} patterns", patterns.len());
+        let mut found = 0;
+        for pattern in &patterns {
+            let (quick, sure) = (super::re(pattern), super::Regex::new(pattern).unwrap());
+            for text in &texts {
+                let matches = |rx: &super::Regex| rx.captures_iter(text).flatten().map(|c| c.iter().map(|m| m.map(|m| m.start()..m.end())).collect::<Vec<_>>()).collect::<Vec<_>>();
+                let sure = matches(&sure);
+                assert_eq!(matches(&quick), sure, "{pattern} in {text:?}");
+                found += sure.len();
+            }
+        }
+        assert!(found > 10_000, "{found} matches");
+    }
 
     /// Spans the detector produced on real tool output that could not be reproduced outside it. The rules must
     /// drop them and keep the ones that are real.
@@ -1577,7 +1367,7 @@ mod tests {
             "curl -fsS --user 'fixture:«quiet»' https://‹api.example.test›/v1/check",
             "curl -u fixture:«sim123» --user=\"svc:«short;&:test»\" https://‹api.example.test›/",
             "db.pass = «a32b9d11fe72cc11aa»\nDB_PORT=‹5432›",
-            "const password = \"«12ab34cd»\";\nlet token = \"«String»\";",
+            "const password = \"«12ab34cd»\";\nlet token = \"‹String›\";",
             "settings = {'password': '«tiny»', 'passphrase': '«test-pass-77»'}",
             "connect(password=\"«quiet»\", port=‹5432›)",
             "{\"tokens\":[\"«0a12b3c45d6e789f»\",\"«f1e23a45-6789-44b1-9999-12345ffe6789»\"],\"port\":‹5432›}",
@@ -1586,13 +1376,13 @@ mod tests {
             "api_key = ‹os.getenv›(\"‹SERVICE_KEY›\", \"«fake-default-7878»\")",
             "token = ‹process.env.API_TOKEN› || '«demo-1234»';",
             "password = ‹config.get›('‹DB_PASSWORD›', '«quiet»')",
-            "secret = ‹os.getenv›('‹API_TOKEN›', default='«fake-default-222»')",
-            "auth_token = ‹env::var›(\"‹AUTH_TOKEN›\").unwrap_or(\"«fake-default»\".into());",
+            "secret = ‹os.getenv›('‹API_TOKEN›', default='«fixture-8d41e09b»')",
+            "auth_token = ‹env::var›(\"‹AUTH_TOKEN›\").unwrap_or(\"«fixture-8d41e09b»\".into());",
             "token = ‹self.token›\npassword = ‹this.credentials.password›;",
             "password: ‹Optional[str]› = '«quiet»'",
             "password:\n  «shortfixture»\nport: ‹5432›",
             "tokens = [«de11ab45bf0166ba», «91a9c314852b1983»]",
-            "token = '«self.token»'",
+            "token = '‹self.token›'",
             "api_key_file = ‹/etc/demo/config.env›",
             "TOKEN_COUNT=‹120000›",
             "API_KEY=‹[SECRET_222]›",
@@ -1727,6 +1517,42 @@ mod tests {
         }
         for text in ["DB_PASSWORD=$DB_PASS\n", "DB_PASSWORD=${DB_PASSWORD_2}\n", "--password=$PGPASSWORD"] {
             assert!(super::refine(text, &[]).is_empty(), "{text}");
+        }
+    }
+
+    /// A minified file is one line with thousands of fields. The rules read each of them once, and not the whole line again for each.
+    #[test]
+    fn a_long_line_takes_time_in_proportion() {
+        let kinds: [fn(usize) -> String; 10] = [
+            |i| format!(r#"{{"id":{i},"token":"x{i}y","name":"z"}},"#),
+            |i| format!("token=ab{i}cd_efg "),
+            |i| format!("password: qwertz{i}, "),
+            |i| format!("token = get({i}); "),
+            |i| format!("a={i}&token=k{i}m&"),
+            |i| format!("id,token,Is it {i}?,"),
+            // without a blank anywhere
+            |i| format!("{i:08x}{i:08x}"),
+            |i| format!("Ab{i}+Cd4/Ef5+"),
+            |i| format!("a{i}-b_c."),
+            |_| "a::b1::".into(),
+        ];
+        for kind in kinds {
+            // the tests beside this one take the processor too: both lengths in turn, and the middle one of five results
+            let lines = [750, 6_000].map(|fields| (0..fields).map(kind).collect::<String>());
+            let mut times: Vec<f64> = (0..5)
+                .map(|_| {
+                    let [short, long] = lines.each_ref().map(|text| {
+                        let word = |(at, word): (usize, &str)| Span { start: at, end: at + word.len(), label: "secret".into() };
+                        let words: Vec<Span> = text.match_indices(char::is_numeric).map(word).step_by(3).collect();
+                        let began = std::time::Instant::now();
+                        super::refine(text, &words);
+                        began.elapsed().as_secs_f64()
+                    });
+                    long / short
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            assert!(times[2] < 24.0, "eight times the fields took {:.0} times as long: {}", times[2], &lines[0][..40]);
         }
     }
 }
