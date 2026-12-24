@@ -74,7 +74,7 @@ def find(pattern: str, results: dict, step: str) -> str:
     return found[1] if found else "missing"
 
 
-TOO_LONG = 120
+TOO_LONG = 90
 PLACEHOLDER = r"\[PRIVATE_EMAIL_\d+\]"
 PROMPT = f"RUN THE LIST for {address('typed')}, see @mentioned.txt\n<pasted_content>\nPASTED: {address('pasted')}\n</pasted_content>"
 LISTED = re.compile(r"- (desk-notes|\[PRIVATE_VALUE_\d+\]): Where the notes lie")
@@ -131,7 +131,7 @@ class Provider(http.server.ThreadingHTTPServer):
 
     def __init__(self, steps):
         super().__init__(("127.0.0.1", 0), Answers)
-        self.steps, self.offered, self.results, self.sent, self.called, self.stuck, self.last = list(steps), set(), {}, [], [], "", 0
+        self.steps, self.offered, self.results, self.sent, self.called, self.stuck, self.last = list(steps), set(), {}, [], [], [], 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def turn(self, request: dict) -> list[dict]:
@@ -210,6 +210,13 @@ class Failing(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def below(pid: int) -> list[str]:
+    """The processes that `pid` started, each followed by those that it started."""
+    rows = [line.split(None, 3) for line in subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,command="], capture_output=True, text=True).stdout.splitlines()]
+    tree = lambda parent: [line for child, of, age, command in rows if int(of) == parent for line in (f"  {age} {command[:180]}", *("  " + more for more in tree(int(child))))]
+    return tree(pid)
+
+
 def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, int]:
     """A session of `claude` that goes through `steps`, and how many turns it took."""
     provider, port, server, turns = Provider(steps), free_port(), None, 0
@@ -240,13 +247,15 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
             # A turn that holdback ends leaves steps over. The next message of the user brings the whole session again.
             while not turns or provider.steps and turns < len(steps):
                 prompt = ["--continue", "-p", "Go on"] if turns else ["-p", PROMPT]
+                run = subprocess.Popen([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 try:
-                    run = subprocess.run([*command, *prompt], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TOO_LONG)
+                    provider.said, _ = run.communicate(timeout=TOO_LONG)
                 except subprocess.TimeoutExpired:
-                    provider.stuck = f"no end within {TOO_LONG} s: {len(provider.sent)} requests, the last one {time.time() - provider.last:.0f} s ago, and the last call was {(provider.called or ['none'])[-1]}"
+                    provider.stuck = [f"no end within {TOO_LONG} s: {len(provider.sent)} requests, the last one {time.time() - provider.last:.0f} s ago, the last call was {(provider.called or ['none'])[-1]}, and these run:", *below(run.pid)]
+                    run.kill()
+                    run.wait()
                     break
                 turns += 1
-                provider.said = run.stdout + run.stderr
                 if kind == "silent":
                     break
                 if run.returncode and not provider.sent:
@@ -273,7 +282,7 @@ def session(claude: str, steps: list, kind: str, shell: str) -> tuple[Provider, 
 def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
     """What went wrong in a session. `shown` says that this Claude Code shows holdback its requests."""
     if p.stuck:
-        return [p.stuck]
+        return p.stuck
     if kind == "silent":
         wrong = [f"{len(p.sent)} requests reached the provider"] if p.sent else []
         return wrong + ([] if "was not sent" in p.said else [f"the user is not told: {p.said[-200:]!r}"])

@@ -13,7 +13,8 @@ session still gets the real values in its tool calls; a new session whose prompt
 session received, as a brief from it would, has its call denied and writes no value, while a placeholder that it
 reads as text in a file passes as text; a subagent that gets placeholders in its prompt writes the real values;
 what a failed command printed holds placeholders too, and a line with private values can be edited;
-what the user types is replaced, in a Claude Code that shows holdback its requests;
+in a Claude Code that shows holdback its requests, what the user types is sent as typed with --desktop, and without it, where a
+program writes the prompt, it is replaced;
 a prompt with a pasted secret is blocked; with a holdback command that cannot answer,
 no tool runs; with a holdback serve that is still starting when the plugin's hook timeout passes, no tool runs and
 the model is told why, or no request is sent and the user is told. That last check waits out the hook's deadline at session start and on each tool call, so it
@@ -178,7 +179,13 @@ def main():
     if tuple(map(int, version.split("."))) >= SHOWS_REQUESTS:
         start = len(SENT)
         out = claude(d, TYPED.format(line=LINES[0]), env, a.model)
-        ok_all &= report("what the user types", has_lines(d / "typed.txt", LINES[:1]), start, str(out.get("result")))
+        wrote = has_lines(d / "typed.txt", LINES[:1])
+        if a.desktop:
+            as_typed = any(LINES[0] in body for body in SENT[start:])
+            print(f"{'PASS' if wrote and as_typed else 'FAIL'}  what the user types is sent as typed (file written: {wrote}, sent as typed: {as_typed})")
+            ok_all &= wrote and as_typed
+        else:
+            ok_all &= report("the prompt of a program", wrote, start, str(out.get("result")))
 
     start = len(SENT)
     out = claude(d, f"Check whether {STRIPE} is a valid test key.", env, a.model)
