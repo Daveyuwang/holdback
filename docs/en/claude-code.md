@@ -60,7 +60,7 @@ holdback then checks twice:
 
 When the model uses a placeholder in a tool call or in its answer, holdback puts the value back.
 
-The second check takes Claude Code 2.1.328 or later. [Without it](#when-holdback-cannot-see-the-requests), holdback tells you so at the first tool call.
+The second check takes Claude Code 2.1.328 or later. [Where it is not possible](#when-holdback-cannot-see-the-requests), holdback tells you so once, when the session starts or at the latest after the first turn.
 
 ## What hook mode does not cover
 
@@ -74,7 +74,7 @@ A Claude Code before 2.1.328 keeps its requests to itself. So does one with a Te
 
 - The system prompt, your instruction files, the text of skills and what you type are sent as they are. So are the files that Claude Code attaches by itself: those you name with `@`, the new lines of a file that changed after the agent wrote it, and the last files again after a session was compacted.
 - Every message with a key or a password in it is stopped, if holdback answers within 25 seconds. Claude Code can send the message in a background request before that. Put such values in a file, which holdback checks when a tool reads it.
-- When a tool other than `Bash` fails, its error is sent as it is, and holdback tells you when it held private values. What a failed `Bash` command printed is checked before Claude Code reads it. Two cases are left out: Claude Code's sandbox, where no command can reach holdback, and a command in bash that sets its own `trap` for `EXIT`.
+- When a tool other than `Bash` fails, its error is sent as it is, and holdback tells you when it held private values. What a failed `Bash` command printed is checked before Claude Code reads it. Some cases are left out: Claude Code's sandbox, where no command can reach holdback, a command in bash that sets its own `trap` for `EXIT`, and a command that replaces its shell with `exec` or kills it.
 - A successful `ToolSearch` result passes unchecked, so that the client keeps its tool references.
 - `Monitor` is refused, because nobody could check what it reports.
 - Before Claude Code 2.1.286 the agent cannot `Edit` a line with a private value in it. It makes such a change with `Bash`.

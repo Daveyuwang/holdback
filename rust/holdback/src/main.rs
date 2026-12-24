@@ -476,10 +476,15 @@ async fn start_proxy(port: u16, detached: bool) -> Result<Option<std::process::C
 /// that exits with 2.
 async fn hook(port: u16) -> Result<()> {
     let raw = std::io::read_to_string(std::io::stdin())?;
-    let Some(event) = hook_event(&raw) else {
+    let Some(mut event) = hook_event(&raw) else {
         eprintln!("holdback hook: standard input is not a Claude Code hook event, so holdback cannot answer it");
         std::process::exit(2);
     };
+    let mut raw = raw;
+    if event["hook_event_name"] == "SessionStart" && let Ok(client) = std::env::var("HOLDBACK_CLIENT") {
+        event["client"] = json!(client);
+        raw = event.to_string();
+    }
     let deadline = hook_deadline(event["hook_event_name"].as_str().unwrap_or(""));
     println!("{}", hook_answer(port, &raw, &event, deadline).await);
     Ok(())
@@ -522,7 +527,8 @@ async fn hook_answer(port: u16, raw: &str, event: &Value, deadline: Duration) ->
 /// The answer to the start of a session, with a word about a proxy of another version that stays until somebody restarts
 /// it. `session_start.sh` says the same for a session that sends its requests through the proxy.
 fn with_note(text: String, proxy: Option<Value>) -> String {
-    let runs = proxy.and_then(|st| st["version"].as_str().map(str::to_string)).filter(|v| upgrade::stays(v));
+    // one from before 1.2.0 does not check whole requests
+    let runs = proxy.and_then(|st| st["version"].as_str().map(str::to_string)).filter(|v| upgrade::stays(v) || setup::older(v, "1.2.0"));
     let (Some(runs), Ok(mut answer)) = (runs, serde_json::from_str::<Value>(&text)) else { return text };
     let said = answer["systemMessage"].as_str().unwrap_or("").to_string();
     answer["systemMessage"] = json!(format!("{said} The proxy still runs holdback {runs}: `holdback doctor` says how to restart it.").trim());

@@ -19,6 +19,12 @@ const ask = async ($: EngineInterface, event: string, fields: string) => {
 const proxied = async ($: EngineInterface, url = '') => url.startsWith(`http://127.0.0.1:${(await $.env.get('HOLDBACK_PORT')) || 8787}/`)
 
 export const register: Register = on => {
+  // The settings hook that greets the user says which checks this Claude Code allows.
+  on('classic.SessionStart', async ($, e, next) => {
+    await $.env.set('HOLDBACK_CLIENT', (await $.session.version()).version)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   // Each request that Claude Code is about to send to the model, with all that no other hook sees: what the user types,
   // instruction files, files that Claude Code attaches by itself. What leaves is what holdback makes of it, and without an
   // answer nothing leaves.

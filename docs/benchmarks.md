@@ -104,10 +104,10 @@ or folder, an ordinary word and a commit hash are wrong. For other names and num
 | Places replaced in 2,500 outputs | 1.1.0 | 1.1.11 | 1.2.0 |
 | --- | ---: | ---: | ---: |
 | The user's login name | 2,948 | 2,947 | 0 in hook mode, 2,957 in the proxy |
-| Other places | 1,221 | 1,077 | 905 |
+| Other places | 1,221 | 1,077 | 929 |
 | of these right | 191 | 182 | 179 |
 | of these wrong | 316 | 273 | 173 |
-| of these unclear | 714 | 622 | 553 |
+| of these unclear | 714 | 622 | 577 |
 
 The detection benchmarks below miss as much with 1.2.0 as with 1.1.11, with either detector.
 

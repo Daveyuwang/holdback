@@ -55,6 +55,8 @@ Update the Claude Code plugin too, and restart the sessions that are open:
 claude plugin marketplace update holdback && claude plugin update holdback@holdback
 ```
 
+Hook mode checks whole requests when the plugin and the proxy are both 1.2.0 or later. While an older proxy still runs, a new session says so, and holdback checks only what tools return.
+
 ## Background service
 
 Agents that use the proxy need it to run. `holdback init` installs a service for that: a LaunchAgent on macOS, `systemd --user` on Linux. `holdback service status`, `install` and `uninstall` manage it. `holdback serve` starts the proxy in a terminal instead.

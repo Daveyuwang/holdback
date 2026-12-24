@@ -621,6 +621,7 @@ impl Vault {
         self.lists.replace = replace;
         self.lists.loaded = text;
         self.history_cache.clear();
+        self.given.clear();
         Ok(())
     }
 
@@ -860,9 +861,7 @@ impl Vault {
     /// `upstream` is none for a request that Claude Code sends itself, in hook mode.
     pub fn redact_proxy(&mut self, text: &str, session: &str, upstream: Option<&str>, history_slot: Option<&str>, allow_cached: bool, wrote: &mut HashSet<String>) -> Result<String> {
         let hook = upstream.is_none();
-        if hook && !self.classified(text) && self.was_given(text, session) {
-            self.remember(text, vec![]);
-        }
+        let given = hook && !self.classified(text) && self.was_given(text, session);
         if text.trim().is_empty() {
             return Ok(text.to_string());
         }
@@ -877,7 +876,8 @@ impl Vault {
                     return Ok(Self::substitute(text, &sent.found, wrote));
                 }
             }
-            let found = self.replacements_in(text, Some(session), hook)?;
+            // what is in the cache of texts holds for all sessions, and what was given holds for this one alone
+            let found = if given { self.replace_spans(text, vec![], Some(session), hook)? } else { self.replacements_in(text, Some(session), hook)? };
             if self.history_cache.len() >= CACHE_LIMIT && !self.history_cache.contains_key(&key) {
                 // the quarter that requests used longest ago goes
                 let mut last_used: Vec<u64> = self.history_cache.values().map(|s| s.used).collect();
@@ -887,6 +887,10 @@ impl Vault {
             let out = Self::substitute(text, &found, wrote);
             self.history_cache.entry(key).or_insert(Sent { found, used });
             return Ok(out);
+        }
+        if given {
+            let found = self.replace_spans(text, vec![], Some(session), hook)?;
+            return Ok(Self::substitute(text, &found, wrote));
         }
         self.rewrite(text, Some(session), hook, wrote)
     }
@@ -934,15 +938,17 @@ impl Vault {
         self.ids[0].hash_one((session, line.trim()))
     }
 
-    /// Whether every line of `text` is one that a tool returned in the hook session, or one that Claude Code adds: the exit
-    /// code of a command that failed, and the number in front of each line that `Read` returned.
+    /// Whether `text` holds nothing but lines that a tool returned in the hook session. Claude Code puts the exit code of a
+    /// command that failed in front of what it printed.
     pub fn was_given(&self, text: &str, session: &str) -> bool {
-        text.lines().all(|line| {
-            let given = |line: &str| line.trim().is_empty() || self.given.contains(&self.line(session, line));
-            let code = || line.strip_prefix("Exit code ").is_some_and(|code| code.bytes().all(|b| b.is_ascii_digit()));
-            let numbered = || line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(['\t', '→']);
-            given(line) || code() || numbered().is_some_and(given)
-        })
+        let printed = text.strip_prefix("Exit code ").and_then(|rest| rest.split_once('\n')).filter(|(code, _)| code.len() <= 3 && code.bytes().all(|b| b.is_ascii_digit()));
+        printed.map_or(text, |(_, printed)| printed).lines().all(|line| line.trim().is_empty() || self.given.contains(&self.line(session, line)))
+    }
+
+    /// Notes the lines of a file as `Read` shows them to the model: each with its number and a tab in front, also the empty one
+    /// after the last line break.
+    pub fn numbered(&self, content: &str, first: u64, session: &str, delivery: &mut HookDelivery) {
+        delivery.lines.extend(content.split('\n').zip(first..).map(|(line, n)| self.line(session, &format!("{n}\t{line}"))));
     }
 
     /// Hands the placeholders of a request that Claude Code sends itself to its hook session.

@@ -282,7 +282,7 @@ def judge(p: Provider, turns: int, kind: str, shown: bool) -> list[str]:
         # The places that this check is about have to be there.
         places = {"a note about a changed file": '"type":"edited_text_file"', "a file named with @ or attached after /compact": '"type":"file"', "a compaction": '"isCompactSummary":true'}
         wrong += [f"the session has no {what}" for what, mark in places.items() if mark not in p.kept]
-        if ("holdback checks only what tools return" in p.kept) == shown:
+        if ("checks only what tools return" in p.kept) == shown:
             wrong.append("the user is told that requests go out unseen, but they do not" if shown else "the user is not told that requests go out unseen")
     else:
         fixed = [name for name in p.called if tools[name] in FIXED and name not in ("Bash in the background", "A notice", "A failed command with its own file")]

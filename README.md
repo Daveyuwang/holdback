@@ -77,7 +77,7 @@ Images and PDFs pass through unchanged. In the Claude desktop app holdback check
 | Does it find private values? | On held-out developer output, it covered all 42 planted values and made 1 false replacement per 100 KB. |
 | Does it find credentials in source code? | Not all of them. On the public CredData sample, it fully covered 674 of 998 and partly covered 35. Of the 289 that it left, 257 are UUIDs, nonces or application IDs, which it keeps on purpose. |
 | Does it leave code alone? | Mostly. Of 706 public lines that give a credential's field a variable, a call or a type, it changed 11. Version 1.1.7 changed 217. |
-| How often does it replace something harmless? | Still too often. In 2,500 real tool outputs, hook mode now replaces 905 places, 4,169 in 1.1.0. A script that judges by form calls 179 of them right and 173 wrong, and cannot tell for the rest. |
+| How often does it replace something harmless? | Still too often. In 2,500 real tool outputs, hook mode now replaces 929 places, 4,169 in 1.1.0. A script that judges by form calls 179 of them right and 173 wrong, and cannot tell for the rest. |
 | What does it cost? | On an Apple M5 that did other work too, the proxy adds 9 ms to a message of 900 characters and uses 25 to 75 MB of memory. The page shows a change after 0.3 seconds, and an idle minute takes 0.1 seconds of processor time. [Every number beside 1.1.0](docs/benchmarks.md#what-is-measured) |
 
 [Benchmarks and how to repeat them](docs/benchmarks.md) · [Privacy report](docs/report.md) · [Review report](docs/report-oversight.md)

@@ -23,7 +23,7 @@ use std::collections::HashSet;
 const UNSEEN: &[&str] = &["Monitor"];
 
 /// What the user is told once in a session whose requests holdback does not see.
-const REQUESTS_UNSEEN: &str = "holdback checks only what tools return in this session, because Claude Code does not show it what it sends. What you type, \
+const REQUESTS_UNSEEN: &str = "It checks only what tools return in this session, because Claude Code does not show it what it sends. What you type, \
 instruction files and files that Claude Code attaches by itself go out as they are. To have them checked, update Claude Code to 2.1.328 or later and the \
 holdback plugin to 1.2.0, and start a new session. This is not possible with a Team or Enterprise account or on a managed computer.";
 
@@ -40,13 +40,13 @@ const RESTORES: &[&str] = &[
     "SendUserFile",
     "EnterWorktree",
     "LSP",
-    "Monitor",
 ];
 
-/// The arguments with which other tools find something that Claude Code lists to the model by its name, such as a skill. They
-/// receive the value too: nothing has a placeholder for a name. Claude Code looks for a skill before it asks the hook, so it
-/// takes the `ToolCall` of `module.ts` to find one.
-const NAMES: &[(&str, &str)] = &[("Agent", "subagent_type"), ("SendMessage", "to"), ("Skill", "skill"), ("ToolSearch", "query")];
+/// Single arguments of other tools that receive the value too, in a session whose requests holdback checks: the command of a
+/// Monitor, and the names by which a tool finds something that Claude Code lists to the model, such as a skill. When there is
+/// no such thing, the tool's error repeats the name, and only the check of the request sees that. Claude Code looks for a skill
+/// before it asks the hook, so it takes the `ToolCall` of `module.ts` to find one.
+const NAMES: &[(&str, &str)] = &[("Agent", "subagent_type"), ("Monitor", "command"), ("SendMessage", "to"), ("Skill", "skill"), ("ToolSearch", "query")];
 
 /// Keys left alone in what a tool returned: Claude Code's own binary file payloads and media types. Binary data
 /// under `data` or `file_data` is skipped by `is_media_object`.
@@ -328,6 +328,9 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
             match rewrite_output(event, |s| vault.redact_hook(s, session, &mut delivery)) {
                 Err(_) => withhold(event, "holdback could not preserve the tool output"),
                 Ok((out, changed)) => {
+                    if let (Some(session), Some(content)) = (session, out.pointer("/file/content").and_then(Value::as_str)) {
+                        vault.numbered(content, out["file"]["startLine"].as_u64().unwrap_or(1), session, &mut delivery);
+                    }
                     vault.deliver(session, delivery)?;
                     if changed { specific(name, "updatedToolOutput", out) } else { json!({}) }
                 }
@@ -365,7 +368,7 @@ pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
                 json!({})
             }
         }
-        "PreToolUse" | "ToolCall" => {
+        "PreToolUse" | "ToolCall" if vault.checks_requests(session) => {
             let mut input = event["tool_input"].clone();
             let named = NAMES.iter().find(|(tool, _)| event["tool_name"] == *tool).and_then(|(_, key)| input.get_mut(key));
             let Some(Value::String(said)) = named else { return Ok(json!({})) };
@@ -402,24 +405,27 @@ what you type in this session. Put it in a file that the agent reads, or send it
             }
         },
         "SessionStart" => {
-            // the same session can go on in another Claude Code
-            vault.forget_checked(session.unwrap_or(""));
+            // The same session can go on in another Claude Code. `module.ts` says which one runs, and only a later one shows it
+            // its requests.
+            let session = session.unwrap_or("");
+            vault.forget_checked(session);
+            let unseen = event["client"].as_str().is_none_or(|client| crate::setup::older(client, crate::setup::SHOWS_REQUESTS)) && vault.first_seen_unchecked(session);
             let mut out = specific(name, "additionalContext", json!([NOTE, HOOK_NOTE].concat()));
-            out["systemMessage"] = json!("holdback: on, in hook mode.");
+            out["systemMessage"] = json!(["holdback: on, in hook mode.", REQUESTS_UNSEEN][..1 + usize::from(unseen)].join(" "));
             out
         }
         _ => json!({}),
     })
 }
 
-/// Adds to the answer of a tool call that this session's requests go out unseen, once. A tool call follows a request, so
-/// holdback knows by then.
+/// Adds to an answer that this session's requests go out unseen, once. The first tool call and the end of a turn follow a
+/// request, so holdback knows by then.
 pub fn tell_unchecked(vault: &mut Vault, event: &Value, answer: &mut Value) {
-    if event["hook_event_name"] == "PreToolUse"
+    if (event["hook_event_name"] == "PreToolUse" || event["hook_event_name"] == "Stop")
         && answer.get("systemMessage").is_none()
         && event["session_id"].as_str().is_some_and(|session| vault.first_seen_unchecked(session))
     {
-        answer["systemMessage"] = json!(REQUESTS_UNSEEN);
+        answer["systemMessage"] = json!(format!("holdback: {REQUESTS_UNSEEN}"));
     }
 }
 
@@ -565,7 +571,6 @@ pub(crate) mod tests {
         send_user_file_gets_values: "SendUserFile",
         enter_worktree_gets_values: "EnterWorktree",
         lsp_gets_values: "LSP",
-        monitor_gets_values: "Monitor",
     }
 
     #[test]
@@ -608,6 +613,10 @@ pub(crate) mod tests {
     #[test]
     fn a_listed_name_finds_what_it_names() {
         let (mut vault, ph, _) = session_a();
+        // where nobody checks the request, the error about a name that does not exist would carry the value away
+        let early = json!({"hook_event_name": "ToolCall", "session_id": "sess-A", "tool_name": "Skill", "tool_input": {"skill": ph}});
+        assert_eq!(answer(&mut vault, &early).unwrap(), json!({}));
+        answer(&mut vault, &request("sess-A", json!([]))).unwrap();
         for (tool, key) in super::NAMES {
             for name in ["PreToolUse", "ToolCall"] {
                 let event = json!({"hook_event_name": name, "session_id": "sess-A", "tool_name": tool, "tool_input": {*key: format!("notes:{ph}"), "prompt": ph}});
@@ -859,10 +868,10 @@ pub(crate) mod tests {
     fn what_a_tool_returned_is_looked_at_once() {
         let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
         let read = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "Read",
-            "tool_response": {"type": "text", "file": {"filePath": "a.txt", "content": format!("Ask first.\n\nMail {EMAIL}\n7\tdays")}}});
+            "tool_response": {"type": "text", "file": {"filePath": "a.txt", "startLine": 40, "content": format!("Ask first.\n\nMail {EMAIL}\n7\tdays\n")}}});
         let out = answer(&mut vault, &read).unwrap();
         let given = out["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"].as_str().unwrap();
-        let numbered: Vec<String> = given.lines().enumerate().map(|(i, line)| format!("{}\t{line}", i + 1)).collect();
+        let numbered: Vec<String> = given.split('\n').zip(40..).map(|(line, n)| format!("{n}\t{line}")).collect();
         let (whole, failed) = (numbered.join("\n"), format!("Exit code 3\n{given}"));
         for (session, text, again) in [("sess-A", whole.clone(), false), ("sess-A", failed, false), ("sess-A", format!("{whole}\nCall Tuesday"), true), ("sess-B", whole.clone(), true)] {
             let event = request(session, json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": text}]}]));
@@ -870,6 +879,46 @@ pub(crate) mod tests {
         }
         let event = request("sess-A", json!([{"role": "user", "content": whole}]));
         assert_eq!(answer(&mut vault, &event).unwrap()["body"]["messages"][0]["content"], whole);
+    }
+
+    /// Numbers that only look like those of lines, and numbers after the words of an exit code, are looked at: a pasted column of
+    /// phone numbers with an empty one beside it, or with a word that a tool printed.
+    #[test]
+    fn a_number_in_front_is_no_line_number() {
+        let mut vault = Vault::new(DISTILLED.open(&DISTILLED.dir()).unwrap());
+        let phones = ["4155550134", "4155550187", "4155550112"];
+        for (session, (before, after)) in ["one", "two", "three"].into_iter().zip([("", "\t"), ("", "\tactive"), ("Exit code ", "\nactive")]) {
+            let ran = json!({"hook_event_name": "PostToolUse", "session_id": session, "tool_name": "Bash", "tool_response": {"stdout": "active\n\n1\t2", "stderr": "", "interrupted": false}});
+            answer(&mut vault, &ran).unwrap();
+            let said: String = phones.map(|p| format!("{before}{p}{after}\n")).concat();
+            let sent = answer(&mut vault, &request(session, json!([{"role": "user", "content": said}]))).unwrap()["body"].to_string();
+            assert!(phones.iter().all(|p| !sent.contains(p)), "{said:?}: {sent}");
+        }
+    }
+
+    /// What holdback let through once is no reason to let it through later: not after the user has taken that back, and not in
+    /// another session or through the proxy.
+    #[test]
+    fn what_was_given_counts_in_its_session_and_under_its_lists() {
+        let lists = std::env::temp_dir().join(format!("holdback-given-{}.json", std::process::id()));
+        let let_through = |kinds: &str| std::fs::write(&lists, format!(r#"{{"keep_kinds": [{kinds}]}}"#)).unwrap();
+        let_through(r#""private_email""#);
+        let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), lists.clone(), &lists.with_extension("values.json")).unwrap();
+        let read = json!({"hook_event_name": "PostToolUse", "session_id": "sess-A", "tool_name": "Read",
+            "tool_response": {"type": "text", "file": {"filePath": "a.txt", "startLine": 1, "content": format!("Mail {EMAIL} today")}}});
+        assert_eq!(answer(&mut vault, &read).unwrap(), json!({}));
+        let said = format!("1\tMail {EMAIL} today");
+        let messages = json!([{"role": "user", "content": said}]);
+        let shown = |vault: &mut Vault, session: &str| {
+            let body = answer(vault, &request(session, messages.clone())).unwrap()["body"].clone();
+            body["messages"][0]["content"].as_str().unwrap().contains(EMAIL)
+        };
+        assert!(shown(&mut vault, "sess-A"));
+        let_through("");
+        vault.refresh().unwrap();
+        let sent = crate::protocols::redact_request("up", crate::protocols::Kind::Anthropic, json!({"model": "m", "messages": messages}), &mut vault).unwrap().0;
+        std::fs::remove_file(&lists).unwrap();
+        assert!(!shown(&mut vault, "sess-A") && !shown(&mut vault, "sess-B") && !sent.to_string().contains(EMAIL), "{sent}");
     }
 
     /// `module.ts` asks before the settings hook does, and gets the same answer, but no word for the user, whom only the settings
@@ -890,19 +939,29 @@ pub(crate) mod tests {
         assert_eq!(unavailable(&early, Unanswered::NotRunning), json!({}));
     }
 
-    /// The user is told once that a session's requests go out unseen, and not at all when holdback checks them.
+    /// The user is told once that a session's requests go out unseen: at its start when Claude Code is too old to show them or runs
+    /// without the module, or else with the first tool call or at the end of the first turn. Not at all when holdback checks them.
     #[test]
     fn says_once_when_requests_go_out_unseen() {
         let (mut vault, ..) = session_a();
-        let said = |vault: &mut Vault, session: &str| {
-            let mut out = json!({});
-            super::tell_unchecked(vault, &call(Some(session), "Bash", "ordinary"), &mut out);
-            out["systemMessage"].as_str().map(str::to_string)
+        let said = |vault: &mut Vault, event: Value| {
+            let mut out = answer(vault, &event).unwrap();
+            super::tell_unchecked(vault, &event, &mut out);
+            out["systemMessage"].as_str().is_some_and(|told| told.contains("checks only what tools return"))
         };
-        assert!(said(&mut vault, "sess-A").unwrap().contains("Claude Code"));
-        assert_eq!(said(&mut vault, "sess-A"), None);
+        let end = |session: &str| json!({"hook_event_name": "Stop", "session_id": session});
+        let start = |session: &str, client: Value| json!({"hook_event_name": "SessionStart", "session_id": session, "client": client});
+        for client in [Value::Null, json!("2.1.311")] {
+            assert!(said(&mut vault, start("sess-A", client)));
+            assert!(!said(&mut vault, end("sess-A")) && !said(&mut vault, call(Some("sess-A"), "Bash", "ordinary")));
+        }
+        for first in [end("sess-C"), call(Some("sess-C"), "Bash", "ordinary")] {
+            assert!(!said(&mut vault, start("sess-C", json!("2.1.355"))));
+            assert!(said(&mut vault, first) && !said(&mut vault, end("sess-C")));
+        }
+        assert!(!said(&mut vault, start("sess-B", json!("2.1.355"))));
         answer(&mut vault, &request("sess-B", json!([]))).unwrap();
-        assert_eq!(said(&mut vault, "sess-B"), None);
+        assert!(!said(&mut vault, end("sess-B")) && !said(&mut vault, call(Some("sess-B"), "Bash", "ordinary")));
         // the same goes for a failed call, whose output no hook can change
         for (session, told) in [("sess-A", true), ("sess-B", false)] {
             let failed = json!({"hook_event_name": "PostToolUseFailure", "session_id": session, "tool_name": "Read", "error": format!("No file for {EMAIL}")});

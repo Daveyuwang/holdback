@@ -42,6 +42,7 @@
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 15}]}
     ],
     "Stop": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"", "timeout": 120}]},
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\"", "timeout": 30}]},
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/next.sh\" wait", "asyncRewake": true, "timeout": 86400}]}
     ],

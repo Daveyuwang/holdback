@@ -377,11 +377,15 @@ async function moving(bin, chrome) {
     await sleep(3000);
     await p.cdp("Performance.enable");
     const spent = async () => (await p.cdp("Performance.getMetrics")).result.metrics.find((m) => m.name === "TaskDuration").value;
-    const from = await spent();
-    await sleep(10_000);
-    const ms = (await spent()) - from;
+    // Ten seconds hold a tenth of a second of work, and one of them can differ from the next by half.
+    const times = [];
+    for (let i = 0; i < 3; i++) {
+      const from = await spent();
+      await sleep(10_000);
+      times.push((await spent()) - from);
+    }
     await p.close();
-    return ms * 6000;
+    return times.sort((a, b) => a - b)[1] * 6000;
   } finally {
     await bench.stop();
   }

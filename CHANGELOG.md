@@ -2,8 +2,8 @@
 
 ## 1.2.0
 
-A milestone. In the Claude desktop app holdback now checks everything that is sent, not only what tools return, and its list
-of open things has been checked on real sessions.
+A milestone. In the Claude desktop app holdback now checks each request as a whole, not only what tools return, and its list of
+open things has been checked on real sessions.
 
 - **Hook mode checks whole requests.** It is the only protection in the Claude desktop app, and until now it saw nothing but
   what tools return. What you type, your instruction files, skills, errors and the files that Claude Code attaches by itself
@@ -11,8 +11,8 @@ of open things has been checked on real sessions.
   holdback would have replaced. Now the plugin shows holdback each request before Claude Code sends it, and one that holdback
   cannot check is not sent. [Hook mode](docs/en/claude-code.md#hook-mode)
 - **It says when it cannot.** This takes Claude Code 2.1.328 or later, and Claude Code does not offer it with a Team or
-  Enterprise account. There holdback checks what tools return, as before, and tells you so. What a failed `Bash` command
-  printed is now checked there too.
+  Enterprise account. There holdback checks what tools return, as before, and tells you so once. What a failed `Bash`
+  command printed is now checked there too, [with a few exceptions](docs/en/claude-code.md#when-holdback-cannot-see-the-requests).
 - **`Monitor` works, and so do keys that you type.** Where whole requests are checked, a key in a message is replaced instead
   of stopped. Only a first message with a key in it still is, because holdback does not know yet whether it will see it.
 - **Edits of lines with private values work.** Claude Code looks for the old text of an edit in the file before it asks a

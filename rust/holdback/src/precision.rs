@@ -105,7 +105,7 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?:^|[\s"'=(])(/(?:opt|usr(?!/home/)|etc|dev|Library|Applications|System|nix|bin|sbin)(?:/[^\s"',;]+)+)"#,
         // seconds or milliseconds since 1970 under a key that names a time
         r#"(?i)"[\w-]*(?:time|timestamp|_at)":\s*(\d{9,13})\b"#,
-        r#""\w*[a-z]At":\s*(\d{9,13})\b"#,
+        r#""\w*[a-z]At":\s*(1[5-9]\d{8}(?:\d{3})?)\b"#,
         // a package name in a manifest or lockfile: `name = "x"`, or a line that is only a quoted name
         r#"(?m)^name = "([a-z0-9][a-z0-9_.-]*)""#,
         r#"(?m)^\s*"([a-z0-9][a-z0-9_.-]*)(?: [^"\n]*)?",?$"#,
@@ -122,7 +122,7 @@ static STRUCTURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // the number of a run, a job or a build: `gh run view 12345678901`
         r"(?i)\b(?:run|job|build|pipeline)(?: (?:view|watch|rerun|cancel|download))? #?(\d{6,12})\b",
         // the same in the table of `gh run list`, and a number under a key that names a size or the start of a random run
-        r"\b(?:push|pull_request|workflow_dispatch|schedule|release|queued|in_progress|completed)[ \t]+(\d{9,12})\b",
+        r"\t(?:push|pull_request|workflow_dispatch|schedule|release)\t(\d{9,12})\t",
         r#""(?:seed|size|bytes|duration|offset|length|width|height|frames?)":\s*(\d{1,13})\b"#,
         // a license named after the word license
         r"(?i)\blicen[sc]e\b[^\n]{0,16}?\b(MIT|ISC|0BSD|Zlib|Unlicense|Apache-2\.0|BSD-[23]-Clause|MPL-2\.0|L?GPL-[23]\.[01](?:-only|-or-later)?)\b",
@@ -256,15 +256,20 @@ static FLOAT_NUM: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:0|[1-9]\d{0,5})\.\
 /// Numeric timestamps, durations, decimals and ranges mistaken for URLs (`99`, `99.99`, `12.34-56.78`), not
 /// multi-dot SSNs (`179.03.7418`), dotted phone numbers or IP addresses (`203.0.113.42`).
 static NUMERIC_URL: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{1,5}(?:\.\d{1,4})?(?:-\d{1,5}(?:\.\d{1,4})?)?$"));
-/// Numbers of a table or a list: decimals only, as `10.433 14.533`, or any numbers beside one like `607.2`. A phone number may be
-/// written with points too, as `+44 20.7946 0958`, but no group of it has one digit.
+/// Numbers of a table or a list: decimals only, as `10.433 14.533`, or numbers of up to five digits beside one like `607.2`. A phone
+/// number may be written with points too, as `+44 20.7946.0958`, but no group of it has one digit.
 static TABLE_NUMBERS: LazyLock<Regex> = LazyLock::new(|| {
     let row = |number: &str| format!(r"{number}(?:(?: ?[,;|/-] ?| ){number}){{0,40}}");
-    re(&format!(r"^(?:{}|(?=(?:[^.]|\.\d{{2}})*\.\d(?!\d)){})$", row(r"\d{1,4}\.\d{1,3}"), row(r"\d{1,7}(?:\.\d{1,3})?")))
+    re(&format!(r"^(?:{}|(?=(?:[^.]|\.\d{{2}})*\.\d(?!\d)){})$", row(r"\d{1,4}\.\d{1,3}"), row(r"\d{1,5}(?:\.\d{1,3})?")))
 });
+/// What follows the colon of a time in a row of `ps`: the seconds, the share of the processor, and the memory in KB.
+static PROCESS_ROW: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{2}(?:\.\d{2})? +\d{1,4}\.\d +\d{1,8}$"));
 /// Two numbers in brackets, one of them below zero: `[48.13, -1.57]` is a place.
 static PLACE: LazyLock<Regex> = LazyLock::new(|| re(r"[\[(][+-]?\d{1,3}\.\d+, ?-\d{1,3}\.\d|[\[(]-\d{1,3}\.\d+, ?\d{1,3}\.\d"));
-static ON_THE_MAP: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)lat|lon|lng|gps|coord|geo|location|address|street|phone|tel|mobile|fax"));
+/// Words before a number that is a place or a way to reach somebody.
+static ON_THE_MAP: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)lat|lon|lng|gps|coord|geo|location|address|street|phone|tel|mobile|fax|\b(?:home|house|hotel|office|map|live[sd]?|living|stay\w*|meet\w*|pick\w*|park\w*|visit\w*|near|where|place|call\w*|dial\w*|text(?:ed)?)\b")
+});
 /// An IBAN, also in groups of four as it is printed.
 static IBAN: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b"));
 pub static CONSTANT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"));
@@ -715,15 +720,20 @@ fn decimal_float(text: &str, start: usize, end: usize, min_frac: usize) -> bool 
         && !SECRET_NEAR.is_match(line).unwrap_or(false)
 }
 
-/// Whether `start..end` is one of the numbers of a table, or some of them in a row.
-fn table_numbers(text: &str, start: usize, end: usize) -> bool {
+/// Whether `start..end` is one of the numbers of a table, or some of them in a row. A line that also names somebody holds what
+/// belongs to that person: an account and its balance.
+fn table_numbers(text: &str, start: usize, end: usize, spans: &[Span]) -> bool {
     let row = |c: char| !(c.is_ascii_digit() || matches!(c, '.' | ' ' | ','));
     let (from, to) = (since_last(text, start, row), until_next(text, end, row));
     let line = chars_before(text, start, 32).rsplit('\n').next().unwrap_or_default();
-    TABLE_NUMBERS.is_match(text[from..to].trim_matches(['.', ' ', ','])).unwrap_or(false)
-        && !text[..from].ends_with('+')
+    let numbers = text[from..to].trim_matches(['.', ' ', ',']);
+    let (whole_from, whole_to) = (since_last(text, start, |c| c == '\n'), until_next(text, end, |c| c == '\n'));
+    let time = text[..from].strip_suffix(':').is_some_and(|before| before.ends_with(|c: char| c.is_ascii_digit()));
+    (TABLE_NUMBERS.is_match(numbers).unwrap_or(false) || time && PROCESS_ROW.is_match(numbers).unwrap_or(false))
+        && !text[..from].ends_with(['+', '-'])
         && !PLACE.is_match(&text[text.floor_char_boundary(start.saturating_sub(12))..text.floor_char_boundary(end + 12)]).unwrap_or(false)
         && ![&*NUMBER_NAMED, &*SECRET_NEAR, &*ON_THE_MAP].iter().any(|named| named.is_match(line).unwrap_or(false))
+        && !spans.iter().any(|s| s.label == "private_person" && s.start < whole_to && whole_from < s.end)
 }
 
 /// Ordinary words that the detector sometimes takes for a name when they stand alone, as the value of a field or a cell of a
@@ -964,7 +974,7 @@ pub fn refine_with(text: &str, spans: &[Span], found: TextRules) -> Vec<Span> {
             if known(stripped) || known(word_around(text, at.0, at.1)) {
                 continue;
             }
-            if matches!(sp.label.as_str(), "private_address" | "private_url" | "private_phone" | "account_number") && table_numbers(text, at.0, at.1) {
+            if matches!(sp.label.as_str(), "private_address" | "private_url" | "private_phone" | "account_number") && table_numbers(text, at.0, at.1, spans) {
                 continue;
             }
             // a short number that is no group of a longer one: nothing beside it has a digit
@@ -1606,6 +1616,14 @@ mod tests {
             ("Phone: +49.30-901-8200, ask for the desk", "30-901-8200"),
             ("Tel. 0161 496.000 21", "0161 496"),
             ("Meet at [48.137, -11.575] at noon", "48.137, -11.575"),
+            ("We live at 48.137, 11.575 since May.", "48.137, 11.575"),
+            ("Home: 48.137, 11.575", "48.137, 11.575"),
+            ("Pick her up at [48.137, 11.575] at noon", "48.137, 11.575"),
+            ("callback completed 4155550134", "4155550134"),
+            ("status      to\ncompleted   4155550187\ncompleted   4155550134", "4155550187"),
+            ("name,account,balance\nJordan Hale,1234567,1200.5\nPriya Natarajan,7654321,80.0", "1234567"),
+            ("name, account, balance\nJordan Hale, 1234567, 1200.5\nPriya Natarajan, 7654321, 80.0", "7654321"),
+            ("12-34-56 1234567 20.5", "1234567"),
             ("{\"user\": \"snap\", \"plan\": \"pro\"}", "snap"),
             ("cd /Users/hkovacs/code", "hkovacs"),
             ("-rw-r--r--  1 hkovacs  staff  587 Dec 24 07:18 notes.md", "hkovacs"),

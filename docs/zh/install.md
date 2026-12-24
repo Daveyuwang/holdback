@@ -55,6 +55,8 @@ Claude Code 插件也要更新，并重启已经打开的会话：
 claude plugin marketplace update holdback && claude plugin update holdback@holdback
 ```
 
+插件和代理都是 1.2.0 或更新的版本时，钩子模式才会检查完整请求。旧代理还在运行时，新会话会说明这一点，holdback 只检查工具返回的内容。
+
 ## 后台服务
 
 走代理的 agent 需要代理一直运行，所以 `holdback init` 会安装一个服务：macOS 用 LaunchAgent，Linux 用 `systemd --user`。`holdback service status`、`install` 和 `uninstall` 用来管理它。也可以用 `holdback serve` 在终端里启动代理。
