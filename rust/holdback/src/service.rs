@@ -324,6 +324,13 @@ async fn wait_for_proxy(port: u16, wait: Duration) -> bool {
     crate::running(port).await.is_some()
 }
 
+/// What to say of a service whose program is no longer there. Releases before 1.1.9 wrote the folder of one version,
+/// which Homebrew removes at the next upgrade.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn gone(exe: PathBuf) -> String {
+    format!("it starts {}, which is gone, so no proxy will run after the next login", exe.display())
+}
+
 pub async fn status(port: u16) -> ServiceReport {
     let proxy_running = crate::running(port).await.is_some();
     #[cfg(target_os = "macos")]
@@ -332,13 +339,13 @@ pub async fn status(port: u16) -> ServiceReport {
         let installed = path.is_file();
         let active = !no_ctl() && gui_domain().is_ok_and(|d| launchd_loaded(&d));
         let mut notes = vec![];
-        if installed
-            && let Ok(text) = std::fs::read_to_string(&path)
-            && let Some(p) = parse_plist_port(&text)
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if let Some(p) = parse_plist_port(&text)
             && p != port
         {
             notes.push(format!("LaunchAgent is configured for port {p}, not {port}"));
         }
+        notes.extend(plist_exe(&text).filter(|exe| !exe.is_file()).map(gone));
         let status = match (installed, active) {
             (true, true) => "running",
             (true, false) => "installed (not loaded)",
@@ -361,13 +368,13 @@ pub async fn status(port: u16) -> ServiceReport {
         let installed = path.is_file();
         let active = !no_ctl() && systemd_active();
         let mut notes = vec![];
-        if installed
-            && let Ok(text) = std::fs::read_to_string(&path)
-            && let Some(p) = parse_unit_port(&text)
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if let Some(p) = parse_unit_port(&text)
             && p != port
         {
             notes.push(format!("systemd unit is configured for port {p}, not {port}"));
         }
+        notes.extend(unit_exe(&text).filter(|exe| !exe.is_file()).map(gone));
         let status = match (installed, active) {
             (true, true) => "running",
             (true, false) => "installed (not active)",
@@ -400,7 +407,10 @@ pub async fn status(port: u16) -> ServiceReport {
 }
 
 pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
-    let exe = std::env::current_exe()?.canonicalize().unwrap_or(std::env::current_exe()?);
+    let exe = crate::upgrade::program()?;
+    // A service that runs already goes on with the program it started, which an upgrade may have replaced.
+    let running = crate::running(port).await;
+    let same = running.as_ref().is_none_or(|st| st["version"] == crate::setup::VERSION);
     let env = safe_env();
 
     #[cfg(target_os = "macos")]
@@ -415,7 +425,7 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
         let already_loaded = !no_ctl() && domain.as_deref().is_some_and(launchd_loaded);
 
         if dry_run {
-            let st = if unchanged && already_loaded {
+            let st = if unchanged && already_loaded && same {
                 "already"
             } else if existed {
                 "would update"
@@ -438,7 +448,7 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
             let _ = std::fs::create_dir_all(parent);
         }
         let changed = crate::setup::safe_write(&path, &content, 0o644)?;
-        if unchanged && already_loaded {
+        if unchanged && already_loaded && same {
             return Ok(ServiceReport {
                 platform: "launchd",
                 status: "already".into(),
@@ -493,9 +503,15 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
             });
         };
 
-        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{MACOS_LABEL}")]).output();
-        let boot = Command::new("launchctl").args(["bootstrap", &domain, &path.display().to_string()]).output()?;
-        if !boot.status.success() {
+        let target = format!("{domain}/{MACOS_LABEL}");
+        let launchctl = |args: &[&str]| Command::new("launchctl").args(args).output();
+        // the same service with another program needs only a restart
+        let mut boot = if unchanged && already_loaded { launchctl(&["kickstart", "-k", &target]).ok() } else { None };
+        if !boot.as_ref().is_some_and(|o| o.status.success()) {
+            let _ = launchctl(&["bootout", &target]);
+            boot = Some(launchctl(&["bootstrap", &domain, &path.display().to_string()])?);
+        }
+        if let Some(boot) = boot.filter(|o| !o.status.success()) {
             let err = String::from_utf8_lossy(&boot.stderr).trim().to_string();
             return Ok(ServiceReport {
                 platform: "launchd",
@@ -539,7 +555,7 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
         let already_active = !no_ctl() && systemd_active();
 
         if dry_run {
-            let st = if unchanged && already_active {
+            let st = if unchanged && already_active && same {
                 "already"
             } else if existed {
                 "would update"
@@ -559,7 +575,7 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
         }
 
         let changed = crate::setup::safe_write(&path, &content, 0o644)?;
-        if unchanged && already_active {
+        if unchanged && already_active && same {
             return Ok(ServiceReport {
                 platform: "systemd",
                 status: "already".into(),
@@ -602,7 +618,7 @@ pub async fn install(port: u16, dry_run: bool) -> Result<ServiceReport> {
 
         let reload = Command::new("systemctl").args(["--user", "daemon-reload"]).output();
         let enable = Command::new("systemctl").args(["--user", "enable", "--now", LINUX_UNIT]).output();
-        let restart = if changed && already_active {
+        let restart = if (changed || !same) && already_active {
             Some(Command::new("systemctl").args(["--user", "restart", LINUX_UNIT]).output())
         } else {
             None
@@ -792,5 +808,66 @@ mod tests {
         assert_eq!(unit_exe(&unit).as_deref(), Some(exe), "doctor reads the service's binary back");
         let odd = Path::new(r#"/opt/hb co/"x" 100% \y/holdback"#);
         assert_eq!(unit_exe(&render_linux_unit(odd, 18787, &[])).as_deref(), Some(odd));
+    }
+
+    /// Homebrew removes the folder of the version that a service names. The service then says so, and `holdback doctor`
+    /// with it.
+    #[test]
+    fn a_service_whose_program_is_gone_says_so() {
+        crate::tests::run_child_in("service::tests::child_a_program_that_is_gone", &std::env::temp_dir().join(format!("hb-service-gone-{}", std::process::id())), &[("HOLDBACK_NO_SERVICE_CTL", "1")]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_service_whose_program_is_gone_says_so"]
+    async fn child_a_program_that_is_gone() {
+        crate::tests::in_child();
+        let write = |exe: &Path| {
+            #[cfg(target_os = "macos")]
+            let (path, text) = (macos_plist_path(&home()), render_macos_plist(exe, 18993, Path::new("/tmp/holdback.log"), &[]));
+            #[cfg(target_os = "linux")]
+            let (path, text) = (linux_unit_path(&home()), render_linux_unit(exe, 18993, &[]));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(&std::env::current_exe().unwrap());
+        assert!(status(18993).await.notes.is_empty());
+        write(Path::new("/opt/homebrew/Cellar/holdback/1.0.0/bin/holdback"));
+        let notes = status(18993).await.notes;
+        assert!(notes.len() == 1 && notes[0].contains("Cellar/holdback/1.0.0/bin/holdback, which is gone"), "{notes:?}");
+        // Installing it again names this program.
+        let done = install(18993, false).await.unwrap();
+        assert!(done.status == "updated" && status(18993).await.notes.is_empty(), "{done:?}");
+    }
+
+    /// `holdback service install` is what holdback names to bring a running proxy to the installed version. The service's
+    /// file is the same then, and the service runs, so only the proxy's version tells that it needs a restart.
+    #[test]
+    fn installing_the_service_again_restarts_another_version() {
+        crate::tests::run_child_in("service::tests::child_installs_again", &std::env::temp_dir().join(format!("hb-service-again-{}", std::process::id())), &[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by installing_the_service_again_restarts_another_version"]
+    async fn child_installs_again() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::tests::in_child();
+        // stand-ins for the service managers, which write down what they are asked and say yes
+        let (bin, log) = (home().join("bin"), home().join("asked"));
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["launchctl", "systemctl"] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display())).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // SAFETY: this process runs this one test, and nothing else reads its environment now.
+        unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display())) };
+        let asked = || std::fs::read_to_string(&log).unwrap_or_default();
+        for (runs, again) in [(crate::setup::VERSION, false), ("1.1.4", true)] {
+            let port = crate::tests::proxy_of(runs).await;
+            install(port, false).await.unwrap();
+            let _ = std::fs::remove_file(&log);
+            let done = install(port, false).await.unwrap();
+            let restarts = asked().lines().filter(|l| l.contains("kickstart -k") || l.contains("restart")).count();
+            assert_eq!((done.status.as_str(), restarts), if again { ("updated", 1) } else { ("already", 0) }, "{runs}");
+        }
     }
 }

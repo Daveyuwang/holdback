@@ -1,6 +1,7 @@
 """Offline checks for the scores used in the public and session benchmarks."""
 import io
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ import latency
 import oversight_eval
 import public_eval
 import review_eval
+import scorecard
 from families import Task
 
 
@@ -135,3 +137,22 @@ class BenchmarkChecks(unittest.TestCase):
                     self.assertEqual(credential_eval.measure([case], make, lambda _: [{"refined": spans}])[0][0], n)
         self.assertEqual(credential_eval.shown(line, credential_eval.search)[0], "src/a.rs:9:    token: next,\n")
         self.assertIn("\n     token: next,\n+    token: next,\n }\n", credential_eval.shown(line, credential_eval.diff)[0])
+
+    def test_the_table_of_two_releases_asks_for_what_is_measured(self):
+        """Each row names a number that a script keeps, and both pages have one place for each table."""
+        kept = re.findall(r"^  (\w+): \[\"", (scorecard.ROOT / "bench/speed.mjs").read_text(), re.M)
+        known = {f"proxy.{k}" for k in latency.ROWS} | {f"page.{k}" for k in kept}
+        asked = {key for _, _, rows in scorecard.TABLES for key in rows}
+        self.assertEqual({k for k in asked if k.startswith(("proxy.", "page."))} - known, set())
+        old = {"sessions.done": [8, 900], "page.seen": 3612.4, "page.memory": 38.04, "proxy.pictures": None, "proxy.resent": 0.21}
+        new = old | {"sessions.done": [0, 900], "page.enter": 17.0, "proxy.pictures": 8.13}
+        found = {"names": ["1.1.0", "1.1.9"], "got": [old, new], "limits": {"sessions.done": 0, "page.seen": 1200, "page.memory": 90}}
+        en, zh = ("\n".join(scorecard.tables(found, lang)) for lang in ("en", "zh"))
+        for row in ("Finished work shown as open, of 900 sessions | 8 | 0 | 0 |", "From a step of the agent to the page | 3,612 ms | 3,612 ms | 1,200 ms |",
+                    "From a click on another project to its picture | – | 17.0 ms | – |", "Memory of holdback | 38.0 MB | 38.0 MB | 90.0 MB |",
+                    "Request with 5 MB of pictures | refused | 8.1 ms | – |", "The same message again | 0.2 ms | 0.2 ms | – |"):
+            self.assertIn(row, en)
+        self.assertIn("agent 走一步，到页面显示出来 | 3,612 毫秒 | 3,612 毫秒 | 1,200 毫秒 |", zh)
+        for lang, page in scorecard.PAGES.items():
+            for table in scorecard.tables(found, lang):
+                self.assertEqual(page.read_text(encoding="utf8").count(f"\n{table.split(' | ')[0]} |"), 1, table.split(" | ")[0])

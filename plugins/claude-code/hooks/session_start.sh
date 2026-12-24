@@ -19,9 +19,14 @@ case "$ANTHROPIC_BASE_URL" in
      say "holdback: Claude Code is NOT routed through the privacy proxy, so private values are sent as is. Set ANTHROPIC_BASE_URL to $BASE/anthropic in settings.json env." ;;
 esac
 
-ready() { curl --noproxy '*' -fsS "$BASE/_holdback/status" >/dev/null 2>&1; }
-if ready; then
-  say "holdback: on. Private values stay on this machine. Status: $BASE/_holdback"
+status() { curl --noproxy '*' -fsS "$BASE/_holdback/status" 2>/dev/null; }
+if runs=$(status); then
+  # since 1.1.9 a proxy lets a newer program take over by itself
+  runs=$(printf '%s' "$runs" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+  has=$([ -x "$HB" ] && "$HB" --version 2>/dev/null | cut -d' ' -f2)
+  old=
+  case "$runs" in "$has") ;; 0.* | 1.0.* | 1.1.[0-8]) [ -n "$has" ] && old=" The proxy still runs holdback $runs: \`holdback doctor\` says how to restart it." ;; esac
+  say "holdback: on. Private values stay on this machine.$old Status: $BASE/_holdback"
 fi
 [ -x "$HB" ] || say "holdback: the proxy is not running and the holdback command is not installed, so Claude Code cannot reach the model. See the holdback README to install it"
 
@@ -29,7 +34,7 @@ fi
 nohup "$HB" serve --port "$PORT" --startup-log </dev/null >/dev/null 2>&1 &
 i=0
 while [ $i -lt 110 ]; do
-  ready && say "holdback: started. Private values stay on this machine. Status: $BASE/_holdback"
+  status >/dev/null && say "holdback: started. Private values stay on this machine. Status: $BASE/_holdback"
   sleep 1; i=$((i + 1))
 done
 say "holdback: the proxy did not start within 110 s; see $LOG"

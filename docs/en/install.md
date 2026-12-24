@@ -41,11 +41,13 @@ The check fails if the archive changed after the build or was built in another r
 brew upgrade holdback
 ```
 
-Or run the install script again. It restarts a background service that uses the program it replaced. After a Homebrew upgrade, restart the service yourself:
+Or run the install script again, which also restarts the background service. After a Homebrew upgrade, a proxy in the background changes to the new program by itself once it has had no request for an hour. To change it now:
 
 ```bash
 holdback service install
 ```
+
+A proxy older than 1.1.9 needs this command once after the upgrade. With Homebrew this matters most: the older service starts a file in the folder of its own version, and Homebrew removes that folder, so no proxy would run after the next login. `holdback doctor` points out such a service.
 
 Update the Claude Code plugin too, and restart the sessions that are open:
 

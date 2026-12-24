@@ -21,7 +21,7 @@ Doctor ends with one `next:` step. With `--json`, stdout stays parseable and add
 | --- | --- | --- |
 | `ready` | The proxy runs and has seen traffic, or the configured clients need no proxy | `holdback status` shows what was replaced |
 | `port_in_use` | Another program holds the port | Doctor names the `lsof` command that finds it and a free port for `holdback serve --port` and `holdback init --port` |
-| `stale_binary` | The running proxy is another version than this binary | `holdback service install --port <port>` restarts the service with this binary |
+| `stale_binary` | The running proxy is another version than this binary | Since 1.1.9 it changes over by itself after an hour without requests. `holdback service install --port <port>` does it now |
 | `missing_model` | A client needs the proxy and the detector is not cached | `holdback serve --port <port>` downloads it once (about 115 MB); `HF_ENDPOINT` picks a mirror |
 | `missing_key` | Codex is routed to the proxy without an API key | Set the key, or `holdback init --undo --harness codex`. With ChatGPT sign-in, `holdback watch` reviews a session afterwards and protects no request |
 | `proxy_down` | Clients are routed to the proxy and nothing answers | `holdback service install` or `holdback serve` |

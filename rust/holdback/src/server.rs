@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_UPSTREAMS: &[(&str, &str)] = &[
     ("anthropic", "https://api.anthropic.com"),
@@ -75,7 +75,7 @@ struct AppState {
     workers: Vec<Mutex<crate::detect::Detector>>,
     turn: AtomicUsize, // the worker that the next one waits for when all are busy
     upstreams: HashMap<String, String>,
-    client: reqwest::Client,
+    client: Mutex<Upward>,
     usage: Mutex<HashMap<String, usize>>,
     recent: Mutex<VecDeque<Value>>,
     /// Known placeholders that replies held but their requests did not, left as text.
@@ -92,6 +92,40 @@ struct AppState {
     port: u16,
     /// The detector's name, for the public status.
     detector: &'static str,
+}
+
+/// The connections to providers, and when they were last asked for: by the clock that stops while the computer sleeps, and
+/// by the one that goes on.
+struct Upward {
+    client: reqwest::Client,
+    awake: Instant,
+    wall: SystemTime,
+}
+
+/// A connection that a change of the network cut off still looks open, and all requests to a provider share one. When
+/// nothing came over it for `quiet`, the provider has to answer a ping within `wait`. Otherwise its requests fail, and the
+/// client sends them again over a new one instead of waiting for as long as the system does, which can be many minutes.
+fn upward(quiet: Duration, wait: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).http2_keep_alive_interval(quiet).http2_keep_alive_timeout(wait)
+}
+
+impl Upward {
+    fn new() -> Self {
+        // A ping waits behind what is on its way, which on a slow line can be several pictures.
+        let client = upward(Duration::from_secs(20), Duration::from_secs(40)).build().expect("http client");
+        Upward { client, awake: Instant::now(), wall: SystemTime::now() }
+    }
+
+    /// The client lets go of a connection after 90 s without use, by the clock that stops. After a sleep it would send
+    /// the first request over one that the other side has long closed, and wait for an answer, so it starts anew.
+    fn connections(&mut self) -> reqwest::Client {
+        let slept = self.wall.elapsed().unwrap_or_default().saturating_sub(self.awake.elapsed());
+        if slept > Duration::from_secs(30) {
+            *self = Upward::new();
+        }
+        (self.awake, self.wall) = (Instant::now(), SystemTime::now());
+        self.client.clone()
+    }
 }
 
 /// What happened to a request that holdback did not redact.
@@ -189,7 +223,7 @@ fn app_with(vault: Vault, store: PathBuf, upstreams: HashMap<String, String>, se
         turn: AtomicUsize::new(0),
         vault: Arc::new(Mutex::new(vault)),
         upstreams,
-        client: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30)).build().expect("http client"),
+        client: Mutex::new(Upward::new()),
         usage: Mutex::new(HashMap::new()),
         recent: Mutex::new(VecDeque::new()),
         kept: AtomicUsize::new(0),
@@ -342,6 +376,7 @@ async fn reset(State(st): State<Arc<AppState>>, Json(_): Json<Value>) -> Respons
 /// One Claude Code hook event in, the hook's answer out (see hooks.rs). From the first event on, the
 /// placeholder map is saved, because hook-mode placeholders stay in the conversation.
 async fn hook(State(st): State<Arc<AppState>>, Json(Checked(event)): Json<Checked>) -> Response {
+    crate::upgrade::used();
     let (state, t0) = (st.clone(), Instant::now());
     let answered = tokio::task::spawn_blocking(move || {
         let mut v = informed(&state, |_| crate::hooks::texts(&event))?;
@@ -566,6 +601,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
     if method == Method::OPTIONS {
         return StatusCode::NO_CONTENT.into_response();
     }
+    crate::upgrade::used();
     let path = uri.path().trim_start_matches('/');
     let (name, rest) = path.split_once('/').unwrap_or((path, ""));
     let Some(base) = st.upstreams.get(name) else {
@@ -613,7 +649,8 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
         (body, scope) = (Bytes::from(r.body), r.scope);
     }
 
-    let mut req = st.client.request(method, &url).header("accept-encoding", "identity").body(body);
+    let client = st.client.lock().connections();
+    let mut req = client.request(method, &url).header("accept-encoding", "identity").body(body);
     for (k, v) in headers.iter() {
         if !DROP_REQ.contains(&k.as_str()) {
             req = req.header(k, v);
@@ -673,6 +710,7 @@ async fn proxy(State(st): State<Arc<AppState>>, method: Method, uri: Uri, header
                 let _ = tx.send(Err(std::io::Error::other("the upstream stream failed"))).await;
                 break 'stream;
             };
+            crate::upgrade::used();
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -779,6 +817,68 @@ mod tests {
         let app = app_with(vault, store.clone(), HashMap::from([("up".to_string(), upstream.to_string())]), secret, port);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://127.0.0.1:{port}"), store)
+    }
+
+    /// While a computer sleeps, the other side closes the connections that nobody used, and the clock by which a client
+    /// lets go of them stands still. The first request after waking goes over a new one instead of waiting at an old one.
+    #[tokio::test]
+    async fn a_request_after_a_sleep_opens_a_new_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // answers the first request of each connection and nothing after it, as a connection that is gone
+        tokio::spawn(async move {
+            loop {
+                let (mut to, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0; 1024];
+                    let _ = to.read(&mut buf).await;
+                    let _ = to.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                    while to.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        let mut up = Upward::new();
+        let ask = |client: reqwest::Client| client.get(&url).timeout(Duration::from_millis(400)).send();
+        ask(up.connections()).await.unwrap().text().await.unwrap();
+        assert!(ask(up.connections()).await.is_err(), "the second request took another connection");
+        ask(Upward::new().connections()).await.unwrap();
+
+        let mut up = Upward::new();
+        ask(up.connections()).await.unwrap().text().await.unwrap();
+        up.wall -= Duration::from_secs(8 * 3600);
+        assert!(ask(up.connections()).await.is_ok(), "no new connection after a sleep");
+    }
+
+    /// A provider that thinks for long answers pings and keeps its request. One that a change of the network cut off does
+    /// not, and the request fails instead of waiting.
+    #[tokio::test]
+    async fn a_request_to_a_provider_that_is_gone_fails_soon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PING: u8 = 6;
+        for there in [true, false] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            // speaks as much HTTP/2 as it takes to begin, and to answer pings while it is there
+            tokio::spawn(async move {
+                let (mut to, _) = listener.accept().await.unwrap();
+                to.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+                let mut hello = [0; 24];
+                to.read_exact(&mut hello).await.unwrap();
+                let mut head = [0; 9];
+                while to.read_exact(&mut head).await.is_ok() {
+                    let mut rest = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+                    to.read_exact(&mut rest).await.unwrap();
+                    if there && head[3] == PING && head[4] == 0 {
+                        head[4] = 1;
+                        to.write_all(&[&head[..], &rest].concat()).await.unwrap();
+                    }
+                }
+            });
+            let client = upward(Duration::from_millis(50), Duration::from_millis(150)).http2_prior_knowledge().build().unwrap();
+            let answer = tokio::time::timeout(Duration::from_millis(1200), client.get(&url).send()).await;
+            assert_eq!(answer.is_err(), there, "{answer:?}");
+        }
     }
 
     /// A bug that stops holdback at one text stops that request alone: nothing is sent, the answer does not repeat what it

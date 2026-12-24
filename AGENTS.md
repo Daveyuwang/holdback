@@ -40,6 +40,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `rust/holdback/src/vault.rs` | Placeholder assignment, the known-values pass, the user's keep and replace lists, restore, the saved map for hook mode |
 | `rust/holdback/src/hooks.rs` | Hook mode: Claude Code hook events in, hook answers out |
 | `rust/holdback/src/service.rs` | Background proxy service (`holdback service install\|uninstall\|status`): LaunchAgent on macOS, `systemd --user` on Linux |
+| `rust/holdback/src/upgrade.rs` | What an upgrade does to a proxy that keeps running: where the program lies through upgrades, and how a new one takes over once nobody has needed the proxy for an hour |
 | `rust/holdback/src/setup.rs` | Multi-harness `holdback init`, `holdback setup`, and `holdback doctor [--json]` across Claude Code, Codex, OpenCode, `dsh`, Antigravity (unsupported), and generic |
 | `install.sh`, `.github/workflows/release.yml` | The install script; the tag-triggered build, clean-machine check and draft release, whose notes are the section of the version in `CHANGELOG.md` |
 | `rust/holdback/src/protocols.rs` | Anthropic Messages, OpenAI Chat Completions and Responses payload walking |
@@ -47,7 +48,7 @@ transcripts, Git changes and test evidence. The proxy redacts requests and resto
 | `plugins/claude-code` | Claude Code plugin: starts the proxy, runs hook mode, carries messages from the workbench (`hooks/next.sh`), and adds `/holdback:status`, `/holdback:next` and `/holdback:board` |
 | `docs/en`, `docs/zh` | The guide. `contract::the_guide_matches_the_program` compares its commands, flags and variables with the program |
 | `website` | The [documentation site](https://daveyuwang.github.io/holdback/), built by `build.py`. A new page needs a place in its `GROUPS`. `demo.mjs` records `holdback demo`, and `demo.js` plays the record on the start page. CI publishes the site from `main` |
-| `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `latency.py` times the proxy and the hooks and `speed.mjs` the workbench; CI runs both beside the last release. `credential_eval.py` writes made-up secrets in all these ways and draws lines of public code that hold none. `review_eval.py` plays stories whose open items are known, with real shell commands and the recorded output in `tool_output.json`, and `sessions.py` writes them as each client does |
+| `bench` | Benchmarks and checks that need no provider key. They call the `holdback` binary. `latency.py` times the proxy and the hooks and `speed.mjs` the workbench; CI runs both beside the last release. `scorecard.py` measures two programs with all of them and writes the tables of the benchmarks page. `credential_eval.py` writes made-up secrets in all these ways and draws lines of public code that hold none. `review_eval.py` plays stories whose open items are known, with real shell commands and the recorded output in `tool_output.json`, and `sessions.py` writes them as each client does |
 | `bench/manual` | Checks that call a model or need a signed-in client. Run them when the detector, a rule or a client changes |
 | `distill` | The distilled student's training data from pinned public sources, its training, and test sets beyond the benchmarks; see `distill/README.md` |
 

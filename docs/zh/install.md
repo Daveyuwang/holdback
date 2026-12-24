@@ -41,11 +41,13 @@ gh attestation verify holdback-aarch64-apple-darwin.tar.gz --repo Daveyuwang/hol
 brew upgrade holdback
 ```
 
-也可以再运行一次安装脚本。如果后台服务用的是被替换的程序，脚本会重启它。用 Homebrew 更新后，请自己重启服务：
+也可以再运行一次安装脚本，它会顺便重启后台服务。用 Homebrew 更新后，在后台运行的代理一小时没有收到请求，就会自己换成新程序。想马上换，就运行：
 
 ```bash
 holdback service install
 ```
+
+1.1.9 之前的代理不会自己换，升级后要运行一次这条命令。用 Homebrew 安装的更要运行：旧版服务启动的是旧版本文件夹里的程序，而 Homebrew 升级时会删掉那个文件夹，下次登录后就没有代理可用。`holdback doctor` 会指出这样的服务。
 
 Claude Code 插件也要更新，并重启已经打开的会话：
 

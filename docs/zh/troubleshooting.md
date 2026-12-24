@@ -21,7 +21,7 @@ doctor 最后给出一条 `next:`。加 `--json` 时，stdout 仍是可解析的
 | --- | --- | --- |
 | `ready` | 代理在运行且已有流量，或已配置的客户端不需要代理 | `holdback status` 查看替换了什么 |
 | `port_in_use` | 端口被别的程序占用 | doctor 给出查找该程序的 `lsof` 命令，以及可用于 `holdback serve --port` 和 `holdback init --port` 的空闲端口 |
-| `stale_binary` | 正在运行的代理与当前可执行文件版本不同 | `holdback service install --port <port>` 用当前版本重启服务 |
+| `stale_binary` | 正在运行的代理与当前可执行文件版本不同 | 从 1.1.9 起，一小时没有请求后它会自己换成当前版本。`holdback service install --port <port>` 立即更换 |
 | `missing_model` | 有客户端需要代理，但检测模型尚未缓存 | `holdback serve --port <port>` 会下载一次（约 115 MB），`HF_ENDPOINT` 可指定镜像 |
 | `missing_key` | Codex 已接入代理，但没有 API key | 设置 key，或执行 `holdback init --undo --harness codex`。用 ChatGPT 登录时，`holdback watch` 可以事后审查会话，但不保护任何请求 |
 | `proxy_down` | 客户端已接入代理，但没有代理应答 | `holdback service install` 或 `holdback serve` |
