@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.2
+
+- **The name of your project stays readable in hook mode.** The detector can take the folder `code/harbor` for a person, and then
+  the word was replaced in each path, each branch and each test run. In 48 real sessions of 40 projects this was one replacement
+  of seven. It protected nothing, because Claude Code tells the model the path of this folder itself. Now the name of the folder
+  that a session starts in stays, as your login name does, unless it is on your replace list.
+  [What hook mode does not cover](docs/en/claude-code.md#what-hook-mode-does-not-cover)
+- **Fix:** in a sentence such as "set `DB_PASS=` and `API_KEY=`" the word between the two settings is no password. It was
+  replaced in the rest of the session.
+
 ## 1.2.1
 
 Hook mode, the protection in the Claude desktop app, no longer stands between you and your tools.

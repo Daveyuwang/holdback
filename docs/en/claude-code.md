@@ -75,7 +75,7 @@ What you type is sent as you typed it. You decide what to tell the model, and it
 
 - What you type, apart from the kinds named above.
 - Images, PDFs, other binary data and [a few fields of the protocol](limits.md#what-still-leaves-your-computer) go out as they are, as with the proxy.
-- Your login name stays, so that every tool finds your files by their paths.
+- Your login name stays, and so do the names of the folder that a session starts in and of the folders around it, so that every tool finds your files by their paths. This is for folders in your home folder with a name in small letters, such as `shop-api`. A name on your replace list is still hidden, and so is a password that is the same word, once holdback has recognized it as one.
 - A first message with a key or a password in it is stopped. Until one request has passed, holdback does not know whether it will see yours. Put the key in a file, or send the message after the first answer.
 
 ## When holdback cannot see the requests

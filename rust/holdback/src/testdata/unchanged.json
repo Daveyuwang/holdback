@@ -402,6 +402,8 @@
       "local token = os.getenv(\"API_TOKEN\")\nif token == nil then error(\"API_TOKEN is not set\") end"
     ],
     "values that are no secret": [
+      "// the words: `DB_PASS=` before `API_KEY=`",
+      "Set `DB_PASSWORD=`, and then the `API_KEY=` line.",
       "password = request.form[\"password\"]\nuser = authenticate(username, password)\n",
       "    self.token = token\n    self.password = password\n    self.api_key = api_key\n",
       "const body = {\n  password: req.body.password,\n  token: await getToken(user),\n  apiKey: getKey(),\n};\n",

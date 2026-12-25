@@ -17,7 +17,7 @@ What holdback misses, what still leaves your computer, and what a review cannot 
 - At the top level, the proxy forwards `model`, `tool_choice`, `metadata`, `prompt_cache_key`, `reasoning`, `include`, `thinking`, `service_tier`, `stream_options`, `response_format`, `text` and `output_config` unchanged. Claude Code puts its account, device and session IDs in `metadata`. Outside tool arguments, protocol fields such as `name`, IDs and `status` also pass through. In tool definitions the proxy redacts descriptions and preserves the remaining schema and provider tool settings. It also redacts the request's `user` and stop sequences.
 - Sessions started in the Claude desktop app cannot go through the proxy. The app passes its own API address to Claude Code, which then ignores `ANTHROPIC_BASE_URL` from settings (checked with Claude Code 2.1.325). Use [hook mode](claude-code.md#hook-mode) there, or start Claude Code from a terminal.
 
-In hook mode [what you type](claude-code.md#what-you-type) and [your login name](claude-code.md#what-hook-mode-does-not-cover) leave too, and in some setups [much more](claude-code.md#when-holdback-cannot-see-the-requests).
+In hook mode [what you type](claude-code.md#what-you-type) and [your login name and the names of your folders](claude-code.md#what-hook-mode-does-not-cover) leave too, and in some setups [much more](claude-code.md#when-holdback-cannot-see-the-requests).
 
 ## What an agent can do
 
