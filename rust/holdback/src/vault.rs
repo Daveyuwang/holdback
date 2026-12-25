@@ -5,7 +5,7 @@
 //! detector missed in one context is still replaced once it has been seen elsewhere.
 use crate::credentials::name_like;
 use crate::detect::{Detector, Span};
-use crate::precision::{Care, TextRules, care, detect_prose, high_confidence_secrets, mixed, refine, refine_with, whole_word};
+use crate::precision::{Care, TextRules, care, detect_prose, enclosing_name, high_confidence_secrets, mixed, refine, refine_with, secret_near, whole_word};
 use anyhow::{Context, Result, bail, ensure};
 use fancy_regex::Regex;
 use memchr::memmem;
@@ -240,6 +240,8 @@ pub struct Vault {
     /// The name of the user's home folder. Hook mode leaves it: Claude Code sends the path of the working directory in the
     /// system prompt, which no hook sees, and an edit of a file by a path with a placeholder fails.
     login: Option<String>,
+    /// The names of the folders that each hook session works in, see `works_in`. In memory only.
+    folders: HashMap<String, HashSet<String>>,
     to_ph: HashMap<String, String>,
     to_val: HashMap<String, String>,
     meta: HashMap<String, EntryMeta>, // placeholder -> session and timestamps
@@ -301,6 +303,7 @@ impl Vault {
         let counter = 100 + micros as usize % 800;
         Vault {
             detector,
+            folders: HashMap::new(),
             login: crate::setup::home_dir().file_name().and_then(|name| name.to_str()).map(str::to_string),
             to_ph: HashMap::new(),
             to_val: HashMap::new(),
@@ -830,11 +833,22 @@ impl Vault {
             self.hear(text, &spans, session_key);
             self.complete_guarded(text, session_key, &mut spans);
         }
+        let mut rules: Option<Vec<Span>> = None; // asked for only when a value reads as a name
+        let mut by_rule = |sp: &Span| rules.get_or_insert_with(|| high_confidence_secrets(text)).iter().any(|r| r.start <= sp.start && sp.end <= r.end);
+        if hook {
+            // The name of a folder is no person. Once it was a password too, it is hidden like one.
+            let mut secret = |sp: &Span| sp.label == "secret" || care(text, sp) == Care::Guard || by_rule(sp);
+            let told: Vec<&str> = spans.iter().filter_map(|sp| self.folder_at(text, sp.start, sp.end, session_key).filter(|_| secret(sp))).collect();
+            if let Some(names) = self.folders.get_mut(session_key) {
+                let guarded = self.guarded.get(session_key);
+                names.retain(|name| !told.contains(&name.as_str()) && !guarded.is_some_and(|words| words.contains(name)));
+            }
+            spans.retain(|sp| !matches!(&*sp.label, "private_person" | "private_address") || !self.names_folder(text, sp.start, sp.end, session_key));
+        }
         let [text_id, _] = self.id(text);
         let listed = self.listed(text, &spans);
         let mut out: Vec<(usize, usize, String)> = vec![];
         let mut logged = HashSet::new();
-        let mut by_rule: Option<Vec<Span>> = None; // asked for only when a secret reads as a name
         for &(start, end) in &listed {
             let value = &text[start..end];
             out.push((start, end, self.placeholder_in(value, "private_value", session)?));
@@ -860,7 +874,7 @@ impl Vault {
             let fresh = !self.to_ph.contains_key(value);
             let ph = self.placeholder_in(value, &sp.label, session)?;
             if sp.label == "secret" && name_like(value) && let Some(meta) = self.meta.get_mut(&ph) && (fresh || meta.doubtful) {
-                let sure = by_rule.get_or_insert_with(|| high_confidence_secrets(text)).iter().any(|r| r.start <= sp.start && sp.end <= r.end);
+                let sure = by_rule(&sp);
                 self.dirty |= meta.saved && meta.doubtful && sure;
                 meta.doubtful = !sure;
             }
@@ -881,7 +895,8 @@ impl Vault {
                 }
                 for at in whole_matches(text, value) {
                     let end = at + value.len();
-                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) && !(hook && self.within_typed(text, at, end, session_key)) {
+                    let stays = || hook && (self.within_typed(text, at, end, session_key) || self.names_folder(text, at, end, session_key));
+                    if out.iter().all(|&(s, e, _)| e <= at || end <= s) && !stays() {
                         out.push((at, end, self.to_ph[value].clone()));
                     }
                 }
@@ -889,7 +904,7 @@ impl Vault {
         }
         if hook {
             for (start, end, ph) in self.said_again(text, session_key) {
-                if out.iter().all(|&(s, e, _)| e <= start || end <= s) && !self.within_typed(text, start, end, session_key) {
+                if out.iter().all(|&(s, e, _)| e <= start || end <= s) && !self.within_typed(text, start, end, session_key) && !self.names_folder(text, start, end, session_key) {
                     out.push((start, end, ph));
                 }
             }
@@ -1193,6 +1208,39 @@ impl Vault {
                 }
             }
         }
+    }
+
+    /// Notes the folder in the user's home that a hook session starts in. Its name and those of the folders around it stand in
+    /// nearly every path, and the detector can take one for a person, as in `code/harbor`. Hook mode leaves them, as it leaves the login
+    /// name. A name with a capital or a blank can be a person's, and so can that of a home folder. Neither a folder that the agent goes
+    /// to later counts nor a name that the session has hidden: an agent can make a folder that has a hidden value for its name.
+    pub fn works_in(&mut self, folder: &str, session: &str) {
+        if self.folders.contains_key(session) {
+            return;
+        }
+        let plain = |name: &str| name.contains(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+        let met = |m: &EntryMeta| m.session.as_deref() == Some(session) || m.sessions.iter().any(|s| s == session);
+        let hidden = |name: &str| self.to_ph.get(name).and_then(|ph| self.meta.get(ph)).is_some_and(met);
+        let home = |name: &str| ["home", "homes", "users"].iter().any(|word| name.eq_ignore_ascii_case(word));
+        let below: Vec<&str> = folder.split(['/', '\\']).skip_while(|name| Some(*name) != self.login.as_deref()).collect();
+        let names = below.windows(2).filter(|pair| !home(pair[0]) && plain(pair[1]) && !hidden(pair[1])).map(|pair| pair[1].to_owned()).collect();
+        self.folders.insert(session.to_owned(), names);
+    }
+
+    /// The name of a folder that the hook session works in, if `start..end` is that name or a part of it and nothing else. A name
+    /// that the user always replaces is none, however the list writes it.
+    fn folder_at<'a>(&self, text: &'a str, start: usize, end: usize, session: &str) -> Option<&'a str> {
+        let names = self.folders.get(session)?;
+        let (from, around) = enclosing_name(text, start, end);
+        let whole = Some(around).filter(|name| from <= start && end <= from + name.len());
+        let name = Some(&text[start..end]).into_iter().chain(whole).find(|name| names.contains(*name))?;
+        let listed = |value: &String| name.contains(&value.to_lowercase()) || value.to_lowercase().contains(name);
+        (!self.lists.replace.iter().any(listed)).then_some(name)
+    }
+
+    /// Whether `start..end` names a folder that the hook session works in. Behind a word such as `password` it can be one.
+    fn names_folder(&self, text: &str, start: usize, end: usize, session: &str) -> bool {
+        self.folder_at(text, start, end, session).is_some() && !secret_near(text, start)
     }
 
     /// Where `text` holds a value in a line that `expect` knows.

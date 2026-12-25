@@ -301,7 +301,7 @@ pub fn until_next(text: &str, end: usize, ends: impl Fn(char) -> bool) -> usize 
 /// The run of name characters (letters, digits, `-`, `_`, `.`) around a span, without dots or dashes at its ends,
 /// and the byte offset where that run starts. Other characters at the span's own ends are not part of it: the run
 /// around `=db.example.test` is the host, not `DB_HOST=db.example.test`.
-fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
+pub fn enclosing_name(text: &str, start: usize, end: usize) -> (usize, &str) {
     let name_char = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
     let span = &text[start..end];
     let lead = span.len() - span.trim_start_matches(|c: char| !name_char(c)).len();
@@ -651,6 +651,11 @@ fn chars_before(text: &str, at: usize, n: usize) -> &str {
     let head = &text[..at];
     let start = head.char_indices().rev().nth(n - 1).map(|(i, _)| i).unwrap_or(0);
     &head[start..]
+}
+
+/// Whether a word such as `password`, `token` or `key` stands close in front of `at`.
+pub fn secret_near(text: &str, at: usize) -> bool {
+    SECRET_NEAR.is_match(chars_before(text, at, 32)).unwrap_or(true)
 }
 
 /// Whether `start..end` is a whole argument of a function without quotes.

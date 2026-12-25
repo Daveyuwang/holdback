@@ -580,6 +580,10 @@ static NUMBER: LazyLock<Regex> =
 fn sentence(value: &str) -> bool {
     SENTENCE.is_match(value).unwrap_or(false) && words(value)
 }
+/// What stands between two pieces of code in a sentence: "set `DB_PASS=` and the `API_KEY=`".
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)^(?=\W)(?:\W*\b(?:and|or|nor|then|plus|before|after|to|from|with|without|as|not|but|than|into|for|in|of|on|by|is|are|like|via|if|when|until|while|instead|the|an?|its|each|both|also|(?:field|setting|variable|option|key|value|flag|header|line|parameter)s?|和|与|或|及|以及|或者|还有|然后)\b)+\W+$")
+});
 /// Words that such a text has and a passphrase does not.
 static SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^(?=[^ ]+[ ]).*\b(?:the|a|an|your|this|is|are|if|must|should|for|to|from|of|or|and|not|no|with|please|enter|invalid|incorrect|wrong|missing|required|new|old|current|confirm|passwords?|tokens?|secrets?|keys?|passphrase)\b")
@@ -677,6 +681,9 @@ fn assignments(text: &str, out: &mut Vec<Span>, holes: &mut Vec<Range>) {
         let password = PASSWORD_FIELD.is_match(field).unwrap_or(false);
         let (value, proof) = if let Ok(Some(cap)) = QUOTED.captures(rhs) {
             let m = value_of(&cap);
+            if BETWEEN.is_match(m.as_str()).unwrap_or(false) {
+                continue;
+            }
             start += m.start();
             (m.as_str(), if constant || password { Proof::Place } else { Proof::NoWords })
         } else if let Some(rest) = rhs.strip_prefix("\\\"") {

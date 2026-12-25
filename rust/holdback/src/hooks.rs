@@ -389,6 +389,9 @@ pub fn texts(event: &Value, vault: &Vault) -> Vec<String> {
 pub fn answer(vault: &mut Vault, event: &Value) -> Result<Value> {
     let name = event["hook_event_name"].as_str().unwrap_or("");
     let session = event["session_id"].as_str().filter(|s| !s.is_empty());
+    if let (Some(session), Some(folder)) = (session, event["cwd"].as_str()) {
+        vault.works_in(folder, session);
+    }
     Ok(match name {
         "PostToolUse" if rewritten(event) => {
             if let (Some(session), true) = (session, event["tool_name"] == "AskUserQuestion") {
@@ -1008,6 +1011,94 @@ pub(crate) mod tests {
         let mut later = open();
         assert_eq!(returned(&mut later, "sess-A", "Bash", &format!("owner: {EMAIL}")), format!("owner: {EMAIL}"));
         assert_eq!(gets(&mut later, "sess-A", "mcp__shop__order", &said), used);
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    /// The name of the project stands in nearly every path. When the detector takes it for a person, hook mode leaves it all the
+    /// same, also as a part of a longer name. Hidden as ever are a folder outside the user's home, the home of somebody else, a
+    /// folder that the agent goes to later or whose name the session hid already, what stands beside the name, what the user
+    /// always replaces, and the name itself once it was a password too.
+    #[test]
+    fn the_folder_that_a_session_starts_in_keeps_its_name() {
+        let home = crate::setup::home_dir().display().to_string();
+        let code = |name: &str| format!("{home}/code/{name}");
+        let store = std::env::temp_dir().join(format!("holdback-folder-{}/values.json", std::process::id()));
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(store.with_file_name("lists.json"), r#"{"replace": ["Pelican"]}"#).unwrap();
+        let open = || {
+            let mut vault = Vault::open(DISTILLED.open(&DISTILLED.dir()).unwrap(), store.with_file_name("lists.json"), &store).unwrap();
+            vault.keep_in(store.clone()).unwrap();
+            vault
+        };
+        // A tool returns `text` in a session that began in `folder`. The detector takes `value` for a person.
+        let ran = |vault: &mut Vault, session: &str, folder: &str, text: &str, value: &str| {
+            let spans = text.match_indices(value).map(|(start, _)| crate::detect::Span { start, end: start + value.len(), label: "private_person".into() }).collect();
+            vault.remember(text, spans);
+            let event = json!({"hook_event_name": "PostToolUse", "session_id": session, "cwd": folder, "tool_name": "Bash", "tool_response": {"stdout": text, "stderr": "", "interrupted": false}});
+            let out = answer(vault, &event).unwrap();
+            out.pointer("/hookSpecificOutput/updatedToolOutput/stdout").and_then(Value::as_str).unwrap_or(text).to_string()
+        };
+        for (folder, name, stays) in [
+            (code("harbor"), "harbor", true),
+            (code("harbor/src"), "harbor", true),
+            (code("other"), "harbor", false),
+            (code("Harbor"), "Harbor", false),
+            (code("pelican"), "pelican", false),
+            ("/srv/harbor".into(), "harbor", false),
+            ("/home/harbor/site".into(), "harbor", false),
+            (format!("{home}/backup/Users/harbor"), "harbor", false),
+        ] {
+            let mut vault = open();
+            for text in ["Author: {}", "Contact: {} at the desk", "cd code/{} && ls", "{}-api is up"] {
+                let text = text.replace("{}", name);
+                let said = ran(&mut vault, &folder, &folder, &text, name);
+                assert_eq!(said == text, stays, "{folder}: {said}");
+            }
+            assert_eq!(ran(&mut vault, &folder, &folder, &format!("Run {name} first."), "-").contains(name), stays, "{folder}");
+        }
+
+        let here = code("harbor");
+        for (text, value) in [
+            ("负责人：张三harbor项目组", "张三harbor"),
+            ("<password>harbor</password>", "harbor"),
+            ("The password is harbor.", "harbor"),
+            ("psql postgres://app:harbor@db.example.test/app", "harbor"),
+            ("tried harbor!!: access denied", "harbor!!"),
+        ] {
+            let said = ran(&mut open(), text, &here, text, value);
+            assert!(!said.contains(value), "{said}");
+        }
+        let mut vault = open();
+        assert!(ran(&mut vault, "sess-P", &here, "Author: harbor", "harbor").contains("harbor"));
+        for text in ["DB_PASSWORD=harbor\n", "db:\n  password: harbor\n", "tried harbor: access denied", "Author: harbor again"] {
+            let said = ran(&mut vault, "sess-P", &here, text, if text.contains("tried") { "-" } else { "harbor" });
+            assert!(!said.contains("harbor"), "{said}");
+        }
+        // Behind the word `key` it is hidden, but nowhere else.
+        for text in ["The key harbor is new.", "The key harbor is old."] {
+            assert!(!ran(&mut vault, "sess-K", &here, text, "harbor").contains("harbor"), "{text}");
+        }
+        assert!(ran(&mut vault, "sess-K", &here, "Run harbor first.", "-").contains("harbor"));
+        let (said, there) = ("My sudo password is harbor7.", code("harbor7"));
+        vault.remember(said, vec![crate::detect::Span { start: 20, end: 27, label: "private_person".into() }]);
+        let mut event = typed("sess-T", said);
+        event["cwd"] = json!(there);
+        answer(&mut vault, &event).unwrap();
+        assert!(!ran(&mut vault, "sess-T", &there, "tried harbor7: access denied", "harbor7").contains("harbor"));
+
+        let mut vault = open();
+        for folder in [code("other"), code("other/lagoon")] {
+            for (session, text) in [("sess-A", "Author: lagoon"), ("sess-B", "Contact: lagoon at the desk")] {
+                assert!(!ran(&mut vault, session, &folder, text, "lagoon").contains("lagoon"), "{folder}");
+            }
+        }
+        ran(&mut vault, "sess-L", &code("other"), "ok", "-");
+        assert!(!ran(&mut vault, "sess-L", &code("other/lagoon"), "Author: lagoon", "lagoon").contains("lagoon"));
+        vault.save().unwrap();
+        let mut later = open();
+        for session in ["sess-A", "sess-B"] {
+            assert!(!ran(&mut later, session, &code("other/lagoon"), "Ask lagoon about it.", "lagoon").contains("lagoon"), "{session}");
+        }
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
