@@ -36,16 +36,20 @@ It reads the sessions that these agents save on your computer. There is nothing 
 holdback init
 ```
 
-This sets up every agent that it finds, and it writes no API key. Add `--dry-run` to see the changes first.
+This sets up every agent that it finds. It writes no API key and keeps a gateway URL of your own. `--dry-run` shows the changes first.
 
 | Agent | What it gets |
 | --- | --- |
-| Claude Code | A plugin that carries your words from the page to the session and keeps private values in tool output on your computer |
+| Claude Code | A plugin that carries your words from the page to the session and keeps private values on your computer |
 | Codex, OpenCode, DeepSeek Harness | A local proxy that replaces private values in their requests |
 
-Then start a new session. If OpenCode runs in the background, restart it with `opencode service restart`. `holdback init --undo` takes everything out again.
+Then start a new session. If OpenCode runs in the background, restart it with `opencode service restart`.
 
-Before it changes a file, it copies it to `<file>.before-holdback-<timestamp>`. A gateway URL of your own stays as it is. `--harness claude|codex|opencode|dsh|generic` sets up one agent, `--proxy` also routes Claude Code in a terminal through the proxy, and `--no-service` leaves out the background service.
+- `--harness claude|codex|opencode|dsh|generic` sets up one agent.
+- `--proxy` also routes Claude Code in a terminal through the proxy, which [protects more](privacy.md#proxy-or-hook-mode).
+- `--no-service` leaves out the background service.
+
+`holdback init --undo` takes everything out again. Before a file is changed, it is copied to `<file>.before-holdback-<timestamp>`.
 
 ## Check the setup
 

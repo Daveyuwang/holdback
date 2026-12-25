@@ -79,18 +79,16 @@ holdback run dsh tui
 
 ## 测试过的版本
 
-| 客户端 | 代理模式 | 钩子模式 | 测试过的版本 |
+| 客户端 | 代理 | 钩子模式 | 测试过的版本 |
 | --- | --- | --- | --- |
-| Claude Code | 在终端里用 `holdback run claude` 或 `holdback init --proxy`。Claude 桌面应用会设置自己的 API 地址，不能走代理 | 装插件并设置 `HOLDBACK_HOOKS=1`，桌面应用和终端都能用 | 2.1.337（代理模式，2026-12-07）。2.1.311（本地回环、已登录代理文件任务和钩子检查，2026-12-06）。2.1.355（检查完整请求的钩子模式，2026-12-24） |
-| Codex | 用 API 密钥，ChatGPT 登录不行 | 不支持：Codex 的钩子不能改写工具输出 | 0.174.0（2026-12-07） |
+| Claude Code | 终端里 | 桌面应用和终端里 | 2.1.337（代理，2026-12-07），2.1.358（钩子模式，2026-12-25） |
+| Codex | 用 API 密钥 | 不支持：它的钩子不能改写工具输出 | 0.174.0（2026-12-07） |
 | OpenCode | 支持 | 不支持 | 2.4.5（2026-12-07） |
-| DeepSeek Harness（`dsh`） | 用 API 密钥，DeepSeek 账号登录不行 | 不支持 | 0.2.2-rc.5（2026-12-07） |
+| DeepSeek Harness（`dsh`） | 用 API 密钥 | 不支持 | 0.2.2-rc.5（2026-12-07） |
 
-在 Linux x86-64 上，构建 `cca7c19` 用 12 月 7 日的这些版本，在本地服务上通过了九种代理配置。每个客户端还通过真实服务商新建了一个文件，并改正了另一个：Claude Code 用 Anthropic，Codex 用百炼的 Qwen，OpenCode 和 DeepSeek Harness 用 DeepSeek。代理用 `gpt-5.4` 通过了 OpenAI Responses 的真实工具调用。Codex 搭配 GPT 模型还没有验证，因为测试账号的月度额度用完，OpenAI 拒绝了请求。
-
-钩子模式在 Claude Code 2.1.311 上通过了 Haiku 5.5 和 Sonnet 5.5 的检查，Sonnet 还测了桌面应用的入口：本地文件里是真实值，恢复会话后的请求里没有预埋的值。这些检查要调用真实模型，不是每个版本都会跑。
-
-`bench/check_hook_tools.py` 不需要模型，GitHub 每天用最新的 Claude Code 跑一遍：一个本地服务代替服务商，让 Claude Code 依次调用 18 个工具。虚构的地址埋在工具的结果、粘贴的内容、管道送进来的文本、`CLAUDE.md`、技能和 Claude Code 自己附上的文件里，`/compact` 之后也查。在 2.1.328、2.1.355（2026-12-24 桌面应用里的版本）和 Linux 上的 2.1.358 里，没有一个到达服务商，用户打的那个地址则原样到达。MCP 服务器拿到了打的、粘贴的和它自己返回的地址，来自文件的那个只拿到占位符。在 2.1.311 上，工具结果里的都没有到达，其余的已提示用户。
+- **代理：** 每个客户端都通过真实服务商新建并改正过一个文件：Claude Code 用 Anthropic，Codex 用百炼的 Qwen，OpenCode 和 DeepSeek Harness 用 DeepSeek。Codex 搭配 GPT 模型还没有验证。
+- **钩子模式：** GitHub 每天用 `bench/check_hook_tools.py` 检查最新的 Claude Code，不需要模型。虚构的地址埋在工具结果、粘贴的内容、管道文本、`CLAUDE.md`、技能和附上的文件里。在 2.1.328 和 2.1.358 上，没有一个到达服务商，用户打的那个地址则原样到达。
+- **钩子模式配合真实模型：** 手动检查，不是每个版本都做。最近一次是 2026-12-25，用 Claude Code 2.1.358 和 Haiku 5.5。
 
 ## 平台
 

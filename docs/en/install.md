@@ -41,13 +41,13 @@ The check fails if the archive changed after the build or was built in another r
 brew upgrade holdback
 ```
 
-Or run the install script again, which also restarts the background service. After a Homebrew upgrade, a proxy in the background changes to the new program by itself once it has had no request for an hour. To change it now:
+Or run the install script again, which also restarts the background service. After a Homebrew upgrade, restart it yourself:
 
 ```bash
 holdback service install
 ```
 
-A proxy older than 1.1.9 needs this command once after the upgrade. With Homebrew this matters most: the older service starts a file in the folder of its own version, and Homebrew removes that folder, so no proxy would run after the next login. `holdback doctor` points out such a service.
+Without this command, a proxy from 1.1.9 or later changes over by itself after an hour without requests. An older one needs it: Homebrew removes the folder that its service starts from, so no proxy would run after the next login.
 
 Update the Claude Code plugin too, and restart the sessions that are open:
 
@@ -55,7 +55,7 @@ Update the Claude Code plugin too, and restart the sessions that are open:
 claude plugin marketplace update holdback && claude plugin update holdback@holdback
 ```
 
-Hook mode checks whole requests when the plugin and the proxy are both 1.2.0 or later. While an older proxy still runs, a new session says so, and holdback checks only what tools return.
+Hook mode checks whole requests only when both the plugin and the proxy are 1.2.0 or later. If the proxy is older, a new session says so.
 
 ## Background service
 
@@ -63,16 +63,25 @@ Agents that use the proxy need it to run. `holdback init` installs a service for
 
 ## Detector
 
-The first privacy check downloads holdback's detector to `~/.cache/holdback`: a model of 28.7M parameters distilled from OpenAI's [Privacy Filter](https://github.com/openai/privacy-filter) (about 115 MB, Apache-2.0, [model card](https://huggingface.co/limbo23/holdback-student)). holdback checks each file against a pinned SHA-256 and keeps only files that match. `HF_ENDPOINT` sends the download to a Hugging Face mirror; on a machine without network access, `HOLDBACK_STUDENT_DIR` names a folder where you put the model's files yourself.
+The first privacy check downloads holdback's detector to `~/.cache/holdback`. It is a model of 28.7M parameters, distilled from OpenAI's [Privacy Filter](https://github.com/openai/privacy-filter) (about 115 MB, Apache-2.0, [model card](https://huggingface.co/limbo23/holdback-student)). holdback keeps only files that match a pinned SHA-256.
 
-holdback runs the model with its own code and maps the weight file into memory instead of copying it; the mapped file counts as file cache, which the system can reclaim. The proxy answers 0.05 seconds after it starts, uses about 25 MB of memory when idle and 60 to 80 MB after long inputs, and adds about 9 ms to a new request of 900 characters and about 13 ms after a one-line edit in 13 KB, [measured](../benchmarks.md#what-is-measured) on an Apple M5 that did other work too. On macOS the matrix math runs on Apple's Accelerate, elsewhere on a portable Rust library.
+| To | Set |
+| --- | --- |
+| Download from a Hugging Face mirror | `HF_ENDPOINT` |
+| Use files that you copied yourself, for example without network access | `HOLDBACK_STUDENT_DIR` |
+| Run the full Privacy Filter instead (about 0.9 GB) | `HOLDBACK_DETECTOR=privacy-filter` |
+| Use your own copy of the Privacy Filter | `HOLDBACK_MODEL_DIR` |
 
-`HOLDBACK_DETECTOR=privacy-filter` runs the Privacy Filter itself instead, in its 4-bit ONNX form (about 0.9 GB; `HOLDBACK_MODEL_DIR` names your own copy). See the [benchmarks](../benchmarks.md) and [privacy report](../report.md) for leak rates, false replacements and runtime measurements, or [train the student](../../distill/README.md).
+On an Apple M5 the proxy starts in 0.05 seconds, uses about 25 MB of memory when idle and 60 to 80 MB after long inputs, and adds about 9 ms to a new request of 900 characters. [Benchmarks](../benchmarks.md) · [Privacy report](../report.md) · [Train the model](../../distill/README.md)
 
 ## Turn holdback off
 
-`holdback init --undo` takes out what `holdback init` wrote for every installed client, then removes the background service. Add `--harness NAME` to switch off one client and keep the service for the others, or `--dry-run` to preview the changes. Values you set yourself, such as a custom gateway URL, stay. A session started with `holdback run` changes no config and needs no undo, and session review has nothing to switch off.
+```bash
+holdback init --undo
+```
 
-`sh install.sh --uninstall` runs `holdback init --undo` and `holdback service uninstall` before it removes the binary. With Homebrew, run `holdback init --undo` before `brew uninstall holdback`: a client left pointing at the proxy cannot reach its model, and the Claude Code plugin in hook mode refuses tool calls once the `holdback` command is gone.
+This takes out what `holdback init` wrote for every client and removes the background service. `--harness NAME` switches off one client, and `--dry-run` shows the changes first. Settings of your own stay, such as a custom gateway URL.
 
-For Codex, undo restores an explicit `model_provider = "openai"` if the marker that `init` added to that line is still present. It keeps comments and leaves a customized `[model_providers.holdback]` table in place after switching off the route. A `config.toml` without a final line break gains one. A JSON client file comes back byte for byte when it used two-space indentation and a final line break. Each `<file>.before-holdback-<timestamp>` backup stays on disk.
+**Do this before you uninstall.** A client that still points at the proxy cannot reach its model, and hook mode refuses tool calls once the `holdback` command is gone. Then run `brew uninstall holdback`. With the install script, `sh install.sh --uninstall` does both steps.
+
+Each file that `init` changed has a backup beside it, `<file>.before-holdback-<timestamp>`, which stays. In Codex's `config.toml`, a `[model_providers.holdback]` table that you changed stays too, but is no longer used.

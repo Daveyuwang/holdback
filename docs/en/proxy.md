@@ -25,13 +25,38 @@ holdback redacts three protocols over HTTP, with plain JSON or streamed replies:
 
 ## What is passed on or refused
 
-holdback forwards bodyless `GET` requests on paths ending in `/models` or `/models/<id>` and the bodyless `HEAD /api/hello` that Claude Code sends at startup. The proxy handles preflights locally. It rejects WebSocket upgrades with 426 and unknown upstream names with 404. For a known upstream, an unsupported method or path, or a body on a bodyless route, returns 400. The error shows the method and a path with IDs masked as `*`. If the correction policy cannot be read, an otherwise eligible request returns 502. None of these refusals reaches the upstream. `holdback status` counts forwarded and refused requests by path. A minor release can change this list.
+| Request | Answer |
+| --- | --- |
+| `GET` on `/models` or `/models/<id>`, and Claude Code's `HEAD /api/hello`, all without a body | Forwarded |
+| CORS preflight | Answered locally |
+| WebSocket upgrade | 426 |
+| Unknown upstream name | 404 |
+| Any other method or path, or a body where none belongs | 400. The error shows the path with IDs masked as `*` |
+| Any request while the keep and replace lists cannot be read | 502 |
+
+A refused request never reaches the upstream. `holdback status` counts forwarded and refused requests by path. A minor release can change this list.
+
+## What passes unchanged
+
+- **Media:** images, PDFs, encoded binary content, the source URLs of Anthropic images and documents, and OpenAI `image_url` fields outside tool arguments.
+- **Top-level settings:** `model`, `tool_choice`, `metadata`, `prompt_cache_key`, `reasoning`, `include`, `thinking`, `service_tier`, `stream_options`, `response_format`, `text` and `output_config`. Claude Code puts its account, device and session IDs in `metadata`.
+- **Protocol fields** outside tool arguments, such as `name`, IDs and `status`.
+- **Tool definitions,** except for their descriptions, which are redacted.
+- **Query strings and forwarded header values.**
+
+The request's `user` and its stop sequences are redacted.
+
+## Tool arguments
+
+holdback checks the keys and the values of tool arguments. It refuses a request that has duplicate keys or whose keys would merge after redaction. If restored arguments of a reply cannot keep all their keys, the client gets HTTP 502, or the stream ends with an error.
+
+Streamed arguments are delivered once they are complete and checked. Ordinary text keeps streaming meanwhile. One stream can hold up to 32 MiB of pending arguments. Beyond that it ends with an error.
 
 ## Status page
 
-The public page at `http://127.0.0.1:8787/_holdback` shows that the proxy is running, its version and its detector. Type its address into your browser. Run `holdback status` for replacement totals and route counts. The authenticated status endpoint also supplies recent request details. Status and connection errors identify configured upstreams by name and omit their addresses.
+`http://127.0.0.1:8787/_holdback` shows that the proxy is running, its version and its detector. Type the address into your browser. For totals and counts by route, run `holdback status`. Errors name an upstream and never show its address.
 
-The routes under `/_holdback/` serve the `holdback` command and the status page and can change in a minor release: use the commands instead.
+The other routes under `/_holdback/` serve the `holdback` command and can change in a minor release. Use the commands instead.
 
 ## In 1.x
 
