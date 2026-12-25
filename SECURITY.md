@@ -21,7 +21,7 @@ reading a value through holdback, or content the agent reads making holdback res
 
 For a missed detection or a wrong replacement, open a [regular issue](https://github.com/Daveyuwang/holdback/issues/new/choose)
 with a made-up example. The user guide describes [detector limits](docs/en/limits.md#what-the-detector-misses) and
-[which channels Claude Code hooks cover](docs/en/claude-code.md#what-hook-mode-does-not-cover).
+[which channels Claude Code hooks cover](docs/en/hook-mode.md#what-hook-mode-does-not-cover).
 
 ## Threat model
 
@@ -70,7 +70,7 @@ Limits:
   instruction files, the text of skills, what you type, the files that Claude Code attaches by itself and the errors of
   tools other than Bash are sent as they are, and Claude Code can send a typed message in a background request before the
   hook stops it. A missing executable or an unanswered check can also let a message through.
-  [Each gap](docs/en/claude-code.md#when-holdback-cannot-see-the-requests)
+  [Each gap](docs/en/hook-mode.md#when-holdback-cannot-see-the-requests)
 - The proxy forwards query strings and forwarded header values as supplied. Images, PDFs, encoded binary data
   and Anthropic image or document source URLs also pass through, as do OpenAI `image_url` fields outside tool arguments.
   Tool definitions are left as supplied except for their descriptions. Signed thinking blocks pass through unchanged.

@@ -1,0 +1,14 @@
+{# What a file says, and what the model gets of it. The values are made up. #}
+{% macro ph(kind, n) %}<b>{{ "[" ~ kind ~ "_" ~ n ~ "]" }}</b>{% endmacro %}
+{% set mail = "anna@example.com" %}
+{% set word = "maple" ~ "-42-" ~ "fox" %}
+<div class="kept" role="img" aria-label="{{ tr('A file on your computer names a person, an email address and a password. The model gets placeholders instead.', '电脑上的文件里有姓名、邮箱和密码，模型只收到占位符。') }}">
+  <div><strong>{{ tr("On your computer", "你的电脑上") }}</strong><pre>owner: <b>Anna Berg</b>
+email: <b>{{ mail }}</b>
+db_password: <b>{{ word }}</b>
+port: 5432</pre></div>
+  <div><strong>{{ tr("What the model gets", "模型收到的") }}</strong><pre>owner: {{ ph("PRIVATE_PERSON", 1) }}
+email: {{ ph("PRIVATE_EMAIL", 2) }}
+db_password: {{ ph("SECRET", 3) }}
+port: 5432</pre></div>
+</div>

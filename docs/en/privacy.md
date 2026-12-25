@@ -7,7 +7,7 @@ A small model on your computer finds names, emails, keys and other private value
 | | Proxy | Hook mode |
 | --- | --- | --- |
 | Works with | Claude Code in a terminal, Codex and DeepSeek Harness with an API key, OpenCode, and any client with a base URL | Claude Code, in the desktop app and in a terminal |
-| Replaces values in | The whole request: instructions, your words and tool output | The same [with Claude Code 2.1.328 or later](claude-code.md#hook-mode), but for [what you type](claude-code.md#what-you-type) |
+| Replaces values in | The whole request: instructions, your words and tool output | The same [with Claude Code 2.1.328 or later](claude-code.md#hook-mode), but for [what you type](hook-mode.md#what-you-type) |
 | Leaves alone | Images, PDFs and [a few fields](limits.md#what-still-leaves-your-computer) | Also your login name and the names of the folders you work in |
 | Switch it on | `holdback init`, or `holdback run` for one session | `holdback init --harness claude` |
 
@@ -23,7 +23,7 @@ In a terminal, use the proxy. There your screen and the saved session show the r
 - **Credentials** are found by where they are written: a field such as `password` or `api_key`, a header, a command option, a connection string, a table or a sentence. There even a short word or a UUID can be replaced. In a URL or connection string, only the password, token or key is.
 - **Code stays readable.** Names of variables, functions and types stay, and so do stand-ins such as `None` or `<your key>`. `os.getenv("DB_PASSWORD")` stays, but a literal fallback in it is hidden.
 - **Repeated values.** A secret is replaced wherever it comes up again in the session. This can hide an unrelated word with the same spelling, such as a folder name. Check with `holdback review --masked`.
-- **Hook mode** leaves your login name and [the names of the folders you work in](claude-code.md#what-hook-mode-does-not-cover), so that tools find your files.
+- **Hook mode** leaves your login name and [the names of the folders you work in](hook-mode.md#what-hook-mode-does-not-cover), so that tools find your files.
 
 ## See what stayed
 
@@ -44,3 +44,16 @@ Passwords, keys and account numbers always stay. `holdback status` and `holdback
 3. **The reply is restored** before your agent gets it. If a tool call cannot be restored safely, the client gets an error instead. [Tool arguments](proxy.md#tool-arguments)
 
 A value keeps its placeholder while the proxy runs, and earlier turns are sent again byte for byte, so prompt caching keeps working. The drawback: a value that was missed at first can stay in those earlier turns. `holdback replace` clears them. Thinking blocks pass through untouched, because providers sign them.
+
+## Compared with other tools
+
+A tool for agents has to hide private values and still leave what the task needs, such as a port or a path. All four ran through the same scripts:
+
+| Tool | Personal data missed | Credentials missed | Tasks solved | Restores replies |
+| --- | --- | --- | --- | --- |
+| Codex patterns | 99.9% | 93.1% | 100.0% | No |
+| Presidio | 32.6% | 83.5% | 44.1% | No |
+| rehydra | 38.4% | 77.4% | 84.4% | Yes |
+| holdback | 5.2% | 29.0% | 100.0% | Yes |
+
+Personal data is the English part of ai4privacy, credentials are from CredData, and the 186 tasks were solved by Claude Haiku 5.5. Without any tool it solved 99.5%. The other tools and the tasks were measured before holdback 1.0.0, so newer versions can do better. On Chinese text holdback replaces more harmless characters than the others. [All results and how to repeat them](../benchmarks.md#other-tools-on-the-same-benchmark)

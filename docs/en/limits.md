@@ -24,7 +24,7 @@ Share of labeled values that holdback left on public test data:
 - **Images, PDFs and other binary data,** and the addresses of linked images and documents.
 - **Protocol settings:** names, IDs and tool schemas, query strings and forwarded headers. Claude Code also sends its account, device and session IDs. [All fields](proxy.md#what-passes-unchanged)
 - **Every request from the Claude desktop app, if you rely on the proxy.** The app sets its own API address. Use [hook mode](claude-code.md#hook-mode) there, or start Claude Code from a terminal.
-- **In hook mode:** [what you type](claude-code.md#what-you-type) and [your login name and the names of your folders](claude-code.md#what-hook-mode-does-not-cover). In some setups [much more](claude-code.md#when-holdback-cannot-see-the-requests).
+- **In hook mode:** [what you type](hook-mode.md#what-you-type) and [your login name and the names of your folders](hook-mode.md#what-hook-mode-does-not-cover). In some setups [much more](hook-mode.md#when-holdback-cannot-see-the-requests).
 
 ## What an agent can do
 

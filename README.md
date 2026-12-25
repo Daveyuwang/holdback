@@ -19,6 +19,14 @@ It can also keep names, emails and keys on your computer while the agent works.
 
 In this made-up session the agent says that all tests pass. But `npm test` failed and never ran again, no test reaches line 10 of `discount.rs`, and the agent did not mention that it changed `ci.yml`.
 
+## Why use it
+
+- **A diff shows what changed,** but not whether the tests ran after the last change, or what the agent left unsaid.
+- **CI runs what it is told to run.** In the session above, the agent had told it to skip the integration tests.
+- **The agent's summary is a claim.** holdback checks it against the commands, results and changes of the session, while that session can still fix what is missing.
+
+holdback does not look for bugs in the code, so keep your review and your CI. [Follow the example step by step](https://daveyuwang.github.io/holdback/en/example/)
+
 ## Quick start
 
 Install holdback on macOS or Linux:
@@ -71,7 +79,7 @@ holdback init
 ## What leaves your computer
 
 - **The review sends nothing.** It reads files on your computer. There is no account and no telemetry.
-- **Private values that holdback finds are replaced.** If it cannot check a request, it does not send it. Its model is downloaded once from Hugging Face (about 115 MB).
+- **Private values that holdback finds are replaced.** If it cannot check a request, it does not send it. Its model is downloaded once from Hugging Face (about 115 MB). [Compared with other tools](https://daveyuwang.github.io/holdback/en/privacy/#compared-with-other-tools)
 - **Some things still leave.** holdback misses some values, and images and PDFs pass through unchanged.
 - **The Claude desktop app has more exceptions.** What you type is sent as you typed it, except for keys, passwords and the numbers of cards, bank accounts and identity documents. With Claude Code before 2.1.328, or with a Team or Enterprise account, holdback checks only what tools return.
 
@@ -91,4 +99,4 @@ holdback init
 
 ## Contribute or report a problem
 
-Start with the [contributor guide](AGENTS.md). Report a leak or a security problem privately, as [SECURITY.md](SECURITY.md) says. The detector has its own [training recipe](distill/README.md) and [model card](https://huggingface.co/limbo23/holdback-student).
+Start with the [contributor guide](CONTRIBUTING.md). Report a leak or a security problem privately, as [SECURITY.md](SECURITY.md) says. The detector has its own [training recipe](distill/README.md) and [model card](https://huggingface.co/limbo23/holdback-student).

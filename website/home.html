@@ -3,8 +3,8 @@
 {% block about %}{{ tr("See what a coding agent left open, send it back with one key, and keep private data on your computer.", "看清编码 agent 还有什么没做完，按一个键送回去，并把隐私数据留在自己的电脑上。") }}{% endblock %}
 {% block body %}
     <article class="home">
-      <h1>{{ tr("Know what your coding agent missed", "看清 agent 还差什么") }}</h1>
-      <p>{{ tr("Your agent says it is done. holdback compares that with what it ran and changed, marks what is still open in yellow, and sends it back to the same session when you press Enter.", "agent 说做完了。holdback 把这句话和它运行过、改动过的内容对照，用黄色标出还没做完的事。按下回车，就送回同一个会话。") }}</p>
+      <h1>{{ tr("Know what your coding agent", "看清 agent") }} <mark>{{ tr("missed", "还差什么") }}</mark></h1>
+      <p>{{ tr("Your agent says it is done. holdback marks what is still open in yellow. Press Enter, and it goes back to the same session.", "agent 说做完了。holdback 用黄色标出还没做完的事，按下回车，就送回同一个会话。") }}</p>
       <div class="start">
         <div class="code"><pre tabindex="0"><code>{{ install }}</code></pre></div>
         <a class="btn main" href="quickstart/">{{ tr("Get started", "开始使用") }}</a>
@@ -12,19 +12,27 @@
       {% if live %}
       <figure class="live">
         <iframe src="../demo/#lang={{ lang }}" title="{{ tr("A working example of the workbench", "可以操作的工作台示例") }}" loading="lazy"></iframe>
-        <figcaption>{{ tr("Try it: press Enter, or anything yellow.", "试试看：按回车，或者点黄色的地方。") }}</figcaption>
+        <figcaption>{{ tr("Try it: press Enter, or anything yellow.", "试试看：按回车，或者点黄色的地方。") }} <a href="example/">{{ tr("Follow it step by step", "跟着走一遍") }}</a></figcaption>
       </figure>
       {% endif %}
+      <section class="private">
+        <div>
+          <h2>{{ tr("Private data stays here", "隐私数据留在本机") }}</h2>
+          <p>{{ tr("The agent works with placeholders. Your files keep the real values.", "agent 用占位符工作，你的文件里仍是真实值。") }}</p>
+          <p><a href="privacy/">{{ tr("How it works", "工作原理") }}</a></p>
+        </div>
+        {% include "kept.html" %}
+      </section>
       <ul class="ways">
         {% for s, text in [
-          ("review", tr("A test that has to run again, a line that no test reached, a change that the agent did not mention.", "要重跑的测试、没有测到的代码行、agent 没有提到的改动。")),
-          ("send", tr("Your words go to the running session, and only when you press.", "你的话送到正在运行的会话，按了才送。")),
-          ("several-agents", tr("All projects are on one page, and your computer tells you when an agent stops or waits for you.", "所有项目都在一个页面里。有 agent 停下或在等你时，电脑会告诉你。")),
-          ("long-tasks", tr("Each step of the plan has a row, with the tests behind it.", "计划里的每一步占一行，旁边是它的测试。")),
-          ("privacy", tr("Names, emails and keys stay here. The agent works with placeholders.", "姓名、邮箱和密钥留在本机，agent 用占位符工作。")),
-          ("claude-code", tr("A plugin says at the end of each turn what is open, and brings your words to the session.", "插件在每一轮结束时说出还有什么没做完，并把你的话带给会话。")),
+          ("review", tr("Tests to run again, lines without a test, changes left unsaid.", "要重跑的测试、没测到的代码、没提到的改动。")),
+          ("send", tr("Your words reach the running session, only when you press.", "你的话送到正在运行的会话，按了才送。")),
+          ("several-agents", tr("All projects on one page, and a notice when one needs you.", "所有项目在一个页面里，需要你时会通知。")),
+          ("long-tasks", tr("Each step of the plan with the tests behind it.", "计划里的每一步，以及它背后的测试。")),
+          ("claude-code", tr("In the terminal and in the desktop app.", "终端和桌面应用都能用。")),
+          ("clients", tr("What works with which client.", "每个客户端能用哪些功能。")),
         ] %}
-        <li><a href="{{ s }}/"><strong>{{ names[s] }}</strong><span>{{ text }}</span>{{ icon("right") }}</a></li>
+        <li><a href="{{ s }}/"><strong>{{ names[s] }}{{ icon("right") }}</strong><span>{{ text }}</span></a></li>
         {% endfor %}
       </ul>
     </article>

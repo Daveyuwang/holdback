@@ -6,7 +6,7 @@
   the word was replaced in each path, each branch and each test run. In 48 real sessions of 40 projects this was one replacement
   of seven. It protected nothing, because Claude Code tells the model the path of this folder itself. Now the name of the folder
   that a session starts in stays, as your login name does, unless it is on your replace list.
-  [What hook mode does not cover](docs/en/claude-code.md#what-hook-mode-does-not-cover)
+  [What hook mode does not cover](docs/en/hook-mode.md#what-hook-mode-does-not-cover)
 - **Fix:** in a sentence such as "set `DB_PASS=` and `API_KEY=`" the word between the two settings is no password. It was
   replaced in the rest of the session.
 
@@ -18,11 +18,11 @@ Hook mode, the protection in the Claude desktop app, no longer stands between yo
   up the person you asked about, and a mail or calendar tool got `[PRIVATE_EMAIL_2]` as the address. Of 5,808 messages of its
   maintainer it would have changed 758, most of them for a name. Now 98 change. Keys, passwords, the numbers of cards, bank
   accounts and identity documents, and what is on your replace list are still replaced, and so are private values in what you
-  paste and in the prompt of a program. [What you type](docs/en/claude-code.md#what-you-type)
+  paste and in the prompt of a program. [What you type](docs/en/hook-mode.md#what-you-type)
 - **MCP tools get the values that they need.** In hook mode they always got placeholders, so the agent could not find a customer
   whom the same server had listed a moment ago. Now a server gets what you typed or pasted and what it returned itself in the
   session. A value from a file on your computer stays there until you name it.
-  [Tools in hook mode](docs/en/claude-code.md#tools-in-hook-mode)
+  [Tools in hook mode](docs/en/hook-mode.md#tools-in-hook-mode)
 - **Checked with the newest Claude Code every day.** Hook mode depends on how Claude Code calls it, and a new version comes
   almost every day. The check runs every tool with a made-up provider and needs no account.
 - **Fix: on Linux `claude -p` ends again.** With the plugin installed it did its work and then waited forever, since 1.1.0. The
@@ -41,7 +41,7 @@ open things has been checked on real sessions.
   cannot check is not sent. [Hook mode](docs/en/claude-code.md#hook-mode)
 - **It says when it cannot.** This takes Claude Code 2.1.328 or later, and Claude Code does not offer it with a Team or
   Enterprise account. There holdback checks what tools return, as before, and tells you so once. What a failed `Bash`
-  command printed is now checked there too, [with a few exceptions](docs/en/claude-code.md#when-holdback-cannot-see-the-requests).
+  command printed is now checked there too, [with a few exceptions](docs/en/hook-mode.md#when-holdback-cannot-see-the-requests).
 - **`Monitor` works, and so do keys that you type.** Where whole requests are checked, a key in a message is replaced instead
   of stopped. Only a first message with a key in it still is, because holdback does not know yet whether it will see it.
 - **Edits of lines with private values work.** Claude Code looks for the old text of an edit in the file before it asks a
@@ -73,7 +73,7 @@ Hook mode, which protects sessions in the Claude desktop app, no longer keeps th
 
 - **Search, skills and subagents work in hook mode.** Since 0.7.0 holdback refused all built-in tools there but ten, among
   them `WebSearch`, `WebFetch`, `Skill` and `Agent`. Now they run, and holdback checks what they return. When it cannot check
-  a result, the model gets none of it. [Tools in hook mode](docs/en/claude-code.md#tools-in-hook-mode)
+  a result, the model gets none of it. [Tools in hook mode](docs/en/hook-mode.md#tools-in-hook-mode)
 - **Fix: the end of a background command shows no real values.** Claude Code then tells the model the description of the
   command, or the command itself, and hook mode had put the real values into both. Now this text keeps the placeholders.
 - **Fix: a background command can be stopped.** Its ID can look like a key, so the model got a placeholder for it and could
@@ -379,7 +379,7 @@ including one that hook mode started on its own, and how to restart it.
   Inside tool arguments every string is now redacted, except binary media.
 - **Tools that pass their input to a model, in hook mode:** Hook mode put real values back into the input of every
   tool, so a subagent's prompt, a web search or a scheduled prompt could carry values to the provider that the
-  session held only as placeholders. These tools, listed in the [user guide](docs/en/claude-code.md#tools-in-hook-mode),
+  session held only as placeholders. These tools, listed in the [user guide](docs/en/hook-mode.md#tools-in-hook-mode),
   now receive the placeholders, and a subagent's own file and command tools still get the real values.
 - **Tool output under `signature`, `encrypted_content` and `file_data`, in hook mode:** These keys were skipped as if
   they held signed or binary data, so text under them, such as an email signature, reached the model. It is now

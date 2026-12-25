@@ -19,6 +19,14 @@ agent 说做完了。holdback 把这句话和它实际跑过、改过的内容�
 
 这是一个虚构的会话。agent 说测试全部通过，其实 `npm test` 失败后没有重跑，`discount.rs` 第 10 行没有测试跑到，`ci.yml` 的改动它也没有提。
 
+## 为什么用它
+
+- **diff 只告诉你改了什么，** 看不出最后一次改动之后有没有跑过测试，也看不出 agent 隐瞒了什么。
+- **CI 只跑让它跑的内容。** 在上面的会话里，agent 就让它跳过了集成测试。
+- **agent 的总结只是一种说法。** holdback 用会话里的命令、结果和改动逐一核对，这时会话还在，缺的可以马上补。
+
+holdback 不替你找代码里的错误，所以代码审查和 CI 照样需要。[跟着例子走一遍](https://daveyuwang.github.io/holdback/zh/example/)
+
 ## 快速上手
 
 在 macOS 或 Linux 上安装：
@@ -71,7 +79,7 @@ holdback init
 ## 什么会离开你的电脑
 
 - **审查不发送任何内容。** 它只读本机文件，没有账号，也没有遥测。
-- **holdback 找到的隐私数据会被替换。** 无法检查的请求不会发出。模型从 Hugging Face 下载一次，约 115 MB。
+- **holdback 找到的隐私数据会被替换。** 无法检查的请求不会发出。模型从 Hugging Face 下载一次，约 115 MB。[和其他工具比较](https://daveyuwang.github.io/holdback/zh/privacy/#compared-with-other-tools)
 - **有些内容仍会发出。** holdback 会漏掉一些值，图片和 PDF 也会原样发出。
 - **Claude 桌面应用里例外更多。** 你打的字原样发出，只有密钥、密码、银行卡号、银行账号和证件号码会被替换。Claude Code 版本低于 2.1.328，或者用 Team、Enterprise 账号时，holdback 只检查工具返回的内容。
 
@@ -91,4 +99,4 @@ holdback init
 
 ## 参与开发或报告问题
 
-先看[贡献者指南](AGENTS.md)。发现泄露或安全问题，请按 [SECURITY.md](SECURITY.md) 私下报告。检测模型另有[训练步骤](distill/README.md)和[模型卡](https://huggingface.co/limbo23/holdback-student)。
+先看[贡献者指南（英文）](CONTRIBUTING.md)。发现泄露或安全问题，请按 [SECURITY.md](SECURITY.md) 私下报告。检测模型另有[训练步骤](distill/README.md)和[模型卡](https://huggingface.co/limbo23/holdback-student)。
