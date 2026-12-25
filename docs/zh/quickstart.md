@@ -36,16 +36,20 @@ holdback 读取这些 agent 存在你电脑上的会话，不需要任何设置�
 holdback init
 ```
 
-它会配置找到的每个 agent，不会写入任何 API 密钥。想先看看会改什么，加上 `--dry-run`。
+它会配置找到的每个 agent，不写入任何 API 密钥，也不动你自己的网关地址。加上 `--dry-run` 可以先看会改什么。
 
 | agent | 得到什么 |
 | --- | --- |
-| Claude Code | 一个插件：把你在页面上写的话带回会话，并把工具输出里的隐私数据留在本机 |
+| Claude Code | 一个插件：把你在页面上写的话带回会话，并把隐私数据留在本机 |
 | Codex、OpenCode、DeepSeek Harness | 一个本地代理：替换请求里的隐私数据 |
 
-然后新开一个会话。如果 OpenCode 在后台运行，用 `opencode service restart` 重启它。`holdback init --undo` 可以全部撤销。
+然后新开一个会话。如果 OpenCode 在后台运行，用 `opencode service restart` 重启它。
 
-改动任何文件之前，它会先复制一份，命名为 `<file>.before-holdback-<timestamp>`。你自己的网关地址保持不变。`--harness claude|codex|opencode|dsh|generic` 只配置一个 agent，`--proxy` 让终端里的 Claude Code 也走代理，`--no-service` 不装后台服务。
+- `--harness claude|codex|opencode|dsh|generic` 只配置一个 agent。
+- `--proxy` 让终端里的 Claude Code 也走代理，[保护更全面](privacy.md#代理还是钩子模式)。
+- `--no-service` 不装后台服务。
+
+`holdback init --undo` 可以全部撤销。改动文件之前，它会先复制一份，命名为 `<file>.before-holdback-<timestamp>`。
 
 ## 检查配置
 

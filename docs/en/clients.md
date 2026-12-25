@@ -79,18 +79,16 @@ Set the client's base URL to `http://127.0.0.1:8787/<upstream>`, followed by the
 
 ## Tested versions
 
-| Client | Proxy mode | Hook mode | Tested version |
+| Client | Proxy | Hook mode | Tested version |
 | --- | --- | --- | --- |
-| Claude Code | In a terminal, with `holdback run claude` or `holdback init --proxy`. Not in the Claude desktop app, which sets its own API address | With the plugin and `HOLDBACK_HOOKS=1`, in the desktop app and in a terminal | 2.1.337 (proxy, 2026-12-07). 2.1.311 (loopback, signed-in proxy file tasks and hook checks, 2026-12-06). 2.1.355 (hook mode with whole requests, 2026-12-24) |
-| Codex | With an API key, not with ChatGPT sign-in | No: Codex hooks cannot change tool output | 0.174.0 (2026-12-07) |
+| Claude Code | In a terminal | In the desktop app and in a terminal | 2.1.337 (proxy, 2026-12-07), 2.1.358 (hook mode, 2026-12-25) |
+| Codex | With an API key | No: its hooks cannot change tool output | 0.174.0 (2026-12-07) |
 | OpenCode | Yes | No | 2.4.5 (2026-12-07) |
-| DeepSeek Harness (`dsh`) | With an API key, not with DeepSeek account sign-in | No | 0.2.2-rc.5 (2026-12-07) |
+| DeepSeek Harness (`dsh`) | With an API key | No | 0.2.2-rc.5 (2026-12-07) |
 
-On Linux x86-64, build `cca7c19` passed nine proxy setups against a local server with the versions of December 7. Each client also created a file and corrected another one through a real provider: Claude Code with Anthropic, Codex with Qwen on Bailian, OpenCode and DeepSeek Harness with DeepSeek. The proxy passed a real tool call of the OpenAI Responses API with `gpt-5.4`. Codex with a GPT model is not verified, because OpenAI declined its requests under the test account's monthly limit.
-
-Hook mode passed its checks on Claude Code 2.1.311 with Haiku 5.5 and Sonnet 5.5, and with Sonnet also in the desktop app's mode: local files held the real values, and the resumed request held none of the planted ones. These checks call real models and are not part of every release.
-
-`bench/check_hook_tools.py` needs no model, and GitHub runs it every day with the newest Claude Code. A stand-in for the provider lets Claude Code call 18 tools. Made-up addresses lie in their results, in a paste, a piped text, `CLAUDE.md` and a skill, and in files that Claude Code attaches by itself, also after `/compact`. In 2.1.328, in 2.1.355 (the version of the desktop app on 2026-12-24) and in 2.1.358 on Linux, none of them reached the provider, and an address that the user typed did. An MCP server got the typed one, the pasted one and its own, and a placeholder for the one from a file. With 2.1.311 none reached it from the results of tools, and the user was told about the rest.
+- **Proxy:** each client created and corrected a file through a real provider: Claude Code with Anthropic, Codex with Qwen on Bailian, OpenCode and DeepSeek Harness with DeepSeek. Codex with a GPT model is not verified.
+- **Hook mode:** GitHub checks the newest Claude Code every day with `bench/check_hook_tools.py`, which needs no model. Made-up addresses lie in tool results, pastes, piped text, `CLAUDE.md`, a skill and attached files. In 2.1.328 and 2.1.358 none of them reached the provider, and an address that the user typed did.
+- **Hook mode with a real model:** checked by hand and not for every release, last with Claude Code 2.1.358 and Haiku 5.5 on 2026-12-25.
 
 ## Platforms
 

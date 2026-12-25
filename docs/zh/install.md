@@ -41,13 +41,13 @@ gh attestation verify holdback-aarch64-apple-darwin.tar.gz --repo Daveyuwang/hol
 brew upgrade holdback
 ```
 
-也可以再运行一次安装脚本，它会顺便重启后台服务。用 Homebrew 更新后，在后台运行的代理一小时没有收到请求，就会自己换成新程序。想马上换，就运行：
+也可以再运行一次安装脚本，它会顺便重启后台服务。用 Homebrew 更新后，请自己重启：
 
 ```bash
 holdback service install
 ```
 
-1.1.9 之前的代理不会自己换，升级后要运行一次这条命令。用 Homebrew 安装的更要运行：旧版服务启动的是旧版本文件夹里的程序，而 Homebrew 升级时会删掉那个文件夹，下次登录后就没有代理可用。`holdback doctor` 会指出这样的服务。
+不运行这条命令，1.1.9 及以后的代理会在一小时没有请求后自己换成新程序。更早的代理必须运行：Homebrew 会删掉旧服务所用的文件夹，下次登录后就没有代理可用。
 
 Claude Code 插件也要更新，并重启已经打开的会话：
 
@@ -55,7 +55,7 @@ Claude Code 插件也要更新，并重启已经打开的会话：
 claude plugin marketplace update holdback && claude plugin update holdback@holdback
 ```
 
-插件和代理都是 1.2.0 或更新的版本时，钩子模式才会检查完整请求。旧代理还在运行时，新会话会说明这一点，holdback 只检查工具返回的内容。
+插件和代理都是 1.2.0 或更新的版本时，钩子模式才会检查完整请求。代理较旧时，新会话会说明这一点。
 
 ## 后台服务
 
@@ -63,16 +63,25 @@ claude plugin marketplace update holdback && claude plugin update holdback@holdb
 
 ## 检测模型
 
-首次使用隐私检测时会把 holdback 的检测模型下载到 `~/.cache/holdback`。它有 2870 万参数，由 OpenAI 的 [Privacy Filter](https://github.com/openai/privacy-filter) 蒸馏而来，约 115 MB，Apache-2.0 协议，详见[模型卡](https://huggingface.co/limbo23/holdback-student)。holdback 会用固定的 SHA-256 核对每个文件，对不上的不保留。设置 `HF_ENDPOINT` 可以改从 Hugging Face 镜像下载；机器不能联网时，把模型文件自己放进一个文件夹，再用 `HOLDBACK_STUDENT_DIR` 指向它。
+首次使用隐私检测时，holdback 会把检测模型下载到 `~/.cache/holdback`。它有 2870 万参数，由 OpenAI 的 [Privacy Filter](https://github.com/openai/privacy-filter) 蒸馏而来（约 115 MB，Apache-2.0，[模型卡](https://huggingface.co/limbo23/holdback-student)）。SHA-256 对不上的文件不会保留。
 
-holdback 用自己的代码运行模型，权重文件直接映射进内存，不再复制一份；映射进来的模型文件算作文件缓存，系统需要时可以收回。代理启动后 0.05 秒就能响应，空闲时占用约 25 MB 内存，处理过长文本后 60 到 80 MB；900 个字符的新请求多花约 9 毫秒，13 KB 的文件改一行后多花约 13 毫秒。这些数字在一台同时做着别的工作的 Apple M5 上[测得](../benchmarks.zh-CN.md#测量了什么)。macOS 上的矩阵运算交给苹果的 Accelerate 库，其他系统用一个可移植的 Rust 库。
+| 目的 | 设置 |
+| --- | --- |
+| 从 Hugging Face 镜像下载 | `HF_ENDPOINT` |
+| 使用自己拷来的文件，比如机器不能联网时 | `HOLDBACK_STUDENT_DIR` |
+| 改用完整的 Privacy Filter（约 0.9 GB） | `HOLDBACK_DETECTOR=privacy-filter` |
+| 使用自己的 Privacy Filter 副本 | `HOLDBACK_MODEL_DIR` |
 
-设置 `HOLDBACK_DETECTOR=privacy-filter` 可以改用 Privacy Filter 本身，即它的 4 位量化 ONNX 模型，约 0.9 GB（自己的副本用 `HOLDBACK_MODEL_DIR` 指定）。两种模型的漏检率、误替换率和速度见[基准](../benchmarks.zh-CN.md)和[隐私报告](../report.md)。[训练步骤](../../distill/README.md)给出了学生模型的复现方法。
+在 Apple M5 上，代理 0.05 秒启动，空闲时占用约 25 MB 内存，处理过长文本后 60 到 80 MB，900 个字符的新请求多花约 9 毫秒。[基准](../benchmarks.zh-CN.md) · [隐私报告](../report.md) · [训练步骤](../../distill/README.md)
 
 ## 关闭 holdback
 
-`holdback init --undo` 会撤掉 `holdback init` 给每个已安装客户端写入的配置，然后卸载后台服务。加 `--harness NAME` 只关闭一个客户端，后台服务留给其他客户端继续用；加 `--dry-run` 先预览改动。你自己设置的值（例如自定义网关地址）会保留。用 `holdback run` 启动的会话不改配置，不需要撤销；会话审查也没有需要关闭的东西。
+```bash
+holdback init --undo
+```
 
-`sh install.sh --uninstall` 会先运行 `holdback init --undo` 和 `holdback service uninstall`，再删除可执行文件。用 Homebrew 安装的，要在 `brew uninstall holdback` 之前运行 `holdback init --undo`：客户端如果还指向代理，就连不上模型；Claude Code 插件开着 hook 模式时，找不到 `holdback` 命令就会拒绝工具调用。
+它撤掉 `holdback init` 给每个客户端写入的配置，并卸载后台服务。`--harness NAME` 只关闭一个客户端，`--dry-run` 先预览改动。你自己的设置会保留，比如自定义网关地址。
 
-如果 Codex 原来显式设置了 `model_provider = "openai"`，只要 `init` 在该行添加的标记还在，撤销时就会恢复原设置。撤销会保留注释。如果你自定义了 `[model_providers.holdback]` 表，停用路由后会保留该表。末尾没有换行的 `config.toml` 会多出一个换行。JSON 格式的客户端文件如果原本用两个空格缩进并以换行结尾，会逐字节还原。各份 `<file>.before-holdback-<timestamp>` 备份都会保留。
+**卸载之前请先运行它。** 客户端如果还指向代理，就连不上模型；`holdback` 命令没了以后，钩子模式会拒绝工具调用。然后运行 `brew uninstall holdback`。用安装脚本装的，`sh install.sh --uninstall` 会把两步一起做完。
+
+`init` 改过的每个文件旁边都留有备份 `<file>.before-holdback-<timestamp>`。Codex 的 `config.toml` 里，你自己改过的 `[model_providers.holdback]` 表也会留下，但不再使用。
