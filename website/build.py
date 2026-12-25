@@ -31,10 +31,10 @@ VERSION = re.search(r'^version = "(.+)"$', (ROOT / "rust/holdback/Cargo.toml").r
 
 # The order of the pages. A page that is not in docs/en and docs/zh names its file for each language.
 GROUPS = [
-    ("Get started", "开始使用", ["home", "quickstart", "install"]),
+    ("Get started", "开始使用", ["home", "quickstart", "example", "install"]),
     ("Review a session", "审查会话", ["review", "send", "several-agents", "long-tasks", "project"]),
     ("Private data", "隐私数据", ["privacy", "correct", "limits"]),
-    ("Clients", "客户端", ["claude-code", "clients"]),
+    ("Clients", "客户端", ["claude-code", "hook-mode", "clients"]),
     ("Reference", "参考", ["commands", "configuration", "proxy", "troubleshooting", "stability"]),
     ("Results", "测评与记录", ["benchmarks", "report", "report-oversight", "security", "changelog"]),
 ]
@@ -57,6 +57,31 @@ SHORT = {
 HOME = ("Overview", "概览")
 
 MARKDOWN = MarkdownIt().enable("table")
+# The marks of the workbench, drawn beside the words for them: a table under a heading, row by row. `tag` sets the words themselves
+# as the page of the workbench does.
+MARKS = {
+    ("review", "read-the-picture"): ["result", "hollow", "holds", "old", "edit", "open", "kept", "agent"],
+    ("review", "what-yellow-means"): ["tag"] * 9,
+    ("several-agents", "all-projects-in-one-place"): ["asks", "count", "busy"],
+    ("long-tasks", "read-the-board"): ["passed", "untested", "eye", "rows"],
+}
+DRAWN = {
+    "result": '<circle class="pass" cx="13" cy="10" r="5.5"/><rect class="fail" x="33" y="5" width="10" height="10" rx="2.5" transform="rotate(45 38 10)"/>',
+    "hollow": '<circle class="ring" cx="28" cy="10" r="4.8"/>',
+    "holds": '<path class="good" d="M8 10h48"/><circle class="pass" cx="8" cy="10" r="5.5"/>',
+    "old": '<path class="old" d="M16 10h40"/><circle class="pass" cx="8" cy="10" r="5.5"/>',
+    "edit": '<path class="track" d="M0 10h56"/><path class="cut" d="M28 4v12"/>',
+    "open": '<path class="thread" d="M2 10h20"/><path class="thread cut" d="M2 4v12"/><rect class="pen" x="20" y="2" width="36" height="16" rx="5"/>',
+    "kept": '<path class="track" d="M0 10h56"/><rect class="bar" x="14" y="5" width="28" height="10" rx="3"/>',
+    "agent": '<path class="track" d="M0 10h56"/><path class="work" d="M12 10h30"/>',
+    "asks": '<rect class="pen" x="18" width="20" height="20" rx="6"/><text x="28" y="14.5">?</text>',
+    "count": '<rect class="pen" x="18" width="20" height="20" rx="6"/><text x="28" y="14.5">3</text>',
+    "busy": '<circle class="halo" cx="28" cy="10" r="9"/><circle class="pass" cx="28" cy="10" r="5"/>',
+    "passed": '<rect class="pass" x="6" y="3" width="44" height="14" rx="4"/>',
+    "untested": '<rect class="due" x="7" y="4" width="42" height="12" rx="3.5"/>',
+    "eye": '<g class="eye" transform="translate(18) scale(.84)"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></g>',
+    "rows": '<path class="track" d="M0 5h56M0 15h56"/><rect class="fail" x="30" y="1.5" width="7" height="7" rx="1.5" transform="rotate(45 33.5 5)"/><circle class="pass" cx="44" cy="15" r="3.8"/>',
+}
 TEMPLATES = Environment(loader=FileSystemLoader(HERE), autoescape=True, undefined=StrictUndefined, trim_blocks=True, lstrip_blocks=True)
 
 
@@ -130,6 +155,24 @@ def pair(en, zh):
         assert en.slug in FILES, f"docs/en/{en.slug}.md and docs/zh/{en.slug}.md have different headings"
 
 
+def draw(tokens, start, marks):
+    """Puts the marks in front of the first cells of the table at `start`, or sets their words as tags."""
+    cells = []
+    for i in range(start, len(tokens)):
+        if tokens[i].type == "table_close":
+            break
+        if tokens[i].type == "tr_open" and tokens[i + 1].type == "td_open":
+            cells.append((tokens[i + 1], tokens[i + 2]))
+    assert len(cells) == len(marks), f"{len(cells)} rows for {len(marks)} marks"
+    for (cell, words), mark in zip(cells, marks):
+        if mark == "tag":
+            tags = "".join(f'<span class="tag">{escape(w)}</span> ' for w in re.split(r", |、", words.content))
+            words.children = [Token("html_inline", "", 0, content=tags)]
+        else:
+            cell.attrSet("class", "drawn")
+            words.children.insert(0, Token("html_inline", "", 0, content=f'<svg viewBox="0 0 56 20" aria-hidden="true">{DRAWN[mark]}</svg>'))
+
+
 class Book:
     """The pages of one language."""
 
@@ -162,9 +205,11 @@ class Book:
         parts = [dict(id="", label=page.menu, text=[page.lead])]
         heads = {id(h["token"]): h for h in page.heads}
         out = []
+        marks = {spot: row for (slug, spot), row in MARKS.items() if slug == page.slug}
         for i, t in enumerate(page.tokens):
             if t.type == "heading_open":
                 h = heads[id(t)]
+                drawn = marks.pop(h["id"], None)
                 t.attrSet("id", h["id"])
                 parts.append(dict(id=h["id"], label=h["label"], text=[]))
                 inner = page.tokens[i + 1]
@@ -184,9 +229,14 @@ class Book:
                 parts[-1]["text"].append(t.content)
             elif t.type == "table_open":
                 out.append(Token("html_block", "", 0, content='<div class="table" tabindex="0">'))
+                table = i
             out.append(t)
             if t.type == "table_close":
                 out.append(Token("html_block", "", 0, content="</div>"))
+                if drawn:
+                    draw(page.tokens, table, drawn)
+                    drawn = None
+        assert not marks, f"{page.slug} has no heading {list(marks)}"
         # A line may end between a Chinese comma and a name in code.
         page.html = re.sub("([、，。：；])<code", r"\1<wbr><code", MARKDOWN.renderer.render(out, MARKDOWN.options, {}))
         page.parts = [dict(id=p["id"], label=p["label"], text=" ".join(" ".join(p["text"]).split())) for p in parts]

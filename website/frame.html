@@ -20,6 +20,16 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{% block title %}{% endblock %}</title>
 <meta name="description" content="{% block about %}{% endblock %}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="holdback">
+<meta property="og:title" content="{{ self.title() }}">
+<meta property="og:description" content="{{ self.about() }}">
+<meta property="og:url" content="{{ site }}/{{ lang }}/{% if slug != 'home' %}{{ slug }}/{% endif %}">
+<meta property="og:image" content="{{ site }}/assets/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="holdback: know what your coding agent missed">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="{{ up }}assets/icon.svg">
 {% for code in ["en", "zh"] %}
 <link rel="alternate" hreflang="{{ code }}" href="{{ site }}/{{ code }}/{% if slug != 'home' %}{{ slug }}/{% endif %}">
@@ -38,7 +48,7 @@ try {
 <script defer src="{{ up }}assets/site.js"></script>
 <script type="speculationrules">{"prefetch":[{"where":{"selector_matches":"nav a, .pager a, article a"},"eagerness":"moderate"}]}</script>
 </head>
-<body data-root="{{ up }}{{ lang }}/">
+<body data-root="{{ up }}{{ lang }}/"{% if slug == "home" %} class="front"{% endif %}>
 <a class="skip" href="#main">{{ tr("Skip to content", "跳到正文") }}</a>
 <header class="top">
   <button class="btn icon" id="open" aria-label="{{ tr('Menu', '目录') }}" aria-controls="rail" aria-expanded="false">{{ icon("menu") }}</button>
@@ -52,8 +62,13 @@ try {
       <a class="btn" id="language" lang="{{ tr('zh-CN', 'en') }}" hreflang="{{ tr('zh', 'en') }}" href="{{ up }}{{ other }}/{% if slug != 'home' %}{{ slug }}/{% endif %}">{{ tr("中文", "English") }}</a>
       <button class="btn icon" id="theme" aria-label="{{ tr('Dark page', '深色页面') }}">{{ icon("theme") }}</button>
     </div>
+    {% if slug == "home" %}
+    <nav class="short" aria-label="{{ tr('Start', '开始') }}">
+      <a href="quickstart/">{{ names["quickstart"] }}</a><a href="commands/">{{ names["commands"] }}</a><a href="changelog/">{{ names["changelog"] }}</a><a href="{{ repo }}">GitHub</a>
+    </nav>
+    {% endif %}
     <button class="find field">{{ icon("find") }}<span>{{ find }}</span><kbd>⌘K</kbd></button>
-    <nav aria-label="{{ tr('Pages', '目录') }}">
+    <nav class="pages" aria-label="{{ tr('Pages', '目录') }}">
       {% for label, slugs in menu %}
       <h2>{{ label }}</h2>
       <ul>

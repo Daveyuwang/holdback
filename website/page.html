@@ -2,7 +2,7 @@
 {% block title %}{{ title }} | holdback{% endblock %}
 {% block about %}{{ page.lead or title }}{% endblock %}
 {% block body %}
-    <article{% if not page.translated %} lang="en"{% endif %}>
+    <article{% if slug == "quickstart" %} class="steps"{% endif %}{% if not page.translated %} lang="en"{% endif %}>
       <h1>{{ title }}</h1>
       {% if intro %}<p>{{ intro|safe }}</p>{% endif %}
 
@@ -12,6 +12,7 @@
         {% for h in page.heads if h.level == 2 %}<a href="#{{ h.id }}">{{ h.label }}</a>{% endfor %}
       </details>
       {% endif %}
+      {% if slug == "privacy" %}{% include "kept.html" %}{% endif %}
       {{ page.html|safe }}
       <footer>
         <nav class="pager" aria-label="{{ tr('Next pages', '前后页') }}">
