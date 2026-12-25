@@ -53,7 +53,7 @@ open things has been checked on real sessions.
 - **Fewer harmless things are replaced.** Numbers in tables, ordinary words, names of models and media files, run numbers and
   the names in a short file list are no longer taken for people, addresses or phone numbers. The benchmarks miss as much as
   before.
-- **Checked on real sessions.** In 90 recent sessions of its maintainer holdback listed 11 things, and 9 of them were open.
+- **Checked on real sessions.** In 90 recent sessions of its maintainer holdback listed 11 things, and 9 of them were right.
   The two others came from a file name in a text that a script wrote and from a folder that got a new name. Both causes are
   fixed. [How this was checked](docs/benchmarks.md#on-real-sessions)
 - **Maintenance.** All dependencies are up to date, and CI builds with a fixed version of Rust.

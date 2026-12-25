@@ -89,7 +89,7 @@ holdback init
 
 | Question | Result |
 | --- | --- |
-| Does it find what is open? | In 2,055 generated sessions with known answers, it missed nothing and listed nothing extra. In 90 real sessions it listed 11 things, and 9 were open. |
+| Does it find what is open? | In 2,055 generated sessions with known answers, it missed nothing and listed nothing extra. In 90 real sessions it listed 11 things, and 9 were right. |
 | Does it find private values? | It replaced all 42 values planted in held-out developer output. |
 | Does it find credentials in code? | Of 998 credentials in a public sample, it replaced 674 fully and 35 partly. Of the 289 that it left, 257 are UUIDs, nonces or application IDs, which it keeps on purpose. |
 | Does it replace harmless text? | Still too often. In 2,500 real tool outputs, 1.2.0 replaced 929 places in hook mode. A script judged 179 right and 173 wrong, and could not tell for the rest. |
