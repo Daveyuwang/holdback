@@ -45,6 +45,14 @@ jobs:
       - name: Check hook mode with every tool of Claude Code
         if: ${{ !cancelled() }}
         run: python3 bench/check_hook_tools.py
+      - name: Check Codex queueing with a temporary session
+        if: ${{ !cancelled() }}
+        run: |
+          if help=$(codex queue --help 2>/dev/null) && [[ "$help" == *--thread* && "$help" == *--message* ]]; then
+            python3 bench/check_codex_queue.py
+          else
+            echo 'This Codex lacks the required queue options. The workbench offers Copy.'
+          fi
       - name: Audit a temporary OpenCode session during and after its test
         if: ${{ !cancelled() }}
         run: python3 bench/check_opencode.py

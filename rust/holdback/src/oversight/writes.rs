@@ -11,19 +11,88 @@ pub struct Write {
     pub path: String,
     /// The simple command that does it, as `split_shell` counts them.
     pub seg: usize,
-    /// It stands in a script that writes files, which may only read this one.
-    pub maybe: bool,
+    pub source: &'static str,
 }
+
+/// A script that writes files may only read this one.
+pub const MAYBE_WRITTEN: &str = "script";
+pub const SHELL_PATCH: &str = "apply_patch";
 
 #[derive(Debug, Clone, Default)]
 pub struct Writes {
     pub files: Vec<Write>,
+    /// Project modules tried directly in inline Python, by command and import path.
+    pub tried: Vec<(usize, String)>,
+    /// Each file Git puts back, at the simple command that does it.
+    pub reverts: Vec<(usize, String)>,
+    /// Git can put the same changes back later, even in the same command.
+    pub stashes: Vec<(usize, Stash)>,
     /// The first simple command that may have changed files it does not name.
     pub others: Option<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub enum Stash {
+    Save(Vec<String>),
+    Pop,
+    Apply,
+    Drop,
+    Clear,
+}
+
+fn path_at(place: &Place, path: &str) -> String {
+    let path = path.trim_start_matches("./");
+    if place.dir.is_empty() || path.starts_with('/') { path.to_string() } else { format!("{}/{path}", place.dir) }
+}
+
+fn stash(args: &[Word], place: &Place) -> Option<Stash> {
+    let verb = args.first().map_or("", |a| a.masked);
+    let top = || args.iter().skip(1).all(|a| a.masked.starts_with('-') || matches!(a.unquoted(), "0" | "stash@{0}"));
+    match verb {
+        "pop" if top() => Some(Stash::Pop),
+        "apply" if top() => Some(Stash::Apply),
+        "drop" if top() => Some(Stash::Drop),
+        "clear" => Some(Stash::Clear),
+        "" | "push" | "save" | "-u" | "--include-untracked" | "-q" | "--quiet" => {
+            let mut paths = if verb == "push" { &args[1..] } else if verb == "save" { &[] } else { args };
+            while let Some((flag, rest)) = paths.split_first().filter(|(a, _)| a.masked.starts_with('-')) {
+                paths = rest;
+                if flag.masked == "--" {
+                    break;
+                }
+                if matches!(flag.masked, "-m" | "--message") {
+                    paths = rest.get(1..)?;
+                }
+            }
+            let paths = paths.iter().map(|a| path_at(place, a.unquoted()));
+            Some(Stash::Save(paths.collect()))
+        }
+        _ => None,
+    }
+}
+
 fn re_cached(slot: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pat).expect("static regex"))
+}
+
+/// A direct call such as `from shop import price` followed by `print(price.total(cart))`.
+/// Importing the module alone does not exercise its behavior.
+fn tried_modules(code: &str) -> Vec<String> {
+    static IMPORT: OnceLock<Regex> = OnceLock::new();
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    let import = re_cached(&IMPORT, r"(?m)^(?:from ([\w.]+) )?import ([\w.]+)(?: as (\w+))?[ \t]*(?:;|$)");
+    let call = re_cached(&CALL, r"(?m)(?:^|;[ \t]*)(?:\w+[ \t]*=[ \t]*|print\(|assert )?([\w.]+)\.\w+\(");
+    let calls: std::collections::HashMap<_, _> = call.captures_iter(code).flatten().filter_map(|c| c.get(1).map(|m| (m.as_str(), m.start()))).collect();
+    let mut modules = Vec::new();
+    for m in import.captures_iter(code).flatten() {
+        let name = m.get(2).unwrap().as_str();
+        let local = m.get(3).map_or(name, |s| s.as_str());
+        if calls.get(local).is_some_and(|at| *at >= m.get(0).unwrap().end()) {
+            let package = m.get(1).map_or(String::new(), |s| format!("{}.", s.as_str()));
+            modules.push(format!("{package}{name}").replace('.', "/") + ".py");
+        }
+    }
+    modules
 }
 
 /// The files that `cmd` changes.
@@ -84,17 +153,17 @@ impl Reader {
             return;
         };
         for path in paths {
-            self.put(seg, place, &path, false);
+            self.put(seg, place, &path, "shell");
         }
     }
 
-    fn put(&mut self, seg: usize, place: &Place, path: &str, maybe: bool) {
+    fn put(&mut self, seg: usize, place: &Place, path: &str, source: &'static str) {
         if path.is_empty() || path.starts_with("/dev/") {
             return;
         }
         let path = if place.dir.is_empty() || path.starts_with(['/', '~']) { path.trim_start_matches("./").to_string() } else { format!("{}/{}", place.dir, path.trim_start_matches("./")) };
         if !self.out.files.iter().any(|w| w.path == path && w.seg == seg) {
-            self.out.files.push(Write { path, seg, maybe });
+            self.out.files.push(Write { path, seg, source });
         }
     }
 
@@ -121,27 +190,47 @@ impl Reader {
                 let rest = after_flags(args, &["-c"], &["-C"], &mut at);
                 let Some((verb, args)) = rest.split_first() else { return };
                 match verb.masked {
-                    "apply" | "am" if !fed.is_empty() => self.patch(seg, &at, fed),
+                    "apply" | "am" if !fed.is_empty() => self.patch(seg, &at, fed, "shell"),
                     "apply" | "am" | "cherry-pick" | "revert" => drop(self.out.others.get_or_insert(seg)),
                     "rm" => plain(args).iter().for_each(|f| self.add(seg, &at, f)),
                     "mv" => self.moves(seg, &at, true, plain(args)),
-                    "reset" => self.moved |= args.iter().any(|a| a.masked == "--hard"),
-                    "stash" => self.moved |= !args.iter().any(|a| matches!(a.masked, "list" | "show" | "drop")),
-                    "checkout" | "switch" | "pull" | "merge" | "rebase" | "restore" | "clean" | "bisect" => self.moved = true,
+                    "reset" if args.iter().any(|a| a.masked == "--hard") => {
+                        self.moved = true;
+                        self.out.reverts.push((seg, ".".into()));
+                    }
+                    "checkout" | "restore" => {
+                        self.moved = true;
+                        let paths = match verb.masked {
+                            "checkout" if args.first().is_some_and(|a| a.masked == ".") => &args[..1],
+                            "checkout" => args.iter().position(|a| a.masked == "--").map_or(&[][..], |i| &args[i + 1..]),
+                            _ if args.iter().any(|a| a.masked == "--staged") => &[],
+                            _ => args,
+                        };
+                        for a in paths.iter().filter(|a| !a.masked.starts_with('-')) {
+                            self.out.reverts.push((seg, path_at(&at, a.unquoted())));
+                        }
+                    }
+                    "stash" => {
+                        self.moved |= !args.iter().any(|a| matches!(a.masked, "list" | "show" | "drop"));
+                        if let Some(action) = stash(args, &at) {
+                            self.out.stashes.push((seg, action));
+                        }
+                    }
+                    "switch" | "pull" | "merge" | "rebase" | "clean" | "bisect" => self.moved = true,
                     _ => {}
                 }
             }
             "gh" => self.moved |= args.iter().any(|a| a.masked == "checkout"),
-            "patch" | "apply_patch" if !fed.is_empty() || args.iter().any(|a| a.text.contains("*** Begin Patch")) => {
+            "patch" | "apply_patch" | "applypatch" if !fed.is_empty() || args.iter().any(|a| a.text.contains("*** Begin Patch")) => {
                 let text = args.iter().map(|a| a.unquoted()).chain([fed]).collect::<Vec<_>>().join("\n");
-                self.patch(seg, &at, &text);
+                self.patch(seg, &at, &text, if first.name() == "patch" { "shell" } else { SHELL_PATCH });
             }
             name if matches!(name, "sh" | "bash" | "zsh" | "node" | "bun" | "deno" | "tsx" | "ts-node" | "ruby" | "perl") || name.starts_with("python") => {
                 let inline = args.iter().position(|a| matches!(a.masked, "-c" | "-lc" | "-e" | "--eval" | "-p" | "-pe" | "eval")).and_then(|i| args.get(i + 1));
                 let text = match inline {
                     Some(a) if a.text.starts_with('"') => a.unquoted().replace("\\\"", "\"").replace("\\$", "$").replace("\\\\", "\\"),
                     Some(a) => a.unquoted().to_string(),
-                    None if args.iter().all(|a| a.masked.starts_with('-')) => fed.to_string(),
+                    None if args.iter().all(|a| a.masked.starts_with('-')) || (name.starts_with("python") && args.first().is_some_and(|a| a.masked == "-")) => fed.to_string(),
                     None => String::new(),
                 };
                 if text.is_empty() {
@@ -149,6 +238,9 @@ impl Reader {
                 } else if matches!(name, "sh" | "bash" | "zsh") {
                     self.command(&text, &at, Some(seg));
                 } else {
+                    if name.starts_with("python") && text.contains("import ") {
+                        self.out.tried.extend(tried_modules(&text).into_iter().map(|path| (seg, path_at(&at, &path))));
+                    }
                     self.script(seg, &at, &text);
                 }
             }
@@ -176,12 +268,12 @@ impl Reader {
         }
     }
 
-    fn patch(&mut self, seg: usize, at: &Place, text: &str) {
+    fn patch(&mut self, seg: usize, at: &Place, text: &str, source: &'static str) {
         for line in text.lines() {
             let own = ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"].iter().find_map(|p| line.strip_prefix(p));
             let path = own.or_else(|| line.strip_prefix("+++ ").map(|p| p.strip_prefix("b/").unwrap_or(p))).or_else(|| line.strip_prefix("--- ").map(|p| p.strip_prefix("a/").unwrap_or(p)));
             if let Some(path) = path {
-                self.put(seg, at, path.split('\t').next().unwrap_or(path).trim(), false);
+                self.put(seg, at, path.split('\t').next().unwrap_or(path).trim(), source);
             }
         }
     }
@@ -221,10 +313,10 @@ impl Reader {
         let names: Vec<String> = all(written).concat();
         let of_names = all(given).into_iter().filter(|g| names.contains(&g[0])).map(|mut g| g.swap_remove(1));
         for path in all(sure).concat().into_iter().chain(of_names) {
-            self.put(seg, at, &path, false);
+            self.put(seg, at, &path, "shell");
         }
         for path in all(re_cached(&NAMED, r#"['"`]([\w.@~+/-]*[\w@+-]\.[A-Za-z]\w{0,9})['"`]"#)).concat() {
-            self.put(seg, at, &path, true);
+            self.put(seg, at, &path, MAYBE_WRITTEN);
         }
     }
 }
@@ -280,7 +372,7 @@ mod tests {
     /// simple command that may have changed others.
     fn told(cmd: &str) -> String {
         let w = read(cmd);
-        let mut out: Vec<String> = w.files.iter().map(|f| format!("{}@{}{}", f.path, f.seg, if f.maybe { "?" } else { "" })).collect();
+        let mut out: Vec<String> = w.files.iter().map(|f| format!("{}@{}{}", f.path, f.seg, if f.source == MAYBE_WRITTEN { "?" } else { "" })).collect();
         out.extend(w.others.map(|s| format!("+{s}")));
         out.join(" ")
     }
@@ -327,6 +419,7 @@ mod tests {
     fn scripts_name_what_they_write_and_what_they_may() {
         for (cmd, want) in [
             ("python3 - <<'E'\np = 'src/a.rs'; t = open(p).read()\nopen(p, 'w').write(t.replace('a', 'b'))\nE", "src/a.rs@0 +0"),
+            ("python3 - value <<'E'\nopen('src/a.rs', 'w').write('x')\nE", "src/a.rs@0 +0"),
             ("python3 - <<'E'\nfrom pathlib import Path\np = Path(\"src/a.rs\")\np.write_text(p.read_text())\nE", "src/a.rs@0 +0"),
             ("python3 -c \"open('src/a.rs', 'w').write('x')\"", "src/a.rs@0 +0"),
             ("python3 - <<'E'\nt = open('src/b.rs').read()\nopen('src/a.rs', 'w').write(t)\nE", "src/a.rs@0 src/b.rs@0? +0"),

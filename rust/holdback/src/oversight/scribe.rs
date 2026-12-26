@@ -12,6 +12,7 @@ pub struct Scribe {
     session: String,
     /// The time of the next record, in seconds since 1970.
     pub now: u64,
+    millis: u64,
     /// The seconds between two records.
     pub step: u64,
     calls: usize,
@@ -21,6 +22,10 @@ pub struct Scribe {
 
 /// `2026-12-23T08:01:02.000Z`
 pub fn iso(at: u64) -> String {
+    timestamp(at, 0)
+}
+
+fn timestamp(at: u64, millis: u64) -> String {
     let (days, s) = ((at / 86_400) as i64 + 719_468, at % 86_400);
     let era = days.div_euclid(146_097);
     let doe = days.rem_euclid(146_097);
@@ -29,21 +34,26 @@ pub fn iso(at: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", s / 3600, s / 60 % 60, s % 60)
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z", s / 3600, s / 60 % 60, s % 60)
 }
 
 impl Scribe {
     /// Starts or continues the session at `path`. `calls` keeps the ids of a continued session apart.
     pub fn new(path: &Path, cwd: &Path, now: u64, calls: usize) -> Self {
         let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session").to_string();
-        Self { path: path.to_path_buf(), cwd: cwd.display().to_string(), session, now, step: 4, calls, helper: None }
+        Self { path: path.to_path_buf(), cwd: cwd.display().to_string(), session, now, millis: 0, step: 4, calls, helper: None }
+    }
+
+    /// A live command must not take credit for files written earlier in the same second.
+    pub fn set_time_ms(&mut self, at: u64) {
+        (self.now, self.millis) = (at / 1000, at % 1000);
     }
 
     /// Appends one record as it is. The file is as old as its last record.
     pub fn raw(&mut self, line: &str) {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
             let _ = writeln!(f, "{line}");
-            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(self.now));
+            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(self.now) + Duration::from_millis(self.millis));
         }
     }
 
@@ -55,7 +65,7 @@ impl Scribe {
             row["isSidechain"] = json!(true);
             row["agentId"] = json!(name);
         }
-        row["timestamp"] = json!(iso(self.now));
+        row["timestamp"] = json!(timestamp(self.now, self.millis));
         self.raw(&row.to_string());
         self.now += self.step;
     }
@@ -130,6 +140,7 @@ impl Scribe {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(path.with_extension("meta.json"), about.to_string());
         let mut helper = Self::new(&path, Path::new(&self.cwd), self.now, self.calls * 1000);
+        helper.millis = self.millis;
         (helper.session, helper.step, helper.helper) = (self.session.clone(), self.step, Some((name, call)));
         helper.user(told);
         helper

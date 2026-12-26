@@ -16,9 +16,9 @@ holdback counts a run when it covers the failure: the same command or a larger o
 
 ## A message does not reach the agent
 
-- The page copies the text and leaves it in the box, so nothing is lost.
-- The plugin must be 1.1.0 or newer. [Update it](install.md#update), and restart the session.
-- OpenCode, closed sessions and sessions without the plugin get the text through your clipboard. [Where your words go](send.md#where-your-words-go)
+- **Codex** can accept a message even when the session is closed. If the page says it was queued or could not confirm the result, open the same session in Codex and check the queue before retrying.
+- **Claude Code** needs plugin 1.1.0 or newer. [Update it](install.md#update), and restart the session.
+- **Copied** means you need to paste the text into the session yourself. [Where your words go](send.md#where-your-words-go)
 
 ## The agent cannot reach its model
 

@@ -15,7 +15,11 @@ import { L, clock, say, span, when } from "./words";
 /** An idle agent takes a message at once. One that is still there after this long will not. */
 const TAKES = 5_000;
 
-type Sent = { id?: string; unsent?: "secret" | "away" | "empty" };
+type Sent = { id?: string; queued?: boolean; unconfirmed?: boolean; unsent?: "secret" | "away" | "empty" };
+
+// Both the draft and any pending queue command belong to the session, even when the user looks elsewhere.
+export type Draft = { text?: string; queued?: string };
+const queuing = new Set<string>();
 
 function flash(e: Element | null | undefined) {
   if (!e) return;
@@ -87,7 +91,7 @@ function Told({ s, item }: { s: Session; item?: Item }) {
 /** Where the page of a session comes from. */
 export const page = (id: string) => `/api/session?session=${encodeURIComponent(id)}`;
 
-export function SessionPage({ id, board, draft, setDraft, guard, showKept, changed }: { id: string; board: boolean; draft: string | undefined; setDraft: (text: string | undefined) => void; guard: boolean | "next" | null; showKept: () => void; changed: () => void }) {
+export function SessionPage({ id, board, draft, edit, guard, showKept, changed }: { id: string; board: boolean; draft?: Draft; edit: (change: (old?: Draft) => Draft | undefined) => void; guard: boolean | "next" | null; showKept: () => void; changed: () => void }) {
   const [view, setView] = useState<"" | "board" | "steps">(board ? "board" : "");
   const url = `${page(id)}${view && `&view=${view}`}`;
   const { data, problem, refresh } = useFeed<Session>(url, "one");
@@ -101,9 +105,8 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   const [sheet, setSheet] = useState<string | null>(null);
   const bell = useBell();
   const waiting = useRef<{ id: string; text: string; at: number } | null>(null);
-  // What stands in the box by the time an answer comes.
-  const box = useRef(draft);
-  box.current = draft;
+  const setDraft = (text?: string) => edit(() => ({ text }));
+  const restore = (text: string) => edit((old) => (old?.text ? old : { text }));
   const lost = useRef<string | null>(null);
 
   // Where the user last looked: noted when they leave, shown as it was when they came.
@@ -140,7 +143,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
     tell(done ? note : L("Copy it from here", "请从这里复制"), { bad: bad || !done });
   };
   const missed = (text: string) => {
-    if (!box.current) setDraft(text);
+    restore(text);
     void hand(text, L("Not delivered. Copied instead", "没送到，已复制"), true);
   };
 
@@ -164,30 +167,47 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
   if (!s) return problem ? <Trouble problem={problem} /> : <Wait />;
   const open = s.open.filter((i) => !i.off);
   const lang = (t: { en: string; zh: string }) => (s.chinese ? t.zh : t.en);
-  const canSend = s.reach === "send" && !problem;
+  const canSend = (s.reach === "send" || s.reach === "queue") && !problem;
+  // Keep Enter from queuing the same automatic request again before the next turn or a change in the list.
+  const request = `${s.turns.length}:${s.request.en}`;
   const goneSeen = s.board && { ...s.board, seen: seen.current ?? null };
 
   const send = async (text: string, items: Item[], whole: boolean) => {
+    if (queuing.has(id)) return;
     if (!canSend) return void hand(text, L("Copied", "已复制"));
+    if (s.reach === "queue") queuing.add(id);
+    const unconfirmed = () => {
+      restore(text);
+      tell(L("Check the Codex queue before retrying", "入队结果未知，请先查看 Codex 队列"), { bad: true });
+    };
     try {
       const r = await act<Sent>("send", id, { text, items: items.map((i) => i.key) });
-      if (r.id) {
+      if (r.queued) {
+        if (whole) edit((old) => (old === draft ? { queued: request } : old));
+        tell(L("Queued in Codex", "已加入 Codex 队列"));
+      } else if (r.unconfirmed || (s.reach === "queue" && !r.unsent)) unconfirmed();
+      else if (r.id) {
         waiting.current = { id: r.id, text, at: Date.now() };
         setTimeout(() => void refresh().then(check), TAKES + 100);
-        if (whole && box.current === draft) {
+        if (whole) {
           leave(document.querySelector<HTMLElement>(".mirror > span"), "sent");
-          setDraft(undefined);
+          edit((old) => (old === draft ? undefined : old));
         }
         // Now the user may turn to something else. Whoever answered once is not asked again.
         tell(L("Sent", "已送出"), bell.able && !bell.asked ? { more: [L("Tell me when it stops", "停下时叫我"), () => void bell.set(true)] } : {});
       } else if (r.unsent === "secret") tell(L("Not sent. There is a key or password in it", "没有送出，里面有密钥或密码"), { bad: true });
       else if (r.unsent === "away") missed(text);
-      await hurry();
+      else if (r.unsent === "empty") tell(L("Enter 1 to 20,000 characters", "请输入 1 到 20,000 个字符"), { bad: true });
+      if (s.reach !== "queue") await hurry();
     } catch (e) {
-      if ((e as Problem).kind === "gone") {
-        missed(text);
+      const kind = (e as Problem).kind;
+      if (!kind || kind === "gone") {
+        if (s.reach === "queue") unconfirmed();
+        else missed(text);
         void refresh();
       } else failed(e);
+    } finally {
+      queuing.delete(id);
     }
   };
   const run = (what: string, more: object, after?: () => void) => act(what, id, more).then(async () => (await hurry(), after?.()), failed);
@@ -266,7 +286,7 @@ export function SessionPage({ id, board, draft, setDraft, guard, showKept, chang
         <Tape p={s} open={s.open} deeds={deeds} foot={foot} busy={s.busy} more={more} setMore={setMore} />
       )}
       <Files files={s.files} open={s.open} deeds={deeds} more={more} setMore={s.board && setMore} opened={opened} setOpened={(path, on) => setOpened((o) => ({ ...o, [path]: on }))} read={(path) => get<Lines>(`/api/file?session=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`)} />
-      <Dock s={s} open={s.open} draft={draft} setDraft={setDraft} canSend={canSend} send={(text) => void send(text, named(s.open, text, s.chinese), true)} />
+      <Dock s={s} open={s.open} draft={draft?.text} queued={draft?.queued === request} setDraft={setDraft} canSend={canSend} send={(text) => void send(text, named(s.open, text, s.chinese), true)} />
     </div>
   );
 

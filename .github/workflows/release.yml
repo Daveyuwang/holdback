@@ -24,6 +24,18 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag and release notes before compiling
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' rust/holdback/Cargo.toml)
+          if [ -z "$version" ] || [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match holdback $version"
+            exit 1
+          fi
+          if ! awk -v start="## $version" '/^## / { on = $0 == start; next } on && NF { found = 1 } END { exit !found }' CHANGELOG.md; then
+            echo "::error::Missing release notes for $version in CHANGELOG.md"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: '1.101'  # raised by hand: a new version can bring new lints
@@ -52,6 +64,7 @@ jobs:
       matrix:
         include:
           - {os: macos-latest, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
           - {os: ubuntu-latest, target: x86_64-unknown-linux-musl}
           - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.os }}
@@ -69,7 +82,11 @@ jobs:
           path: ~/.cache/holdback
           key: distilled-${{ hashFiles('rust/holdback/src/models.rs') }}
           enableCrossOsArchive: true
-      - run: holdback --version && holdback doctor
+      - name: Verify the installed version and configuration
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' rust/holdback/Cargo.toml)
+          holdback --version | grep -Fx "holdback $version"
+          holdback doctor
       - name: Detect a sample
         run: |
           echo '{"texts": ["Contact Alice Example at alice@example.com"]}' > "$RUNNER_TEMP/sample.json"

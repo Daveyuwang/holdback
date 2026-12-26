@@ -503,10 +503,14 @@ of the 2,055 sessions of seed 1.
 uv run python bench/review_eval.py --check --seed 1
 ```
 
-Over seeds 1 to 3, which are 6,165 sessions, the list agrees with the story in all of them. 1.1.4 got 1,041 wrong, and in
-831 of these it showed nothing although something was open. The stories and the rules were written together. A zero means
-that the rules hold for whatever this generator can write, and says nothing about commands that it does not know. The list
-has been measured on synthetic sessions only.
+The current generator also tests six stash comparisons per seed. In the Cargo and pytest projects, the agent sees a
+test fail, puts its edits aside, sees the test pass and restores the edits. The failure should stay open in all three clients.
+
+In the [1.1.5 comparison](../CHANGELOG.md#115), the list agreed with all 6,165 sessions across seeds 1 to 3. Version
+1.1.4 got 1,041 wrong, including 831 that showed nothing although something was open. Those runs predate the stash
+cases. The stories and the rules were written together, so a perfect score only covers the cases the generator tested.
+[A separate check of 90 real sessions](#on-real-sessions) reviewed the items holdback listed and looked for two kinds of
+missed work. It did not measure overall recall.
 
 **The page and its messages.** These tests need no model and no API key.
 
@@ -514,7 +518,9 @@ has been measured on synthetic sessions only.
 | --- | --- |
 | `cargo test --release oversight::` in `rust/holdback` | 189 shell commands, each recognized or asked about. 229 commands with their output and how each check in them ended, and 52 with the files that they change. Series of events with what they leave open, the board's rules and the data that the page receives |
 | `cargo test --release --test next` in `rust/holdback` | The built program and the plugin's scripts with a pretend client. A message wakes an idle agent, reaches a working one after its next step and reaches one that was stopped |
-| `npm test` in `web/oversight` | 41 flows in Chrome with real clicks and keys. 840 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
+| `uv run python bench/check_codex_queue.py` | Runs the installed Codex CLI with a local stand-in for the provider. Checks that the workbench queues a message while Codex is busy, that the session records it once, and that a second message stays queued after the client exits. Requires `codex queue` |
+| `uv run python bench/check_codex_queue.py --app-server` | Queues one message each while the local app server is busy, idle and closed. Resumes the thread in a fresh server and checks that all three appear once, in order. This tests the desktop backend without opening the desktop interface |
+| `npm test` in `web/oversight` | 42 flows in Chrome with real clicks and keys. 840 views, which are all states at six widths, light and dark, in English and Chinese, checked for contrast, overflow, covered or small buttons and more than 60 words. The first use, from `install.sh` to the first picture |
 
 The page tests take about a minute on an Apple M5. We also broke the page in 20 places and the rules in 14, one at a
 time, and a test failed each time.

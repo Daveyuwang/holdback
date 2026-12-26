@@ -172,6 +172,65 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     { before: `const real = fetch; window.fetch = async (url, how) => { if (/"do":"send"/.test(how?.body ?? "")) throw new TypeError("lost"); return real(url, how); };` },
   );
 
+  flow(
+    "Codex accepts a queued message without waking up or inviting a duplicate",
+    async (p, bench) => {
+      equal(await p.js("document.querySelector('.send').getAttribute('aria-label')"), "加入 Codex 队列");
+      await p.focus();
+      await p.press("Enter");
+      await p.go("refund");
+      await p.go("discount");
+      await p.focus();
+      await p.press("Enter");
+      await p.js("window.finish()");
+      await p.toast("已加入 Codex 队列");
+      await p.go("refund");
+      await p.go("discount");
+      await p.focus();
+      await p.press("Enter");
+      deepEqual(await p.js("window.requests"), [ALL]);
+      deepEqual([await p.box(), await p.open(), await p.has(".who .pulse"), await p.copied()], ["", 3, false, null]);
+      equal(await p.js("document.querySelector('#say').placeholder"), "已加入 Codex 队列");
+      equal(await p.ghost(), "");
+      await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
+      await p.until("document.querySelector('#say').value === '给 discount.rs:10 补测试，改回 ci.yml'", "a new request after a result");
+      await p.replace("Check the diff");
+      await p.press("Enter");
+      await p.toast("入队结果未知");
+      deepEqual([await p.box(), await p.copied()], ["Check the diff", null]);
+      await p.press("Enter");
+      await p.toast("没送到，已复制");
+      deepEqual([await p.box(), await p.copied()], ["Check the diff", "Check the diff"]);
+      await p.replace("One more check");
+      await p.press("Enter");
+      await p.toast("入队结果未知");
+      deepEqual([await p.box(), await p.copied()], ["One more check", "Check the diff"]);
+      await p.press("Enter");
+      await p.go("refund");
+      await p.go("discount");
+      await p.replace("A new draft");
+      await p.js("window.finish()");
+      await p.toast("已加入 Codex 队列");
+      equal(await p.box(), "A new draft", "a late receipt cannot erase a new draft");
+    },
+    {
+      before: `const real = fetch; window.requests = []; window.fetch = async (url, how) => {
+        const body = how?.body ? JSON.parse(how.body) : {};
+        if (body.do === "send") {
+          const n = window.requests.push(body.text);
+          if (n === 2) return Response.json({ unconfirmed: true });
+          if (n === 3) return Response.json({ unsent: "away" });
+          if (n === 4) return new Response("{");
+          await new Promise(done => window.finish = done);
+          return Response.json({ queued: true });
+        }
+        const answer = await real(url, how);
+        if (!url.startsWith("/api/session?")) return answer;
+        return Response.json({ ...(await answer.json()), reach: "queue", who: "Codex", harness: "codex" }, { headers: answer.headers });
+      };`,
+    },
+  );
+
   flow("a lost connection shows at once, and the text can still be taken along", async (p, bench) => {
     const gone = new Promise((done) => bench.child.once("exit", done));
     bench.child.kill("SIGINT");

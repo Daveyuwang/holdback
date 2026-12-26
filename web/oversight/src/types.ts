@@ -73,7 +73,7 @@ export type Session = Picture & {
   /** What it asks about: a command, a file or a question. */
   wants: string | null;
   busy: string | null;
-  reach: "send" | "copy";
+  reach: "send" | "queue" | "copy";
   /** Part of the record could not be read. */
   partial: boolean;
   said: [text: string, marked: boolean][];

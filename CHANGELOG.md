@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.3.0
+
+- **The workbench says when Codex queues a message.** A closed session can accept a message without starting work.
+  Previously the page showed the agent at work and, after 25 seconds of silence, said the message had failed to arrive.
+  Now the page follows the session record. If the queue command times out, it asks you to check Codex before retrying.
+  For a Codex subagent the button copies the text, so you can take it to the parent session yourself.
+  [Where your words go](docs/en/send.md#where-your-words-go)
+- **The demo keeps changes with the right session.** When you answered the refund question quickly, the page could
+  list files from the other examples. The demo now records commands to the millisecond.
+- **A test reminder can point to a file you can still open.** When a session deletes one file and edits another,
+  the workbench prefers the remaining file. If all the affected files are gone, it asks for a test run without naming one.
+- **Failed tests stay on the list after a stash comparison.** If an agent sets its edits aside with `git stash`,
+  tests the original code and restores the edits, a pass on the original code leaves the earlier failure open.
+  Rerunning the tests successfully on the restored code clears it.
+- **A failed suite keeps its place on the list.** A later run of one test file could narrow the reminder to that file.
+  Passing a run that excluded some tests could clear it altogether. The reminder now keeps the full suite in view.
+- **Codex reruns can clear individual Python failures.** When a helper hides the command, holdback matches
+  `unittest` results by method name and dates a background run from its start. A partial pass leaves a failed suite open.
+- **A matching reference report explains expected failures.** The audit timeline keeps them. If the agent edits
+  the test script afterward, the reminder points to the script that needs another run.
+- **A missing patch tool no longer triggers a retest.** If the shell could not find `apply_patch`, a successful
+  `git diff` in the same command could make the workbench count the attempted edit as a change.
+- **The workbench catches edits made just after a restore.** When one shell command restores a file and edits it
+  again, the new version needs a test. On macOS, holdback also finds Rust projects whose tests all live in source files.
+- **A test count keeps its scope.** Reporting `0 failed` for a run of documentation tests no longer prompts a full
+  run. Cleaning up temporary examples after the tests also leaves their result current in `holdback audit`.
+- **The workbench names the check that needs another run.** If the agent edits a benchmark script after running it,
+  a different benchmark cannot clear the reminder. A failed `command -v` lookup no longer counts as a failed check.
+- **A manual Python check can go out of date.** In projects without a test suite, the workbench can flag a module
+  the agent tried in inline Python and then changed. Importing the module alone leaves the reminder open.
+
 ## 1.2.2
 
 - **The name of your project stays readable in hook mode.** The detector can take the folder `code/harbor` for a person, and then

@@ -319,7 +319,8 @@ impl RepoContext {
         }
         let sources: Vec<_> = tracked.iter().chain(dirty.iter()).filter(|f| lang == "rust" && f.ends_with(".rs")).collect::<BTreeSet<_>>().into_iter().map(|f| (f, stamp(&self.root.join(f)))).collect();
         let found = self.once(("tests", &sources), || {
-            let said = git_out(&self.root, &["grep", "--untracked", "-lE", r"#\[(tokio::|async_std::)?test\b", "--", "*.rs"]);
+            // Git's extended regular expressions on macOS do not treat \b as a word boundary.
+            let said = git_out(&self.root, &["grep", "--untracked", "-lE", r"#\[(tokio::|async_std::)?test([^[:alnum:]_]|$)", "--", "*.rs"]);
             Some(Answer::Yes(said.is_some_and(|s| !s.is_empty())))
         });
         !sources.is_empty() && matches!(found, Some(Answer::Yes(true)))
@@ -847,6 +848,22 @@ mod tests {
         let who = ["-c", "user.name=A", "-c", "user.email=a@example.invalid", "-c", "commit.gpgsign=false"];
         let o = Command::new("git").args(who).args(args).current_dir(dir).output().unwrap();
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn rust_tests_can_live_entirely_in_the_source() {
+        let dir = crate::oversight::open::tests::folder("inline-tests");
+        let file = dir.join("lib.rs");
+        git(&dir, &["init", "-q"]).unwrap();
+        std::fs::write(&file, "#[test_helper]\nfn helper() {}\n").unwrap();
+        git(&dir, &["add", "lib.rs"]).unwrap();
+        let repo = RepoContext::discover(&dir);
+        assert!(!repo.has_tests("rust"));
+        for attr in ["#[test]", "#[tokio::test(flavor = \"current_thread\")]", "#[async_std::test]"] {
+            std::fs::write(&file, format!("{attr}\nfn works() {{}}\n")).unwrap();
+            assert!(repo.has_tests("rust"), "{attr}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// While git writes its index it holds a lock, and an agent's `git add` or `git commit` fails at that moment.
