@@ -7,7 +7,7 @@ import { Icon } from "./icons";
 import { Sign, icon } from "./logo";
 import { Notes, Tips, Trouble, Wait, jump, land } from "./notes";
 import { Count, Keys, Rail, byNeed, pending } from "./rail";
-import { SessionPage, page } from "./session";
+import { type Draft, SessionPage, page } from "./session";
 import type { Around, List } from "./types";
 import { L, useChoice } from "./words";
 
@@ -93,7 +93,7 @@ export function Workbench() {
   // The protection was switched on in this visit. It covers the next session, and none that is here.
   const [fresh, setFresh] = useState(false);
   const [menu, setMenu] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string | undefined>>({});
+  const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>({});
   const slim = useMedia("(max-width: 860px)");
   // The example has the same sessions in each language. Anything else that is asked for may lie outside the list.
   const there = list?.example ? list.sessions.find((s) => name(s.id) === name(picked))?.id ?? example.made?.session : picked;
@@ -191,7 +191,7 @@ export function Workbench() {
         <main className="main" aria-busy={!!stay}>
           {!at.kept && !at.id && <Empty busy={example.wanted} open={() => example.want(true)} />}
           {!at.kept && at.id && (
-            <SessionPage key={at.id} id={at.id} board={start.board && at.id === start.session} draft={drafts[at.id]} setDraft={(text) => setDrafts((d) => ({ ...d, [at.id]: text }))} guard={fresh && list.guarded ? "next" : list.guarded} showKept={() => void go(true)} changed={() => void refresh()} />
+            <SessionPage key={at.id} id={at.id} board={start.board && at.id === start.session} draft={drafts[at.id]} edit={(change) => setDrafts((d) => ({ ...d, [at.id]: change(d[at.id]) }))} guard={fresh && list.guarded ? "next" : list.guarded} showKept={() => void go(true)} changed={() => void refresh()} />
           )}
           {at.kept && (
             <HeldPage

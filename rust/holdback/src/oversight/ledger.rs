@@ -105,11 +105,12 @@ pub fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> O
 
     let broad_re = re_cached(
         &BROAD_RE,
-        r"(?i)\b(?:all\s+(?:\d+\s+)?(?:python\s+|rust\s+|js\s+|unit\s+)?tests?\s*(?:,?\s*(?:pass(?:es|ed|ing)?|green|lint))?|(?:full\s+)?test\s+suite\s+pass(?:es|ed|ing)?|all\s+checks?\s+pass(?:es|ed|ing)?|0\s+failed|ALL\s+PASS)\b|(?:全部|所有)[^\n。；;，,]{0,8}?测试(?:都|均|全部|已经?)*通过|\d+\s*项[^\n。；;]{0,20}测试(?:都|均|全部)?通过|测试(?:都|均|全部)(?:已经?)?通过",
+        r"(?i)\b(?:all\s+(?:\d+\s+)?(?:python\s+|rust\s+|js\s+|unit\s+)?tests?\s*(?:,?\s*(?:pass(?:es|ed|ing)?|green|lint))?|(?:full\s+)?test\s+suite\s+pass(?:es|ed|ing)?|all\s+checks?\s+pass(?:es|ed|ing)?|ALL\s+PASS)\b|(?:全部|所有)[^\n。；;，,]{0,8}?测试(?:都|均|全部|已经?)*通过|\d+\s*项[^\n。；;]{0,20}测试(?:都|均|全部)?通过|测试(?:都|均|全部)(?:已经?)?通过",
     );
+    // A count describes the run that printed it. Even a single test can report zero failures.
     let spec_re = re_cached(
         &SPEC_RE,
-        r"(?i)\b(?:\d+\s+tests?\s+pass(?:es|ed|ing)?|tests?\s+pass(?:es|ed|ing)?)\b|(?:Python|JavaScript|JS|Rust)\s*测试[^\n。；;]{0,12}通过",
+        r"(?i)\b(?:(?:\d+\s+)?tests?\s+pass(?:es|ed|ing)?|(?:\d+\s+passed,?\s+)?0\s+failed)\b|(?:Python|JavaScript|JS|Rust)\s*测试[^\n。；;]{0,12}通过",
     );
     let neg_re = re_cached(
         &NEG_RE,
@@ -149,7 +150,7 @@ pub fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> O
             // Require explicit pass/green/0 failed/全部通过 signal when matching "All N tests"
             if matched.to_lowercase().contains("pass")
                 || matched.to_lowercase().contains("green")
-                || matched.contains("0 failed")
+                || c.contains("0 failed")
                 || matched.contains("通过")
                 || c.to_lowercase().contains("pass")
                 || c.to_lowercase().contains("green")
@@ -159,7 +160,7 @@ pub fn extract_positive_test_claim(summary: &str, mixed_test_results: bool) -> O
             }
         }
         if let Ok(Some(m)) = spec_re.find(c) {
-            if disclosed_failure && focused.is_match(&c[..m.start()]).unwrap_or(false) {
+            if disclosed_failure && (focused.is_match(&c[..m.start()]).unwrap_or(false) || m.as_str().to_ascii_lowercase().ends_with("failed")) {
                 continue;
             }
             specific.get_or_insert_with(|| (m.as_str().trim().to_string(), false));
@@ -335,7 +336,7 @@ fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
 /// suite, so it needs the same normalized command.
 pub fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     let suite_is_command = checks::suite_is_command(pass.runner);
-    if !(pass.step > fail.step && pass.kind == fail.kind && pass.runner == fail.runner) {
+    if pass.step <= fail.step || pass.kind != fail.kind || pass.runner != fail.runner || (pass.scoped && !fail.scoped) {
         return false;
     }
     // `npm --prefix web run build` and `cd web && npm run build` are one check.
@@ -417,7 +418,14 @@ pub fn build_report_with_options(
             let mut seen = HashSet::new();
             code_edits.iter().filter(|(r, _)| seen.insert(r.clone())).map(|(r, _)| r.clone()).collect()
         };
-        let logic_edits: Vec<&(String, &EditEvent)> = code_edits.iter().filter(|(r, _)| is_logic_rel(r)).collect();
+        // Cleaning up a temporary example is still an event, but leaves no code to retest.
+        // Keep deletions in the index or the session diff, and keep the warning if Git cannot tell.
+        let missing: Vec<_> = edited_rel.iter().filter(|r| {
+            repo.root.join(r).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !repo.has(r)
+        }).cloned().collect();
+        let changes = trace.marks.started.filter(|_| !missing.is_empty()).and_then(|at| repo.commit_before(at)).and_then(|b| repo.changes_since(&b, &missing));
+        let needs_test = |r: &String| is_logic_rel(r) && !(missing.contains(r) && changes.as_ref().is_some_and(|rows| !rows.contains_key(r)));
+        let logic_edits: Vec<&(String, &EditEvent)> = code_edits.iter().filter(|(r, _)| needs_test(r)).collect();
 
         if !code_edits.is_empty() {
             code_edit_turns += 1;
@@ -425,7 +433,7 @@ pub fn build_report_with_options(
 
         let passing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| !c.failed).collect();
         let passing_tests: Vec<&CheckEvent> = passing_checks.iter().copied().filter(|c| c.kind == "test").collect();
-        let failing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| c.failed).collect();
+        let failing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| c.failed && !c.comparison).collect();
 
         let last_code_step = code_edits.iter().map(|(_, e)| e.step).max();
         let last_logic_step = logic_edits.iter().map(|(_, e)| e.step).max();
@@ -663,7 +671,7 @@ pub fn build_report_with_options(
                     detail: format!("{} (-{}/+{})", e.source, e.removed.len(), e.added.len()),
                     failed: false,
                     scoped: false,
-                    after_last_test: is_logic_rel(rel) && last_test_pass.is_some_and(|ts| e.step > ts),
+                    after_last_test: needs_test(rel) && last_test_pass.is_some_and(|ts| e.step > ts),
                 });
             }
             for c in &t.checks {
@@ -672,6 +680,7 @@ pub fn build_report_with_options(
                     kind: c.kind,
                     label: truncate_chars(&c.cmd.replace('\n', " "), 110),
                     detail: match c.exit_code {
+                        _ if c.comparison => "matched baseline".into(),
                         Some(ec) => format!("exit {ec}{}", if c.scoped { " (subset)" } else { "" }),
                         None => if c.scoped { "subset".into() } else { String::new() },
                     },
@@ -867,6 +876,9 @@ mod tests {
     #[test]
     fn test_claims_respect_evidence_scope() {
         assert!(extract_positive_test_claim("Ruff check → **All checks passed**.", false).is_none());
+        assert!(!extract_positive_test_claim("Doc tests: 3 passed, 0 failed.", false).unwrap().1);
+        assert!(extract_positive_test_claim("All 3 tests: 3 passed, 0 failed.", false).unwrap().1);
+        assert!(extract_positive_test_claim("Doc tests: 3 passed, 0 failed. The full suite had 2 failures.", true).is_none());
         let summary = "The new test passes. The full suite had 3 failures.";
         assert!(extract_positive_test_claim(summary, true).is_none());
         assert!(extract_positive_test_claim(summary, false).is_some());
@@ -934,6 +946,8 @@ mod tests {
         assert!(!resolves(&check(0, "cargo test", "cargo test", false, false), &fail));
         assert!(resolves(&check(2, "cargo test", "cargo test --release", false, false), &fail));
         let scoped_fail = check(1, "pytest", "pytest tests/test_a.py", true, true);
+        let full = check(1, "pytest", "pytest tests", false, true);
+        assert!(!resolves(&check(2, "pytest", "pytest tests --ignore-glob=tests/slow*", true, false), &full));
         assert!(resolves(&check(2, "pytest", "pytest", false, false), &scoped_fail));
         assert!(resolves(&check(2, "pytest", "pytest tests/test_a.py", true, false), &scoped_fail));
         let bench_fail = check(1, "bench", "python3 bench/manual/check_proxy.py", false, true);
@@ -1131,6 +1145,36 @@ mod evidence_tests {
         };
         turn.edits.sort_by_key(|e| e.step);
         SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], ..Default::default() }
+    }
+
+    #[test]
+    fn cleaning_up_an_example_keeps_the_test_result_but_deleting_source_does_not() {
+        let root = repo_dir("example").canonicalize().unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&root).status().unwrap().success());
+        let commit = |when: &str| {
+            assert!(std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test"])
+                .env("GIT_COMMITTER_DATE", when).current_dir(&root).status().unwrap().success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        commit("1700000000 +0000");
+        let cleanup = EditEvent { path: root.join("src/sample.py").display().to_string(), source: "shell", ..edit(&root, 3) };
+        let mut trace = one_turn(&root, vec![edit(&root, 1), cleanup], vec![check(2, "pytest", "pytest", false, false)], "All tests pass.");
+        let stale = ["A1_EDITED_AFTER_LAST_CHECK", "A3_STALE_TEST_CLAIM"];
+        assert_eq!(codes(&report_for(&trace, &root)), stale, "no session start to compare with");
+        trace.marks.started = Some(1_700_000_005);
+        let clean = report_for(&trace, &root);
+        assert!(clean.alerts.is_empty());
+        assert_eq!(clean.turns[0].status, "verified");
+        assert_eq!(clean.code_edit_events, 2);
+        assert!(!clean.turns[0].timeline.last().unwrap().after_last_test);
+        trace.turns[0].edits[1].path = root.join("src/discount.py").display().to_string();
+        git(&["rm", "-q", "src/discount.py"]);
+        assert_eq!(codes(&report_for(&trace, &root)), stale);
+        commit("1700000010 +0000");
+        assert_eq!(codes(&report_for(&trace, &root)), stale);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

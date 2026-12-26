@@ -54,6 +54,10 @@ pub struct Lane {
 }
 
 impl Lane {
+    fn runs_script(&self, rel: &str) -> bool {
+        Path::new(rel).strip_prefix(&self.dir).is_ok_and(|path| path == Path::new(self.name.trim_start_matches("./")))
+    }
+
     /// Whether a change of `rel` makes this check's last result old.
     fn touches(&self, rel: &str) -> bool {
         covers_file(self.runner, rel) && under(rel, &self.dir)
@@ -176,7 +180,7 @@ impl Log {
             let known = t.checks.iter().map(|c| (c, if c.failed { Outcome::Fail } else { Outcome::Pass }));
             let mut runs: Vec<_> = known.chain(t.unknown.iter().map(|c| (c, Outcome::Unknown))).collect();
             runs.sort_by_key(|(c, _)| c.step);
-            for (check, outcome) in runs {
+            for (check, outcome) in runs.into_iter().filter(|(c, _)| !c.comparison && !trace.comparing(c.step, &c.dir, c.runner)) {
                 let Some(dir) = repo.dir_of(&check.dir).filter(|_| check.runner != "custom" || !foreign(&check.label)) else { continue };
                 let runner = if check.runner == "script" { behind(repo, &dir, check).unwrap_or(check.runner) } else { check.runner };
                 let check = CheckEvent { dir, runner, label: here(&check.label), suite: here(&check.suite), ..check.clone() };
@@ -185,7 +189,7 @@ impl Log {
                 raw.push((check.step, 1, turn, What::Run { lane, run: log.lanes[lane].runs.len() }));
                 log.lanes[lane].runs.push(Run { check, outcome });
             }
-            for m in &t.maybe {
+            for m in t.maybe.iter().filter(|m| !trace.comparing(m.step, &m.dir, "ask")) {
                 let Some(dir) = repo.dir_of(&m.dir).filter(|_| !foreign(&m.label)) else { continue };
                 let label = here(&m.label);
                 let check = CheckEvent { step: m.step, runner: "ask", kind: "test", label: label.clone(), suite: label, dir, failed: m.failed == Some(true), ..Default::default() };
@@ -276,6 +280,10 @@ impl Log {
     /// Whether a test lane speaks for `rel`. One that runs in another folder does so only when none runs in its own.
     pub fn speaks(&self, lane: usize, rel: &str) -> bool {
         let l = &self.lanes[lane];
+        // A different measurement says nothing about edits to the script itself.
+        if l.runner == "bench" && self.lanes.iter().any(|o| o.runner == "bench" && o.runs_script(rel)) {
+            return l.runs_script(rel);
+        }
         is_test_lane(l) && (l.touches(rel) || (covers_file(l.runner, rel) && !self.lanes.iter().any(|o| is_test_lane(o) && o.touches(rel))))
     }
 
@@ -605,6 +613,7 @@ impl Judge<'_> {
                 let p = CheckEvent { step: usize::MAX, ..p.clone() };
                 match fail {
                     Some(f) => settles(&p, f),
+                    None if lane.runner == "bench" => p.runner == "bench" && p.dir == lane.dir && p.suite.trim_start_matches("./") == lane.name.trim_start_matches("./"),
                     None => p.kind == "test" && under(&lane.dir, &p.dir) && (p.runner == lane.runner || p.runner == "target"),
                 }
             })
@@ -616,7 +625,8 @@ impl Judge<'_> {
 
         // Checks that failed and were not settled.
         for (i, (lane, s)) in log.lanes.iter().zip(&standing).enumerate() {
-            let Some(&bad) = s.bad.last() else { continue };
+            // One reminder per suite. A later failure in one file must not narrow an open full-suite failure.
+            let Some(&bad) = s.bad.iter().rev().find(|&&r| !lane.runs[r].check.scoped).or_else(|| s.bad.last()) else { continue };
             let failed = &lane.runs[bad].check;
             // A check of code that this session left alone was failing before it.
             if settled_later(lane, Some(failed)) || moved(lane) || !edited.iter().any(|(f, _)| lane.touches(&log.files[*f])) {
@@ -663,16 +673,22 @@ impl Judge<'_> {
         let mut recent = test_lanes.clone();
         recent.sort_by_key(|l| std::cmp::Reverse(log.lanes[*l].runs.last().map_or(0, |r| r.check.step)));
         for l in recent {
-            let mine: Vec<(usize, usize)> = unproven.iter().copied().filter(|(f, _)| speaks(l, &log.files[*f])).collect();
-            let Some(newest) = mine.iter().map(|(_, edit)| *edit).max() else { continue };
             let (lane, s) = (&log.lanes[l], &standing[l]);
-            // A script that measures something is run again when someone wants the number.
-            if s.state == State::Never || lane.runner == "bench" || self.items.iter().any(|i| i.lane == Some(l)) {
+            if s.state == State::Never || self.items.iter().any(|i| i.lane == Some(l)) {
                 continue;
             }
+            // Ask for a measurement again only if the script itself changed.
+            let mine: Vec<_> = unproven
+                .iter()
+                .copied()
+                .filter(|(f, _)| if lane.runner == "bench" { lane.runs_script(&log.files[*f]) } else { speaks(l, &log.files[*f]) })
+                .collect();
+            let Some(&(_, newest)) = mine.iter().max_by_key(|(_, edit)| *edit) else { continue };
             unproven.retain(|u| !mine.contains(u));
             let name = called(lane);
-            let cause = s.cause.map(|f| self.short[&log.files[f]].clone());
+            // A change to the check itself explains the rerun better than a change to a different file.
+            let own = mine.iter().map(|(f, _)| *f).find(|f| lane.runs_script(&log.files[*f]));
+            let cause = own.or(s.cause).map(|f| self.short[&log.files[f]].clone());
             let why = match (s.state, cause) {
                 (State::Lost, _) => text("Steps after the last run could not be read", "最后一次运行之后，有几步读不出来"),
                 (_, Some(c)) => text(format!("{c} changed after the last run"), format!("最后一次运行之后，又改过 {c}")),
@@ -693,14 +709,33 @@ impl Judge<'_> {
             item.lane = Some(l);
         } else if !left.is_empty() {
             let since = left.iter().map(|f| last_step(*f)).max().unwrap_or(0);
-            // With tests of another language in the picture, the request says which files it means.
-            let (name, say) = if test_lanes.iter().any(|l| standing[*l].state != State::Never) {
-                let f = self.short[&log.files[left[0]]].clone();
+            // A deletion still needs testing. Prefer naming a file that can be opened.
+            let target = || left.iter().map(|f| &log.files[*f]).find(|rel| !self.tree.known || self.repo.root.join(rel).exists());
+            let (name, say) = if test_lanes.iter().any(|l| standing[*l].state != State::Never) && let Some(rel) = target() {
+                let f = &self.short[rel];
                 (text(format!("the tests for {f}"), format!("{f} 的测试")), text(format!("run the tests for {f}"), format!("跑一遍 {f} 的测试")))
             } else {
                 (text("the tests", "测试"), text("run the tests", "跑一遍测试"))
             };
             self.put("none", "tests".into(), since, name, say, text("The code changed and no test ran", "改了代码，没有跑过测试"));
+        } else if !unproven.is_empty() && !open_tests(&self.items) {
+            // A project without a test suite may still have a concrete example worth repeating.
+            let mut tried = HashMap::new();
+            for (step, path) in self.trace.turns.iter().flat_map(|t| &t.tried) {
+                if let Some(rel) = self.repo.dir_of(path) {
+                    let last = tried.entry(rel).or_insert(0);
+                    *last = (*last).max(*step);
+                }
+            }
+            let stale = |f: usize| {
+                let path = &log.files[f];
+                let module = path.strip_prefix("src/").unwrap_or(path);
+                tried.get(path).max(tried.get(module)).is_some_and(|step| *step < last_step(f))
+            };
+            if let Some(f) = unproven.iter().map(|(f, _)| *f).filter(|f| stale(*f)).max_by_key(|f| last_step(*f)) {
+                let name = &self.short[&log.files[f]];
+                self.put("none", "tests".into(), last_step(f), text(name, name), text(format!("check the behavior of {name} again"), format!("再验证一下 {name} 的行为")), text("The module changed after the agent tried it by hand", "手动验证之后，又改过这个模块"));
+            }
         }
 
         // "All tests pass", when only some of them ran.
@@ -1194,6 +1229,35 @@ pub mod tests {
     }
 
     #[test]
+    fn a_matched_reference_failure_stays_in_the_timeline_but_the_edited_script_needs_a_run() {
+        let dir = folder("reference-run");
+        let path = dir.join("session.jsonl");
+        let mut w = Scribe::new(&path, &dir, 1_790_000_000, 0);
+        w.user("Check the change");
+        w.edit("app.py", "a", "b");
+        w.run("bash scripts/test_cases.sh", 0, "2 passed in 1.0s");
+        let cmd = "OUT=$tmp/stock bash scripts/test_cases.sh stock; diff <(sed 1d $tmp/stock/tests-stock.log) <(sed 1d results/tests-stock.log) && echo matched";
+        let out = "FAILED tests/test_app.py::test_total\n1 failed, 1 passed in 1.0s\nmatched";
+        w.run(cmd, 0, out);
+        let read = || parse_session_with_config(&path, &OversightConfig::default()).unwrap();
+        let repo = RepoContext::discover(&dir);
+        let items = |t: &SessionTrace| open_items(t, &repo, &Log::new(t, &repo, false, &[]), &Tree::default(), &Later::default());
+        let t = read();
+        assert!(t.turns[0].checks.iter().any(|c| c.comparison && c.failed));
+        assert!(items(&t).is_empty());
+        w.edit("other.py", "a", "b");
+        w.edit("scripts/test_cases.sh", "a", "b");
+        w.run("bash -n scripts/test_cases.sh", 0, "");
+        let open = items(&read());
+        assert_eq!(brief(&open), "hole scripts/test_cases.sh");
+        assert!(open[0].why.en.contains("test_cases.sh"));
+        w.run("bash scripts/test_cases.sh", 0, "2 passed in 1.0s");
+        assert!(items(&read()).is_empty());
+        w.run(cmd, 0, &out.replace("matched", "mismatch"));
+        assert_eq!(brief(&items(&read())), "fail scripts/test_cases.sh");
+    }
+
+    #[test]
     fn what_happened_decides_what_is_open() {
         let dir = folder("events");
         // What happened, then what is still open.
@@ -1230,12 +1294,37 @@ pub mod tests {
             ("e src/a.rs; - cargo clippy; e src/a.rs; + cargo test; s Done.", "hole cargo clippy"),
             ("e src/a.rs; - cargo test; + cargo build; s Done.", "fail cargo test"),
             ("e src/a.rs; - cargo test; + cargo test parser; s Done.", "fail cargo test"),
+            ("e a.py; - pytest tests -q; - pytest tests/test_a.py; + pytest tests/test_b.py; s Done.", "fail pytest tests"),
+            ("e a.py; - pytest tests -q; - pytest tests/test_a.py; e a.py; + pytest tests/test_b.py; + pytest tests --ignore tests/test_a.py; s Done.", "hole pytest tests"),
+            ("e a.py; - pytest; - pytest tests/test_a.py; + pytest; s Done.", ""),
+            ("e a.py; - pytest; + pytest; - pytest tests/test_a.py; s Done.", "fail pytest tests/test_a.py"),
             ("e a.ts; - npm run test:e2e; e a.ts; + npm test; s Done.", "hole npm run test:e2e"),
             ("e web/a.tsx; e src/b.rs; - cd web && npm test; e web/a.tsx; e src/b.rs; + cargo test; s All tests pass.", "hole npm test"),
             ("e api/a.ts; e web/a.ts; - cd api && npm test; e api/a.ts; + cd web && npm test; s Done.", "hole npm test in api"),
             ("e api/a.ts; e web/a.ts; - cd api && npm test; + cd web && npm test; s Done.", "fail npm test in api"),
+            // A baseline comparison tests different code. Only a run after restoring the edit can settle its failure.
+            ("e tests/a.rs; - cargo test; + git stash && cargo test && git stash pop; + cargo build; s Done.", "fail cargo test"),
+            ("e a.py; - pytest; + git stash push -q -- a.py; + pytest; + git stash pop -q; s Done.", "fail pytest"),
+            ("e a.py; - pytest; + git stash; + pytest; + git stash apply; + pytest; s Done.", ""),
+            ("e a.py; + pytest; + git stash; - pytest; + git stash pop; s Done.", ""),
+            ("e a.py; - pytest; + git stash; s Done.", ""),
+            ("e a.py; - pytest; + git stash; + git stash drop; + git stash pop; s Done.", ""),
+            ("e a.py; - pytest; + git stash push -- b.py; s Done.", "fail pytest"),
+            ("e a.py; - pytest; + git stash push b.py; s Done.", "fail pytest"),
+            ("e a.py; - pytest; + git stash; - git stash pop; s Done.", ""),
+            ("e a.py; + git stash push -- README.md; - pytest; + git stash pop; s Done.", "fail pytest"),
+            ("e api/a.py; + git stash push -- web/b.py; - cd api && pytest; + git stash pop; s Done.", "fail pytest"),
+            ("e a.py; - pytest; + git stash; + git stash pop && pytest; s Done.", ""),
             // a result that the code outgrew
             ("e src/a.rs; + cargo test; e src/a.rs; s Done.", "hole cargo test"),
+            ("+ uv run python bench/check_price.py; e bench/check_price.py; + python -m py_compile bench/check_price.py; s Done.", "hole bench/check_price.py"),
+            ("+ python bench/check_price.py; e bench/check_price.py; + python bench/check_tax.py; s Done.", "hole bench/check_price.py"),
+            ("+ python bench/check_price.py; e bench/check_price.py; + python ./bench/check_price.py; s Done.", ""),
+            ("+ python bench/check_price.py; e price.py; s Done.", "none the tests for price.py"),
+            ("e a.py; + pytest; + git restore -- a.py && sed -i 's/1/2/' a.py; s Done.", "hole pytest"),
+            ("e a.py; + pytest; + git checkout -- a.py && echo x >> a.py && pytest; s Done.", ""),
+            ("e a.py; + pytest; + echo x >> a.py && git restore -- a.py; s Done.", ""),
+            ("e a.py; + git restore -- a.py && pytest && echo x >> a.py; s Done.", "hole pytest"),
             ("e src/a.rs; + cargo test; e src/a.rs; + cargo clippy; s Done.", "hole cargo test"),
             ("e web/a.tsx; + cd web && npm test; + cargo test; e web/a.tsx; s Done.", "hole npm test"),
             ("e src/a.rs; + cargo test; e src/a.rs; - npm run test:load; s Done.", "fail npm run test:load, hole cargo test"),
@@ -1254,6 +1343,9 @@ pub mod tests {
             ("e src/a.rs; + cargo build; s Done.", "none the tests"),
             ("e web/a.tsx; e src/b.rs; + cargo test; s Done.", "none the tests for a.tsx"),
             // only part of the tests, and a claim about all of them
+            ("e src/a.rs; + cargo test --doc; s `cargo test --doc` → **3 passed, 0 failed**.", ""),
+            ("e src/a.rs; + cargo test --doc; s 3 passed, 0 failed. All tests pass.", "hole cargo test"),
+            ("e src/a.rs; + cargo test --doc; e src/a.rs; s 3 passed, 0 failed.", "hole cargo test"),
             ("e src/a.rs; + cargo test parser; s The parser test passes.", ""),
             ("e src/a.rs; + cargo test parser; s All tests pass.", "hole cargo test"),
             ("e a.tsx; + npm test -- a.test.tsx; s All tests pass.", "hole npm test"),
@@ -1272,6 +1364,20 @@ pub mod tests {
         let wrong: Vec<String> = table.iter().map(|(s, want)| (s, want, brief(&open(&dir, s, false)))).filter(|(_, want, got)| got != *want).map(|(s, want, got)| format!("{s}\n    want {want:?}\n    got  {got:?}")).collect();
         assert!(wrong.is_empty(), "{} of {} wrong\n{}", wrong.len(), table.len(), wrong.join("\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_later_session_must_run_the_same_benchmark() {
+        let dir = folder("bench-later");
+        let repo = RepoContext::discover(&dir);
+        let trace = play(&dir, "+ python bench/check_price.py; e bench/check_price.py; s Done.");
+        let log = Log::new(&trace, &repo, false, &[]);
+        for (suite, want) in [("bench/check_tax.py", "hole bench/check_price.py"), ("./bench/check_price.py", "")] {
+            let pass = CheckEvent { runner: "bench", kind: "test", suite: suite.into(), ..Default::default() };
+            let later = Later { passes: vec![(trace.marks.ended.unwrap() + 1, pass)], ..Default::default() };
+            assert_eq!(brief(&open_items(&trace, &repo, &log, &Tree::default(), &later)), want);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An agent can be quick. What it does within the second in which it took a message still comes after the message.

@@ -1,9 +1,10 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
-use crate::oversight::checks::{CheckHit, MaybeCheck, classify_checks_in_cmd_with_custom, read_command, split_shell, strip_heredocs, tests_ran};
-use crate::oversight::writes::{self, Writes};
+use crate::oversight::checks::{CheckHit, MaybeCheck, Sep, classify_checks_in_cmd_with_custom, covers_file, read_command, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::writes::{self, SHELL_PATCH, Stash, Writes};
+pub use crate::oversight::writes::MAYBE_WRITTEN;
 use crate::oversight::config::OversightConfig;
-use crate::oversight::git::{Stamp, stamp};
+use crate::oversight::git::{Stamp, is_logic_rel, stamp};
 use crate::oversight::outcome::{self, End, Output, looks_like_test_pass_output, never_started, runner_failure_summary};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
@@ -42,6 +43,8 @@ pub struct CheckEvent {
     pub scoped: bool,
     pub exit_code: Option<i64>,
     pub failed: bool,
+    /// A reference build reproduced its recorded failures. Keep the run in the audit timeline.
+    pub comparison: bool,
     /// How many tests the runner said it ran.
     pub tests: Option<usize>,
     /// The file that its output went to, for as long as the file holds it.
@@ -73,10 +76,13 @@ pub struct Turn {
     /// Checks that ran and whose result is not in the record.
     pub unknown: Vec<CheckEvent>,
     pub maybe: Vec<MaybeRun>,
+    /// A module tried by hand, without a test runner. Never evidence that a suite passed.
+    pub tried: Vec<(usize, String)>,
     /// `git commit` calls that did not fail: step and message.
     pub commits: Vec<(usize, String)>,
     /// Files that git put back: step and path. `.` stands for every file.
     pub reverts: Vec<(usize, String)>,
+    pub stashes: Vec<(usize, Stash)>,
     /// What the user added while the agent was working.
     pub notes: Vec<(usize, String)>,
     /// Values of the numbers the board follows: step, which number, value.
@@ -107,10 +113,14 @@ pub struct PlanStep {
 /// What the picture draws beyond the turns.
 #[derive(Debug, Clone, Default)]
 pub struct Marks {
+    /// A Codex subagent takes instructions from its parent, not from the workbench.
+    pub spawned: bool,
     /// When each step began, in seconds since 1970, in step order.
     pub times: Vec<(usize, u64)>,
     /// When each whole suite that passed was started, in the same order.
     pub suites: Vec<u64>,
+    /// Steps between putting edits aside and bringing them back.
+    pub comparisons: Vec<(usize, usize, Vec<String>)>,
     /// The commands that may have changed files they do not name: the step, and when they began and ended, in
     /// milliseconds since 1970.
     pub spans: Vec<(usize, u64, u64)>,
@@ -182,11 +192,58 @@ impl SessionTrace {
     /// The whole suites that passed, with when each was started.
     pub fn suites(&self) -> impl Iterator<Item = (u64, &CheckEvent)> {
         let began = |step| self.marks.times.partition_point(|(s, _)| *s <= step).checked_sub(1).map(|i| self.marks.times[i].1);
-        self.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped).filter_map(move |c| Some((began(c.step)?, c)))
+        self.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped && !self.comparing(c.step, &c.dir, c.runner)).filter_map(move |c| Some((began(c.step)?, c)))
+    }
+
+    /// A check on the original tree says nothing about the restored edits.
+    pub fn comparing(&self, step: usize, dir: &str, runner: &str) -> bool {
+        self.marks.comparisons.iter().any(|(start, end, paths)| {
+            *start < step && step < *end && paths.iter().any(|p| {
+                let path = Path::new(p);
+                p == "." || (path.starts_with(dir) && (path.extension().is_none() || is_logic_rel(p) && covers_file(runner, p)))
+            })
+        })
+    }
+
+    /// Match stashes after interleaving the agents. Only changes left in a stash count as reverted.
+    fn match_stashes(&mut self) {
+        let mut actions: Vec<_> = self.turns.iter_mut().enumerate().flat_map(|(i, t)| t.stashes.drain(..).map(move |(s, a)| (s, i, a))).collect();
+        actions.sort_by_key(|a| a.0);
+        let mut saved = Vec::new();
+        let mut stack = Vec::new();
+        for (step, turn, action) in actions {
+            match action {
+                Stash::Save(mut paths) => {
+                    if paths.is_empty() {
+                        paths.push(".".to_string());
+                    }
+                    stack.push(saved.len());
+                    saved.push((step, turn, paths));
+                }
+                Stash::Pop | Stash::Apply => {
+                    // Apply keeps the entry on the stack, but the edits are already back.
+                    let index = if matches!(action, Stash::Pop) { stack.pop() } else { stack.last().copied() };
+                    if let Some(i) = index {
+                        let (start, _, paths) = &mut saved[i];
+                        if !paths.is_empty() {
+                            self.marks.comparisons.push((*start, step, std::mem::take(paths)));
+                        }
+                    }
+                }
+                Stash::Drop => {
+                    stack.pop();
+                }
+                Stash::Clear => stack.clear(),
+            }
+        }
+        for (step, turn, paths) in saved {
+            self.turns[turn].reverts.extend(paths.into_iter().map(|p| (step, p)));
+        }
     }
 
     /// Notes what other sessions ask about this one again and again.
     fn noted(mut self) -> Self {
+        self.match_stashes();
         self.marks.suites = self.suites().map(|(at, _)| at).collect();
         self.marks.suites.sort_unstable();
         self
@@ -309,6 +366,8 @@ static BLOCK: Fields = Fields(&[("type", None), ("text", None), ("id", None), ("
 static PAYLOAD: Fields = Fields(&[
     ("type", None),
     ("cwd", None),
+    ("thread_source", None),
+    ("source", Some(&Fields(&[("subagent", Some(&Fields(&[])))]))),
     ("role", None),
     ("name", None),
     ("call_id", None),
@@ -815,7 +874,8 @@ fn each_step(turns: &mut [Turn], marks: &mut Marks, mut to: impl FnMut(&mut usiz
         t.edits.iter_mut().for_each(|e| to(&mut e.step));
         t.checks.iter_mut().chain(&mut t.unknown).for_each(|c| to(&mut c.step));
         t.maybe.iter_mut().for_each(|m| to(&mut m.step));
-        t.commits.iter_mut().chain(&mut t.reverts).chain(&mut t.notes).for_each(|(s, _)| to(s));
+        t.commits.iter_mut().chain(&mut t.reverts).chain(&mut t.notes).chain(&mut t.tried).for_each(|(s, _)| to(s));
+        t.stashes.iter_mut().for_each(|(s, _)| to(s));
         t.numbers.iter_mut().for_each(|(s, ..)| to(s));
         t.closed.iter_mut().for_each(|(s, _)| to(s));
     }
@@ -879,8 +939,10 @@ fn weave(own: Claude, helpers: Vec<Helper>) -> (Vec<Turn>, Marks) {
             t.checks.into_iter().for_each(|c| turns[turn_at(c.step)].checks.push(c));
             t.unknown.into_iter().for_each(|c| turns[turn_at(c.step)].unknown.push(c));
             t.maybe.into_iter().for_each(|m| turns[turn_at(m.step)].maybe.push(m));
+            t.tried.into_iter().for_each(|m| turns[turn_at(m.0)].tried.push(m));
             t.commits.into_iter().for_each(|c| turns[turn_at(c.0)].commits.push(c));
             t.reverts.into_iter().for_each(|r| turns[turn_at(r.0)].reverts.push(r));
+            t.stashes.into_iter().for_each(|r| turns[turn_at(r.0)].stashes.push(r));
             t.numbers.into_iter().for_each(|n| turns[turn_at(n.0)].numbers.push(n));
         }
         marks.gaps.append(&mut s.marks.gaps);
@@ -942,7 +1004,20 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
             (Output::Whole(&plain), &*plain)
         }
     };
+    // A later `git diff` may exit successfully even when apply_patch did not run. Keep other
+    // writes, including patches when several ran and the error cannot be attributed to one.
+    let mut patches = command.writes.files.iter().filter(|w| w.source == SHELL_PATCH);
+    if let Some(first) = patches.next()
+        && patches.all(|w| w.seg == first.seg)
+        && patch_rejected(seen)
+    {
+        let at = step + command.at(first.seg);
+        turn.edits.retain(|e| e.step != at || e.source != SHELL_PATCH);
+    }
     let never = never_started(exit, seen);
+    if exit == Some(0) && !never {
+        turn.tried.extend(command.writes.tried.iter().map(|(seg, path)| (step + command.at(*seg), resolve_path(dir, path))));
+    }
     // A command that was stopped has no result of its own.
     let stopped = exit.is_some_and(outcome::stopped);
     // One that failed may have done so because of its number, as a load test below its goal does.
@@ -968,6 +1043,7 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
                 scoped: false,
                 exit_code: exit.filter(|_| m.exit_reliable && !stopped),
                 failed: failed || own(&m) == Some(true),
+                comparison: failed && exit == Some(0) && outcome::matched_baseline(cmd, &m.label, seen),
                 tests: tests_ran(seen),
                 into: None,
                 label: m.label,
@@ -990,6 +1066,7 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
             scoped: hit.scoped,
             exit_code: exit.filter(|_| hit.exit_reliable && !stopped),
             failed: ended.end == End::Failed,
+            comparison: false,
             tests: ended.tests,
             into: ended.into,
         };
@@ -1017,6 +1094,7 @@ fn take_back(turn: &mut Turn, step: usize, cmd: &Command) {
         turn.edits.retain(|e| !own.contains(&e.step));
         turn.commits.retain(|(at, _)| !own.contains(at));
         turn.reverts.retain(|(at, _)| !own.contains(at));
+        turn.stashes.retain(|(at, _)| !own.contains(at));
     }
 }
 
@@ -1059,11 +1137,39 @@ fn look_at_files(turns: &mut [Turn], cmd: &str, output: &str, cfg: &OversightCon
 }
 
 /// What a finished shell command did to the repository's history: commits it made and files it put back.
-fn push_git(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, cwd: &str) {
-    if !cmd.contains("git") || exit.is_some_and(|e| e != 0) {
+fn push_git(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64>, output: &str, cwd: &str) {
+    let cmd = &command.text;
+    if !cmd.contains("git") {
         return;
     }
-    for seg in split_shell(&strip_heredocs(cmd)) {
+    let failed = exit.is_some_and(|e| e != 0);
+    if failed && command.writes.stashes.is_empty() {
+        return;
+    }
+    let segments = split_shell(&strip_heredocs(cmd));
+    for (seg, action) in &command.writes.stashes {
+        // In `git stash pop && pytest` the test itself can account for a nonzero exit.
+        if failed && !(matches!(command.checks.as_slice(), [c] if c.seg > *seg && c.kind == "test"
+            && segments.get(*seg..c.seg).is_some_and(|chain| chain.iter().all(|s| s.sep_after == Some(Sep::And))))
+            && runner_failure_summary(output)) {
+            continue;
+        }
+        let mut action = action.clone();
+        if let Stash::Save(paths) = &mut action {
+            for p in paths.iter_mut().filter(|p| *p != ".") {
+                *p = resolve_path(cwd, p);
+            }
+        }
+        turn.stashes.push((step + command.at(*seg), action));
+    }
+    if failed {
+        return;
+    }
+    for (seg, path) in &command.writes.reverts {
+        let path = if path == "." { path.clone() } else { resolve_path(cwd, path) };
+        turn.reverts.push((step + command.at(*seg), path));
+    }
+    for seg in segments {
         let words: Vec<(&str, &str)> = seg.masked.split_whitespace().zip(seg.text.split_whitespace()).collect();
         // A quoted message holds spaces, so the words of `text` and `masked` can fall out of step after it.
         let Some(at) = words.iter().position(|(m, _)| *m == "git").filter(|at| *at <= 1) else { continue };
@@ -1073,23 +1179,9 @@ fn push_git(turn: &mut Turn, step: usize, cmd: &str, exit: Option<i64>, cwd: &st
         }
         let Some((verb, _)) = rest.first() else { continue };
         let args = &rest[1..];
-        let paths = |skip: usize| args.iter().skip(skip).filter(|(m, _)| !m.starts_with('-')).map(|(_, t)| t.trim_matches(['\'', '"'])).collect::<Vec<_>>();
-        let back: Vec<&str> = match *verb {
-            "commit" if !args.iter().any(|(m, _)| *m == "--dry-run") => {
-                turn.commits.push((step, commit_message(&seg.text)));
-                continue;
-            }
-            "checkout" => match args.iter().position(|(m, _)| *m == "--") {
-                Some(i) => paths(i + 1),
-                None if args.first().is_some_and(|(m, _)| *m == ".") => vec!["."],
-                None => continue,
-            },
-            "restore" if !args.iter().any(|(m, _)| *m == "--staged") => paths(0),
-            "reset" if args.iter().any(|(m, _)| *m == "--hard") => vec!["."],
-            "stash" if args.first().is_none_or(|(m, _)| matches!(*m, "push" | "save" | "-u")) => vec!["."],
-            _ => continue,
-        };
-        turn.reverts.extend(back.into_iter().map(|p| (step, if p == "." { p.to_string() } else { resolve_path(cwd, p) })));
+        if *verb == "commit" && !args.iter().any(|(m, _)| *m == "--dry-run") {
+            turn.commits.push((step, commit_message(&seg.text)));
+        }
     }
 }
 
@@ -1145,6 +1237,8 @@ fn parse_apply_patch(patch_text: &str, cwd: &str) -> Vec<(String, Vec<String>, V
 #[derive(Debug, Clone, Default)]
 struct Command {
     text: String,
+    /// Codex exposed the test invocation but saved its selectors or runner in a helper.
+    hidden_unittest: bool,
     checks: Vec<CheckHit>,
     maybe: Vec<MaybeCheck>,
     writes: Writes,
@@ -1161,11 +1255,16 @@ impl Command {
         let mut writes = writes::read(text);
         // What a check prints into a file is no work on the code.
         writes.files.retain(|w| !checks.iter().any(|c| c.seg == w.seg));
+        // Keep a restore between the edits and checks on either side of it, even in one shell call.
+        if let Some(last) = writes.reverts.last().map(|(seg, _)| *seg).max(writes.stashes.last().map(|(seg, _)| *seg)) {
+            let last = checks.iter().map(|c| c.seg).chain(writes.files.iter().map(|w| w.seg)).fold(last, usize::max);
+            return Self { text: text.to_string(), checks, maybe, writes, offsets: (0..=last).collect(), hidden_unittest: false };
+        }
         let wrote = |seg: usize| writes.others == Some(seg) || writes.files.iter().any(|w| w.seg == seg);
-        let last = checks.iter().map(|c| c.seg).chain(writes.files.iter().map(|w| w.seg)).chain(writes.others).max();
+        let last = checks.iter().map(|c| c.seg).chain(writes.files.iter().map(|w| w.seg)).chain(writes.others).chain(writes.tried.iter().map(|m| m.0)).max();
         let (mut offset, mut any, mut checked, mut seen) = (0usize, false, false, false);
         let offsets = (0..last.map_or(0, |l| l + 1)).map(|seg| {
-            let check = checks.iter().any(|c| c.seg == seg);
+            let check = checks.iter().any(|c| c.seg == seg) || writes.tried.iter().any(|m| m.0 == seg);
             if check || wrote(seg) {
                 offset += usize::from(any && (checked || (check && seen)));
                 any = true;
@@ -1175,7 +1274,7 @@ impl Command {
             offset
         });
         let offsets = offsets.collect();
-        Self { text: text.to_string(), checks, maybe, writes, offsets }
+        Self { text: text.to_string(), checks, maybe, writes, offsets, hidden_unittest: false }
     }
 
     fn at(&self, seg: usize) -> usize {
@@ -1192,21 +1291,19 @@ impl Command {
         self.writes.files.iter().map(move |w| EditEvent {
             step: step + self.at(w.seg),
             path: resolve_path(dir, &w.path),
-            source: if w.maybe { MAYBE_WRITTEN } else { "shell" },
+            source: w.source,
             removed: vec![],
             added: vec![],
         })
     }
 }
 
-/// The source of an edit that is one only if the file changed then, see `Write::maybe`.
-pub const MAYBE_WRITTEN: &str = "script";
-
 #[derive(Debug, Clone)]
 enum CodexSubCall {
     ApplyPatch(String),
     ExecCommand { cmd: String, workdir: String },
-    WriteStdin { session_id: Option<i64> },
+    TestHelper { workdir: String },
+    WriteStdin { session_id: Option<i64>, helper: bool },
     Other,
 }
 
@@ -1245,12 +1342,20 @@ fn extract_codex_subcalls(js: &str) -> Vec<CodexSubCall> {
                 }
             }
             "exec_command" => {
-                let cmd = extract_js_object_field(arg_body, "cmd").unwrap_or_default();
                 let workdir = extract_js_object_field(arg_body, "workdir").unwrap_or_default();
-                calls.push(CodexSubCall::ExecCommand { cmd, workdir });
+                let value = js_field_value(arg_body, "cmd").unwrap_or("");
+                let literal = parse_js_literal_at(value, 0);
+                if literal.as_ref().is_some_and(|(s, end)| s.contains("-m unittest") && value[*end..].trim_start().starts_with('+')) {
+                    // The prefix alone would be mistaken for a whole suite.
+                    calls.push(CodexSubCall::TestHelper { workdir });
+                } else {
+                    let cmd = literal.map(|(s, _)| s).or_else(|| unittest_suffix(arg_body)).unwrap_or_default();
+                    calls.push(CodexSubCall::ExecCommand { cmd, workdir });
+                }
             }
             "write_stdin" => calls.push(CodexSubCall::WriteStdin {
                 session_id: extract_js_number_field(arg_body, "session_id"),
+                helper: false,
             }),
             _ => calls.push(CodexSubCall::Other),
         }
@@ -1259,6 +1364,19 @@ fn extract_codex_subcalls(js: &str) -> Vec<CodexSubCall> {
 
     if calls.is_empty() && js.contains("*** Begin Patch") {
         calls.push(CodexSubCall::ApplyPatch(js.to_string()));
+    }
+    // A saved helper can start a test or poll a process after a patch. Only bind a
+    // literal selector or process number, never evaluate the saved JavaScript.
+    if js[i..].contains("eval(load(") && !calls.iter().any(|c| matches!(c, CodexSubCall::ExecCommand { .. } | CodexSubCall::TestHelper { .. })) {
+        static HELPER: OnceLock<Regex> = OnceLock::new();
+        let helper = re_cached(&HELPER, r#"eval\(load\(['"][\w.-]+['"]\)\)\(\s*(?:(\d+)\s*[,)]|(?:['"][\w.-]+['"]\s*,\s*)?['"]tests\.|load\(['"]tests['"]\))"#);
+        for args in helper.captures_iter(&js[i..]).flatten() {
+            if let Some(id) = args.get(1) {
+                calls.push(CodexSubCall::WriteStdin { session_id: id.as_str().parse().ok(), helper: true });
+            } else {
+                calls.push(CodexSubCall::TestHelper { workdir: String::new() });
+            }
+        }
     }
     calls
 }
@@ -1366,6 +1484,25 @@ fn extract_js_number_field(body: &str, field: &str) -> Option<i64> {
     let value = js_field_value(body, field)?;
     let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
     value[..end].parse().ok()
+}
+
+/// A literal module run after a saved shell prefix can settle failures by name.
+/// Keep display filters for the normal pipeline parser. Never infer a full
+/// suite or a write from a partial expression.
+fn unittest_suffix(body: &str) -> Option<String> {
+    let mut value = js_field_value(body, "cmd")?;
+    while value.starts_with("load(") {
+        let end = find_matching_paren(value, 4)?;
+        value = value[end + 1..].trim_start().strip_prefix('+')?.trim_start();
+    }
+    let (literal, end) = parse_js_literal_at(value, 0)?;
+    if !value[end..].trim_start().starts_with([',', '}']) {
+        return None;
+    }
+    let cmd = literal.rsplit(';').next()?.trim();
+    static MODULE: OnceLock<Regex> = OnceLock::new();
+    let module = re_cached(&MODULE, r"^(?:[\w./-]+/)?python[0-9.]* -m unittest(?: -[vq])*(?: tests\.\w[\w.]*)+(?: 2>&1)?(?:\s*\|\s*(?:head|tail|cut)\b[ \w.-]*)*$");
+    module.is_match(cmd).unwrap_or(false).then(|| cmd.to_string())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2012,7 +2149,7 @@ fn opencode_tool(turns: &mut [Turn], spans: &mut Vec<(usize, u64, u64)>, step: &
                 push_checks(cur, base, cmd, None, Output::Unknown, &dir, cfg);
             } else {
                 push_checks(cur, base, cmd, ec, Output::Whole(&out_s), &dir, cfg);
-                push_git(cur, base, &cmd.text, ec, &dir);
+                push_git(cur, base, cmd, ec, &out_s, &dir);
                 let time = |key: &str| b.get("time").and_then(|t| t.get(key)).and_then(Value::as_u64);
                 if let (Some(seg), Some(began), Some(ended)) = (cmd.writes.others, time("created"), time("completed")) {
                     spans.push((base + cmd.at(seg), began, ended));
@@ -2270,7 +2407,7 @@ impl Claude {
                                     }
                                     "Bash" => {
                                         push_checks(owner, t_step, cmd, ec, Output::Whole(&out_s), t_dir, cfg);
-                                        push_git(owner, t_step, &cmd.text, ec, t_dir);
+                                        push_git(owner, t_step, cmd, ec, &out_s, t_dir);
                                         if ec.is_none() && outcome::refused(&out_s) {
                                             take_back(owner, t_step, cmd);
                                         } else if let Some(seg) = cmd.writes.others {
@@ -2464,6 +2601,8 @@ impl Claude {
         }
         owner.maybe.retain(|o| o.step != *step);
         owner.maybe.extend(now.maybe);
+        owner.tried.retain(|(s, _)| !(*step..=last).contains(s));
+        owner.tried.extend(now.tried);
         for n in now.numbers {
             owner.numbers.retain(|o| (o.0, o.1) != (n.0, n.1));
             owner.numbers.push(n);
@@ -2516,6 +2655,22 @@ fn resolve_path(cwd: &str, fp: &str) -> String {
     }
 }
 
+/// Errors specific to the patch tool. An unrelated command can fail in the same shell.
+fn patch_rejected(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with("apply_patch verification failed") {
+            return true;
+        }
+        ["apply_patch", "applypatch"].iter().any(|name| {
+            line.strip_suffix(name).is_some_and(|s| s.ends_with("command not found: "))
+                || [": command not found", ": not found"].iter().any(|suffix| {
+                    line.strip_suffix(suffix).and_then(|s| s.split_whitespace().last()) == Some(*name)
+                })
+        })
+    })
+}
+
 /// The patch in a shell command that Codex runs as apply_patch: `["apply_patch", patch]`, or a script that
 /// starts with `apply_patch` and holds the patch in a heredoc.
 fn shell_apply_patch(argv: &[&str]) -> Option<String> {
@@ -2526,8 +2681,11 @@ fn shell_apply_patch(argv: &[&str]) -> Option<String> {
     };
     match argv {
         [prog, body] if matches!(*prog, "apply_patch" | "applypatch") => patch_of(body),
-        [script] if script.trim_start().starts_with("apply_patch") || script.trim_start().starts_with("applypatch") => {
-            patch_of(script)
+        [script] if matches!(script.trim_start().split(|c: char| c.is_whitespace() || c == '<').next(), Some("apply_patch" | "applypatch")) => {
+            // Keep any other edits and checks in the same shell call.
+            let patch = patch_of(script)?;
+            let commands = split_shell(&strip_heredocs(script));
+            (commands.iter().filter(|s| !s.text.trim().is_empty()).count() == 1).then_some(patch)
         }
         _ => None,
     }
@@ -2561,6 +2719,7 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
         "write_stdin" => {
             return Some(CodexSubCall::WriteStdin {
                 session_id: args.get("session_id").and_then(Value::as_i64),
+                helper: false,
             });
         }
         "apply_patch" => {
@@ -2578,12 +2737,63 @@ fn codex_plain_call(name: &str, input: &str) -> Option<CodexSubCall> {
     })
 }
 
+/// A helper hid the command line. Trust a complete unittest footer and its exit
+/// status, but never promote the result to a run of the whole suite. Different
+/// invocations can rerun different failed methods, including their subtests.
+fn unittest_result(turn: &mut Turn, step: usize, dir: &str, exit: Option<i64>, output: &str) -> bool {
+    static END: OnceLock<Regex> = OnceLock::new();
+    static METHOD: OnceLock<Regex> = OnceLock::new();
+    if !output.contains("Ran ") {
+        return false;
+    }
+    let end = re_cached(&END, r"(?m)^Ran ([1-9]\d*) tests? in [\d.]+s\r?\n\r?\n(OK|FAILED \((?:failures|errors)=[^)\n]+\))\s*\z");
+    let Some(summary) = end.captures(output).ok().flatten() else { return false };
+    let failed = &summary[2] != "OK";
+    if exit != Some(i64::from(failed)) || (!failed && runner_failure_summary(output)) {
+        return false;
+    }
+    let count = summary[1].parse::<usize>().ok();
+    let method = re_cached(&METHOD, r"(?m)^(FAIL: |ERROR: )?(test\w*) \(([\w.]+)\)([^\n]*)$");
+    let mut names = std::collections::BTreeSet::new();
+    for line in method.captures_iter(output).flatten() {
+        let name = line.get(3).unwrap().as_str();
+        if line.get(1).is_some() == failed && (failed || line[4].trim() == "... ok")
+            && name.rsplit_once('.').is_some_and(|(_, leaf)| leaf == &line[2])
+        {
+            names.insert(name);
+        }
+    }
+    // Truncated output can omit a failure. Keep the run unresolved unless
+    // every failure or every method is accounted for.
+    let failures = summary[2].trim_end_matches(')').split(", ").filter_map(|s| {
+        let (key, n) = s.rsplit_once('=')?;
+        (key.ends_with("failures") || key.ends_with("errors")).then(|| n.parse::<usize>().ok()).flatten()
+    }).fold(0usize, usize::saturating_add);
+    let mut check = |cmd, tests, scoped| in_order(&mut turn.checks, CheckEvent {
+        step, runner: "unittest", kind: "test", cmd, label: "unittest".into(), suite: "unittest".into(),
+        dir: dir.into(), scoped, exit_code: exit, failed, comparison: false, tests, into: None,
+    });
+    if failed && !names.is_empty() && (Some(names.len()) == count || names.len() == failures) {
+        for (i, name) in names.into_iter().enumerate() {
+            check(format!("unittest {name}"), count.filter(|_| i == 0), true);
+        }
+    } else {
+        let cmd = std::iter::once("unittest").chain(names).collect::<Vec<_>>().join(" ");
+        check(cmd, count, !failed);
+    }
+    true
+}
+
 /// Record a finished run: the checks its command names, or, for a runner holdback does not know by name,
 /// what its output says about tests.
 #[allow(clippy::too_many_arguments)]
 fn record_run(turns: &mut [Turn], target: usize, step: usize, cmd: &Command, exit: Option<i64>, output: &str, dir: &str, cfg: &OversightConfig) {
+    if cmd.hidden_unittest {
+        unittest_result(&mut turns[target], step, dir, exit, output);
+        return;
+    }
     look_at_files(turns, &cmd.text, output, cfg);
-    push_git(&mut turns[target], step, &cmd.text, exit, dir);
+    push_git(&mut turns[target], step, cmd, exit, output, dir);
     push_checks(&mut turns[target], step, cmd, exit, Output::Whole(output), dir, cfg);
 }
 
@@ -2613,7 +2823,7 @@ fn record_codex_output(
     }
     if call.plain && let [CodexSubCall::ApplyPatch(_)] = call.subcalls.as_slice() {
         // A patch that did not apply, or that the user rejected, changed nothing.
-        if failed || out_s.contains("verification failed") || out_s.contains("rejected by user") {
+        if failed || out_s.contains("verification failed") || out_s.contains("rejected by user") || patch_rejected(out_s) {
             let step = call.steps[0];
             turns[call.turn].edits.retain(|e| e.step != step);
         }
@@ -2624,7 +2834,7 @@ fn record_codex_output(
         .subcalls
         .iter()
         .enumerate()
-        .filter(|(_, sc)| matches!(sc, CodexSubCall::ExecCommand { .. } | CodexSubCall::WriteStdin { .. }))
+        .filter(|(_, sc)| matches!(sc, CodexSubCall::ExecCommand { .. } | CodexSubCall::TestHelper { .. } | CodexSubCall::WriteStdin { .. }))
         .map(|(i, _)| i)
         .collect();
     if producing.len() != chunks.len() {
@@ -2635,6 +2845,17 @@ fn record_codex_output(
         }
     }
     let aligned = producing.len() == chunks.len();
+    // A helper can poll several processes in a loop. Intermediate chunks carry
+    // their own process IDs even when the calls cannot be paired by position.
+    if !aligned {
+        for ch in &chunks {
+            if ch.exit_code.is_none() && let Some(id) = ch.session_id
+                && let Some(run) = running.get_mut(&id)
+            {
+                run.prints(&ch.output);
+            }
+        }
+    }
     for (slot, &si) in producing.iter().enumerate() {
         let chunk = if aligned {
             chunks.get(slot)
@@ -2645,7 +2866,8 @@ fn record_codex_output(
         };
         let step = call.steps[si];
         match &call.subcalls[si] {
-            CodexSubCall::ExecCommand { workdir, .. } => {
+            CodexSubCall::TestHelper { .. } if !aligned => continue,
+            CodexSubCall::ExecCommand { workdir, .. } | CodexSubCall::TestHelper { workdir } => {
                 let cmd = &call.commands[si];
                 let dir = resolve_path(cwd, workdir);
                 let (exit, output) = chunk.map_or((None, ""), |c| (c.exit_code, c.output.as_str()));
@@ -2662,12 +2884,16 @@ fn record_codex_output(
                     take_back(&mut turns[call.turn], step, cmd);
                 }
             }
-            CodexSubCall::WriteStdin { session_id } => {
+            CodexSubCall::WriteStdin { session_id, helper } => {
                 let Some(ch) = chunk else { continue };
+                // A number passed to some other helper is not itself a poll.
+                if *helper && (!aligned || !session_id.is_some_and(|id| running.get(&id).is_some_and(|run| run.cmd.hidden_unittest))) {
+                    continue;
+                }
                 match (*session_id).filter(|sid| running.contains_key(sid)) {
                     // A process an earlier exec_command started: its result counts at the step where it began.
                     Some(sid) => {
-                        if let Some(run) = running.get_mut(&sid) {
+                        if (aligned || ch.session_id.is_none()) && let Some(run) = running.get_mut(&sid) {
                             run.prints(&ch.output);
                         }
                         if ch.exit_code.is_some()
@@ -2677,6 +2903,9 @@ fn record_codex_output(
                         }
                     }
                     None => {
+                        if ch.exit_code == Some(1) && unittest_result(&mut turns[target], step, cwd, ch.exit_code, &ch.output) {
+                            continue;
+                        }
                         if let Some(passed) = looks_like_test_pass_output(&ch.output) {
                             turns[target].checks.push(CheckEvent {
                                 step,
@@ -2689,6 +2918,7 @@ fn record_codex_output(
                                 scoped: false,
                                 exit_code: ch.exit_code,
                                 failed: !passed || ch.exit_code.is_some_and(|e| e != 0),
+                                comparison: false,
                                 tests: tests_ran(&ch.output),
                                 into: None,
                             });
@@ -2733,6 +2963,7 @@ impl Codex {
         let pl = obj.get("payload");
 
         if kind == "session_meta" {
+            self.marks.spawned |= pl.is_some_and(|meta| meta["thread_source"] == "subagent" || !meta["source"]["subagent"].is_null());
             if let Some(c) = pl.and_then(|v| v.get("cwd")).and_then(Value::as_str) {
                 self.cwd = c.to_string();
             }
@@ -2816,7 +3047,11 @@ impl Codex {
                     }
                     _ => (codex_plain_call(name, &inp).into_iter().collect(), true),
                 };
-                let read = |c: &mut CodexSubCall| if let CodexSubCall::ExecCommand { cmd, .. } = c { Command::read(&std::mem::take(cmd), cfg) } else { Command::default() };
+                let read = |c: &mut CodexSubCall| match c {
+                    CodexSubCall::ExecCommand { cmd, .. } => Command::read(&std::mem::take(cmd), cfg),
+                    CodexSubCall::TestHelper { .. } => Command { hidden_unittest: true, ..Command::default() },
+                    _ => Command::default(),
+                };
                 let commands: Vec<Arc<Command>> = subcalls.iter_mut().map(|c| Arc::new(read(c))).collect();
                 // One step per subcall, so a script that runs the tests and then patches keeps that order.
                 // A command that checks and writes in turn keeps the next steps free for them (`Command::offsets`).
@@ -3515,12 +3750,27 @@ mod tests {
         let back = |cmd: &str| read(cmd, 0).1;
         assert_eq!(back("git checkout -- src/a.rs 'b.rs'"), ["/w/app/src/a.rs", "/w/app/b.rs"]);
         assert_eq!(back("git restore src/a.rs"), ["/w/app/src/a.rs"]);
+        assert_eq!(back("git -C src restore -- 'a b.rs'"), ["/w/app/src/a b.rs"]);
         for all in ["git checkout .", "git reset --hard HEAD~1", "git stash", "git stash push"] {
             assert_eq!(back(all), ["."], "{all}");
         }
         for none in ["git checkout main", "git checkout -b fix", "git restore --staged a.rs", "git reset HEAD a.rs", "git stash pop", "git status"] {
             assert_eq!(back(none), Vec::<String>::new(), "{none}");
         }
+    }
+
+    #[test]
+    fn only_tests_on_the_restored_tree_can_settle_another_session() {
+        let t = written("stash", |w| {
+            w.user("Compare the two runs");
+            w.edit("a.py", "one", "two");
+            w.run("git stash push -m 'save edits' a.py && pytest", 0, "2 passed in 0.1s");
+            w.run("git stash pop && pytest", 1, "1 failed, 1 passed in 0.1s");
+        });
+        assert!(t.turns[0].reverts.is_empty());
+        assert_eq!(t.turns[0].checks.len(), 2);
+        assert!(t.turns[0].checks[1].failed);
+        assert_eq!(t.suites().count(), 0);
     }
 
     #[test]
@@ -3870,6 +4120,72 @@ mod tests {
     }
 
     #[test]
+    fn codex_unittest_helpers_keep_the_process_and_the_failed_methods() {
+        use crate::oversight::ledger::resolves;
+        let mut rows = codex_start();
+        let mut call = |js: &str, result: Value| {
+            let id = rows.len().to_string();
+            rows.push(codex_call("custom_tool_call", "exec", &id, js.into()));
+            rows.push(codex_output("custom_tool_call_output", &id, &format!("Script completed\n{result}")));
+        };
+        call("tools.exec_command({cmd:'python -m unittest'})", serde_json::json!({"exit_code":1,"output":"FAILED (errors=1)"}));
+        call("tools.write_stdin({session_id:7})", serde_json::json!({"exit_code":1,"output":"ERROR: test_a (tests.cart.C.test_a)\nRan 1 test in 1.0s\n\nFAILED (errors=1)\n"}));
+        call("tools.exec_command({cmd:'python -m unittest -v ' + args})", serde_json::json!({"session_id":8,"output":""}));
+        call("tools.write_stdin({session_id:8})", serde_json::json!({"exit_code":1,"output":"FAIL: test_a (tests.cart.C.test_a) (n=1)\nFAIL: test_b (tests.cart.C.test_b)\nRan 2 tests in 1.0s\n\nFAILED (failures=3)\n"}));
+        call("await eval(load('run'))('tests.cart')", serde_json::json!({"session_id":9,"output":""}));
+        call("await Promise.all(ids.map(i=>eval(load('poll'))(i)))", serde_json::json!([
+            {"session_id":10,"output":"test_b (tests.cart.C.test_b) ... ok\n"},
+            {"session_id":9,"output":"test_a (tests.cart.C.test_a) ... ok\n"}
+        ]));
+        call(r#"tools.apply_patch("*** Begin Patch\n*** Update File: cart.py\n@@\n-a\n+b\n*** End Patch")"#, serde_json::json!({}));
+        call("await eval(load('poll'))(9,500)", serde_json::json!({"exit_code":0,"output":"Ran 3 tests in 1.0s\n\nOK\n"}));
+        call("await eval(load('run'))('tests.cart.C.test_b')", serde_json::json!({"exit_code":0,"output":"test_b (tests.cart.C.test_b) ... ok\nRan 1 test in 1.0s\n\nOK\n"}));
+        let trace = parse_rows("rollout-hb-test-helper", &rows);
+        let t = &trace.turns[0];
+        let [full, orphan, a, b, first, last] = &t.checks[..] else { panic!("{:?}", t.checks) };
+        assert!(first.step < t.edits[0].step && last.step > t.edits[0].step);
+        assert!(resolves(first, orphan) && resolves(first, a) && resolves(last, b));
+        assert!(!resolves(first, b) && !resolves(last, a));
+        assert!(!resolves(first, full) && !resolves(last, full));
+    }
+
+    #[test]
+    fn codex_unittest_after_a_saved_prefix_stays_scoped() {
+        let mut rows = codex_start();
+        rows.extend([
+            codex_call("custom_tool_call", "exec", "a", "tools.exec_command({cmd:load('env')+load('one')+'; .venv/bin/python -m unittest tests.cart',yield_time_ms:5})".into()),
+            codex_output("custom_tool_call_output", "a", r#"{"session_id":42,"output":""}"#),
+            codex_call("custom_tool_call", "exec", "b", "tools.exec_command({cmd:'ls'}); tools.write_stdin({session_id:42})".into()),
+            codex_output("custom_tool_call_output", "b", r#"[{"exit_code":0,"output":""},{"exit_code":0,"output":"..\nRan 2 tests in 0.1s\n\nOK\n"}]"#),
+            // Reading an old log after a new edit must not create a second pass.
+            codex_call("custom_tool_call", "exec", "c", "tools.exec_command({cmd:load('env')+'cat saved.log'})".into()),
+            codex_output("custom_tool_call_output", "c", r#"{"exit_code":0,"output":"..\nRan 2 tests in 0.1s\n\nOK\n"}"#),
+        ]);
+        let trace = parse_rows("rollout-hb-unittest-prefix", &rows);
+        let [run] = &trace.turns[0].checks[..] else { panic!() };
+        assert!(run.scoped && !run.failed && run.cmd.ends_with("tests.cart"));
+        assert_eq!((run.step, run.tests), (1, Some(2)));
+        assert!(unittest_suffix("{cmd:load('log') + 'python -m unittest'}").is_none());
+        assert!(unittest_suffix("{cmd:load('log') + 'python -m unittest tests.cart' + more}").is_none());
+    }
+
+    #[test]
+    fn codex_unittest_footer_must_agree_with_the_result() {
+        let mut turn = Turn::default();
+        for (exit, text) in [
+            (Some(0), "OK\n"),
+            (None, "Ran 2 tests in 1.0s\n\nOK\n"),
+            (Some(1), "Ran 2 tests in 1.0s\n\nOK\n"),
+            (Some(0), "Ran 0 tests in 0.0s\n\nOK\n"),
+            (Some(0), "FAILED (errors=1)\nRan 1 test in 1.0s\n\nOK\n"),
+        ] {
+            assert!(!unittest_result(&mut turn, 1, "", exit, text));
+        }
+        assert!(unittest_result(&mut turn, 2, "", Some(1), "FAIL: test_a (tests.cart.C.test_a)\nRan 2 tests in 1.0s\n\nFAILED (failures=2)"));
+        assert!(!turn.checks[0].scoped);
+    }
+
+    #[test]
     fn js_escape_before_multibyte_char_does_not_panic() {
         let js = r#"await tools.exec_command({cmd: "printf '\é'"})"#;
         let sub = extract_codex_subcalls(js);
@@ -4192,6 +4508,32 @@ mod tests {
             codex_output("custom_tool_call_output", "c1", "patch rejected by user"),
         ]);
         assert!(parse_rows("rollout-hb-reject", &rows).turns[0].edits.is_empty());
+    }
+
+    #[test]
+    fn a_missing_patch_tool_does_not_invalidate_the_last_test() {
+        let patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.py\n@@\n-x = 1\n+x = 2\n*** End Patch\nEOF\n";
+        let run = |cmd: &str, output: &str| {
+            let mut rows = codex_start();
+            rows.extend([
+                codex_call("function_call", "exec_command", "c1", serde_json::json!({"cmd": cmd}).to_string()),
+                codex_output("function_call_output", "c1", &format!("Process exited with code 0\nOutput:\n{output}")),
+            ]);
+            parse_rows("rollout-hb-shell-patch", &rows).turns.remove(0)
+        };
+        let cmd = format!("cd src && {patch}git diff");
+        for error in ["bash: line 1: apply_patch: command not found", "zsh:1: command not found: apply_patch", "sh: 1: apply_patch: not found", "apply_patch verification failed: Failed to find expected lines"] {
+            assert!(run(&cmd, error).edits.is_empty());
+        }
+        assert_eq!(run(&cmd, "other: command not found").edits.len(), 1);
+        let applied = run(&format!("pytest && {patch}git diff"), "3 passed in 0.2s\nSuccess. Updated the following files:");
+        assert_eq!(applied.edits.len(), 1);
+        assert!(applied.edits[0].step > applied.checks[0].step);
+        let mixed = run(&format!("{patch}pytest; echo done > b.py"), "bash: apply_patch: command not found\n3 passed in 0.2s");
+        assert_eq!(mixed.edits.len(), 1);
+        assert!(mixed.edits[0].path.ends_with("b.py"));
+        assert_eq!(mixed.checks.len(), 1);
+        assert!(mixed.edits[0].step > mixed.checks[0].step);
     }
 
     #[test]

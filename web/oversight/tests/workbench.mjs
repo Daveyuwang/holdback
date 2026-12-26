@@ -10,6 +10,15 @@ import { sleep } from "./chrome.mjs";
 
 export const BINARY = process.env.HOLDBACK ?? resolve(import.meta.dirname, "../../../rust/holdback/target/release/holdback");
 
+// One exit handler for all the demos still running when a test or recording stops early.
+const running = new Map();
+process.once("exit", () => {
+  for (const [child, home] of running) {
+    child.kill("SIGKILL");
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 /** The sessions of the example. */
 const SESSIONS = {
   discount: { id: "/11110000", title: ["Raise the enterprise", "把企业折扣"] },
@@ -39,11 +48,7 @@ export async function workbench({ pace = 30, args = ["demo"], lang = "zh", bin =
   const home = mkdtempSync(join(tmpdir(), "holdback-page-"));
   const env = { PATH: process.env.PATH, HOME: user ?? home, HOLDBACK_STATE_DIR: join(home, "state"), HOLDBACK_CONFIG_DIR: join(home, "config"), HOLDBACK_NO_BROWSER: "1", HOLDBACK_NO_SERVICE_CTL: "1", HOLDBACK_PORT: "9" };
   const child = spawn(bin, [...args, "--no-open", "--port", `${await free()}`, "--pace", `${pace}`], { env, cwd: home, stdio: ["ignore", "ignore", "pipe"] });
-  // A test that ran out of time leaves nothing behind either.
-  process.once("exit", () => {
-    child.kill("SIGKILL");
-    rmSync(home, { recursive: true, force: true });
-  });
+  running.set(child, home);
   const url = await new Promise((done, fail) => {
     const seen = [];
     createInterface({ input: child.stderr }).on("line", (line) => {
@@ -66,6 +71,7 @@ export async function workbench({ pace = 30, args = ["demo"], lang = "zh", bin =
       await gone;
     }
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    running.delete(child);
   };
 
   let made;

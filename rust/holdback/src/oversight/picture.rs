@@ -106,7 +106,7 @@ pub struct Shown {
     pub id: String,
     pub title: String,
     pub off: HashSet<String>,
-    /// `send` when a message reaches the session, else `copy`.
+    /// `send` through the plugin, `queue` through Codex, or `copy`.
     pub reach: &'static str,
     /// When the user last looked.
     pub seen: Option<u64>,
@@ -701,6 +701,27 @@ mod tests {
     }
 
     #[test]
+    fn an_example_run_by_hand_can_go_stale_without_a_test_suite() {
+        let file = "src/shop/price.py";
+        let dir = repo("manual-example", &[(file, "def total(n): return n\n")]);
+        std::fs::write(dir.join(file), "def total(n): return n * 2\n").unwrap();
+        let example = "python - 3 <<'PY'\nfrom shop import price\nprint(price.total(3))\nPY";
+        for (script, stale) in [
+            (format!("+ {example}; e {file}; + python -c 'import shop.price'"), true),
+            (format!("+ {example}; e {file}; + {example}"), false),
+            (format!("+ {example}; e {file}; + pytest"), false),
+            (format!("+ python -c 'import shop.price'; e {file}"), false),
+            (format!("+ python -c 'from other import price\nprice.total(3)'; e {file}"), false),
+            (format!("+ cat <<'PY'\nfrom shop import price\nprice.total(3)\nPY; e {file}"), false),
+        ] {
+            let v = view(&dir, play(&dir, &format!("{script}; s Done.")), START + 90_000, vec![]);
+            let names: Vec<_> = v.items.iter().map(|i| i.name.en.as_str()).collect();
+            assert_eq!(names, if stale { vec!["price.py"] } else { vec![] }, "{script}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn everything_on_the_picture_has_its_place() {
         let dir = folder("places");
         let v = view(&dir, play(&dir, "e web/a.tsx; - cd web && npm test; e web/a.tsx; + cargo test; e src/b.rs; + cargo test; t And now?; x; s All tests pass."), START + 90_000, vec![]);
@@ -832,6 +853,50 @@ mod tests {
             assert_eq!(at_work(&marks, None, end, end + 1, &sent), Doing { own: want, ..Doing::default() }, "step {step}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_run_names_a_surviving_file_or_asks_for_the_suite() {
+        let dir = repo("deleted-target", &[("tools/old.py", "old\n"), ("tools/live.py", "one\n"), ("tests/test_tools.py", "def test_tools(): pass\n")]);
+        let mut w = Scribe::new(&dir.join("work.jsonl"), &dir, START, 0);
+        w.user("Remove the old script");
+        w.run("cargo test", 0, "test result: ok. 1 passed; 0 failed");
+        git(&dir, START, &["rm", "-q", "tools/old.py"]);
+        w.run("git rm tools/old.py", 0, "");
+        w.says("Removed the old script.");
+        let request = || {
+            let trace = crate::oversight::trace::parse_session(&dir.join("work.jsonl")).unwrap();
+            let v = view(&dir, trace, START + 90, vec![]);
+            assert_eq!(v.items.len(), 1);
+            v.items[0].say.clone()
+        };
+        assert_eq!(request(), open::text("run the tests", "跑一遍测试"));
+        w.user("Update the remaining script");
+        std::fs::write(dir.join("tools/live.py"), "two\n").unwrap();
+        w.edit("tools/live.py", "one", "two");
+        w.says("Updated it.");
+        assert_eq!(request(), open::text("run the tests for live.py", "跑一遍 live.py 的测试"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_live_demo_command_only_gets_files_written_while_it_ran() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = repo("demo-ms", &[("before.rs", "old"), ("during.rs", "old"), ("after.rs", "old")]);
+        for (name, ms) in [("before.rs", 200), ("during.rs", 905), ("after.rs", 1160)] {
+            let path = dir.join(name);
+            std::fs::write(&path, "new").unwrap();
+            std::fs::File::open(path).unwrap().set_modified(UNIX_EPOCH + Duration::from_millis(START * 1000 + ms)).unwrap();
+        }
+        let mut w = Scribe::new(&dir.join("demo.jsonl"), &dir, START, 0);
+        w.step = 0;
+        w.set_time_ms(START * 1000 + 800);
+        let id = w.start("python3 fix.py");
+        w.set_time_ms(START * 1000 + 1050);
+        w.finish(&id, 0, "ok");
+        let trace = crate::oversight::trace::parse_session(&w.path).unwrap();
+        assert_eq!(view(&dir, trace, START + 90, vec![]).log.files, ["during.rs"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

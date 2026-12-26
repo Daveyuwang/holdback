@@ -51,7 +51,19 @@ Agents run most checks through `| tail`, into a log file or in the background, w
 
 Only what ran in this project counts. A test in another copy of the code or a script from outside the repository says nothing about your files.
 
-A file counts as changed whether the agent used its edit tool or a command, such as `sed -i`, a Python script or a code generator. Formatters do not count.
+For a background test, the start time counts. A result that arrives after an edit can still belong to an earlier version. When a Codex helper hides the command, holdback can match failed Python `unittest` methods to later passes by name. A passing count alone cannot settle a named failure.
+
+When a script compares a reference build with a saved report, a confirmed match can leave the expected failures in the audit history without asking you to fix them. If the agent then edits the test script itself, the workbench asks for another run.
+
+If `pytest tests` fails, passing one file or excluding some tests leaves the full run open. Even if a single file also failed later, the reminder asks for `pytest tests`. A successful full run clears it.
+
+If the agent ran only `cargo test --doc`, reporting `0 failed` describes that run. Claiming that all tests passed prompts a request to run the full suite.
+
+A file counts as changed whether the agent used its edit tool or a command, such as `sed -i`, a Python script or a code generator. If a single command restores a file and then edits it again, the new version needs a test. Formatters do not count.
+
+If the agent runs a check such as `python bench/check_price.py` and then edits that script, the reminder names the script. Running another benchmark leaves the reminder open.
+
+In a Python project without a test suite, holdback can also recognize a manual check. If the agent tried `price.total(3)` in inline Python and then changed `price.py`, the workbench asks it to try the example again. Importing the module alone leaves that reminder open.
 
 ## Work of subagents
 

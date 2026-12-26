@@ -35,18 +35,18 @@ const Asked = ({ s }: { s: Session }) => (
 
 /** The line that goes back to the session. What stands in it is exactly what is sent. Dark text is ready to go: a request
  * for everything yellow, or what the user wrote. Grey text is the agent's own suggestion, and only Tab takes it. */
-export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; open: Item[]; draft: string | undefined; setDraft: (text: string | undefined) => void; canSend: boolean; send: (text: string) => void }) {
+export function Dock({ s, open, draft, setDraft, queued, canSend, send }: { s: Session; open: Item[]; draft: string | undefined; setDraft: (text: string | undefined) => void; queued: boolean; canSend: boolean; send: (text: string) => void }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const hint = useId();
   const [hushed, hush] = useState(false);
   // The session's own language, not the page's: this text becomes part of the conversation.
   const auto = s.chinese ? s.request.zh : s.request.en;
-  const text = draft ?? auto;
-  const next = going(s) || s.asking ? [] : s.next;
+  const text = draft ?? (queued ? "" : auto);
+  const next = queued || going(s) || s.asking ? [] : s.next;
   const one = !hushed && next.length === 1 ? next[0] : "";
   const ghost = !one ? "" : !text ? capital(one) : text === auto ? (s.chinese ? `，然后${one}` : `, then ${small(one)}`) : "";
   const picks = !text && next.length > 1 ? next : [];
-  const name = canSend ? L(`Send to ${s.who}`, `发给 ${s.who}`) : L("Copy", "复制");
+  const name = !canSend ? L("Copy", "复制") : s.reach === "queue" ? L("Queue in Codex", "加入 Codex 队列") : L(`Send to ${s.who}`, `发给 ${s.who}`);
 
   const write = (t: string) => setDraft(t === auto && t ? undefined : t);
   const put = (t: string) => {
@@ -116,7 +116,7 @@ export function Dock({ s, open, draft, setDraft, canSend, send }: { s: Session; 
             value={text}
             aria-label={L("Next step", "下一步")}
             aria-describedby={ghost ? hint : undefined}
-            placeholder={ghost ? "" : going(s) ? L("Add a word", "插一句") : L("Next step", "下一步")}
+            placeholder={queued ? L("Queued in Codex", "已加入 Codex 队列") : ghost ? "" : going(s) ? L("Add a word", "插一句") : L("Next step", "下一步")}
             onChange={(e) => write(e.target.value)}
             onKeyDown={keys}
           />

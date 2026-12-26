@@ -58,7 +58,7 @@ struct Seen {
 /// A session at one moment.
 pub(super) struct Now {
     pub view: Arc<View>,
-    /// A message reaches its agent.
+    /// The client can accept a message.
     reach: bool,
     /// The last message woke the agent, and nothing in the record followed.
     lost: bool,
@@ -135,6 +135,14 @@ pub struct Desk {
     pub guard: Guard,
     /// The sessions are made up, so nothing may go to a real client.
     example: bool,
+}
+
+/// Only a message in the plugin's mailbox can be withdrawn. Codex owns its queue.
+#[derive(Debug, PartialEq)]
+pub enum Delivery {
+    Waiting(String),
+    Queued,
+    Unconfirmed,
 }
 
 /// Why something was not sent. The page has the words for each.
@@ -341,12 +349,14 @@ impl Desk {
     fn judge(&self, (s, repo, trace): &Read, cfg: &OversightConfig, beside: &[&Read], commits: &[Commit], kept: &Value, look: &Look) -> Now {
         let id = s.path.to_string_lossy();
         let mail = Mailbox::of(&self.state, &id);
-        let (Post { ear, hooked, sent, waiting }, now) = (mail.look(), now_ms() / 1000);
+        // Older versions wrote a wake here when Codex merely accepted a message into its queue.
+        let Post { ear, hooked, sent, waiting } = if s.harness == "claude" { mail.look() } else { Post::default() };
+        let now = now_ms() / 1000;
         let touched = s.modified_unix.max(trace.marks.ended.unwrap_or(0));
         let doing = at_work(&trace.marks, live(s.harness, &s.path, &look.live), touched, now, &sent);
         let reach = match s.harness {
             "claude" => ear || (hooked && (doing.running() || doing.asks.is_some() || now.saturating_sub(touched) < SETTLES)),
-            "codex" => self.codex().is_some(),
+            "codex" => !trace.marks.spawned && codex_thread(&s.path).is_some() && self.codex().is_some(),
             _ => false,
         };
         // It was taken, and nothing in the record followed.
@@ -381,7 +391,7 @@ impl Desk {
         Shown {
             title: if s.title.is_empty() { s.label.clone() } else { s.title.clone() },
             off: mine["off"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-            reach: if reach { "send" } else { "copy" },
+            reach: if !reach { "copy" } else if s.harness == "codex" { "queue" } else { "send" },
             seen: mine["seen"].as_u64(),
             tip: mail.tip(view.trace.marks.ended.unwrap_or(0)),
             id,
@@ -390,7 +400,12 @@ impl Desk {
 
     /// The `codex` command, when it can take a message for a session.
     fn codex(&self) -> Option<&PathBuf> {
-        let find = || crate::setup::find_codex_bin().filter(|bin| std::process::Command::new(bin).args(["queue", "--help"]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--thread")));
+        let find = || crate::setup::find_codex_bin().filter(|bin| {
+            std::process::Command::new(bin).args(["queue", "--help"]).output().is_ok_and(|o| {
+                let help = String::from_utf8_lossy(&o.stdout);
+                o.status.success() && help.contains("--thread") && help.contains("--message")
+            })
+        });
         self.codex.get_or_init(find).as_ref()
     }
 
@@ -557,8 +572,8 @@ impl Desk {
         Ok(view.lines(rel, true))
     }
 
-    /// Hands the user's words to the session. The name it returns tells this message from others.
-    pub fn send(&self, id: &str, text: &str, items: &[String]) -> Result<std::result::Result<String, Unsent>> {
+    /// Hands the user's words to the client. Only its transcript shows when Codex starts work.
+    pub fn send(&self, id: &str, text: &str, items: &[String]) -> Result<std::result::Result<Delivery, Unsent>> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > LONGEST {
             return Ok(Err(Unsent::Empty));
@@ -566,27 +581,26 @@ impl Desk {
         if !crate::precision::high_confidence_secrets(text).is_empty() {
             return Ok(Err(Unsent::Secret));
         }
-        let (s, Now { view, reach, .. }, _) = self.one(id, None)?;
-        let mail = Mailbox::of(&self.state, id);
+        let (s, Now { reach, .. }, _) = self.one(id, None)?;
         if !reach {
             return Ok(Err(Unsent::Away));
         }
         if s.harness == "codex" {
             let thread = codex_thread(&s.path).context("the session has no thread id")?;
-            let took = run_quietly(std::process::Command::new(self.codex().context("no codex command")?).args(["queue", "--thread", &thread, "--message", text]), Duration::from_secs(20));
-            return Ok(if took { Ok(mail.took(text, items, !view.running)?) } else { Err(Unsent::Away) });
+            let mut cmd = std::process::Command::new(self.codex().context("no codex command")?);
+            return Ok(queue(cmd.args(["queue", "--thread", &thread, "--message", text]), Duration::from_secs(20)));
         }
-        Ok(Ok(mail.say(text, items)?))
+        Ok(Ok(Delivery::Waiting(Mailbox::of(&self.state, id).say(text, items)?)))
     }
 
     /// Asks a working agent to stop after its current step.
-    pub fn stop(&self, id: &str) -> Result<std::result::Result<String, Unsent>> {
+    pub fn stop(&self, id: &str) -> Result<std::result::Result<Delivery, Unsent>> {
         let (s, Now { view, .. }, _) = self.one(id, None)?;
         let mail = Mailbox::of(&self.state, id);
         if s.harness != "claude" || !view.doing.own || !mail.hooked() {
             return Ok(Err(Unsent::Away));
         }
-        Ok(Ok(mail.stop()?))
+        Ok(Ok(Delivery::Waiting(mail.stop()?)))
     }
 
     /// Takes a message back that nobody took. False when the session has it.
@@ -771,24 +785,25 @@ fn tracks(kept: &Value, root: &Path) -> Vec<Track> {
 fn codex_thread(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let id = stem.get(stem.len().checked_sub(36)?..)?;
-    (id.bytes().filter(|b| *b == b'-').count() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then(|| id.to_string())
+    id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }).then(|| id.to_string())
 }
 
-/// Runs a command and says whether it ended well within `limit`.
-fn run_quietly(cmd: &mut std::process::Command, limit: Duration) -> bool {
+/// Codex can persist a message before it exits. A timeout leaves the result unknown.
+fn queue(cmd: &mut std::process::Command, limit: Duration) -> std::result::Result<Delivery, Unsent> {
     use std::process::Stdio;
-    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return Err(Unsent::Away) };
     let t = std::time::Instant::now();
     while t.elapsed() < limit {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) if status.success() => return Ok(Delivery::Queued),
+            Ok(Some(status)) if status.code().is_some() => return Err(Unsent::Away),
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
-            Err(_) => return false,
+            _ => break,
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    false
+    Ok(Delivery::Unconfirmed)
 }
 
 #[cfg(test)]
@@ -989,7 +1004,7 @@ pub(crate) mod tests {
         let key = format!("Use {}{}", "sk-ant-api03-", "a1B2c3D4e5F6g7H8i9J0".repeat(4));
         assert_eq!(desk.send(&id, &key, &[]).unwrap(), Err(Unsent::Secret));
         assert!(mail.sent().is_empty(), "a key is not even stored");
-        let m = desk.send(&id, "Rerun cargo test, revert \"ci.yml\"\n\u{91cd}\u{8dd1}", &["check:x".into()]).unwrap().unwrap();
+        let Delivery::Waiting(m) = desk.send(&id, "Rerun cargo test, revert \"ci.yml\"\n\u{91cd}\u{8dd1}", &["check:x".into()]).unwrap().unwrap() else { panic!("no plugin message") };
         assert_eq!(desk.session(&id, None, None).unwrap()["waiting"], json!([m]));
         assert_eq!(mail.hear(&waits, Duration::from_millis(5), &mut || false).as_deref(), Some("Rerun cargo test, revert \"ci.yml\"\n\u{91cd}\u{8dd1}"));
         let j = desk.session(&id, None, None).unwrap();
@@ -1005,8 +1020,9 @@ pub(crate) mod tests {
         let c = Computer::new("desk-lost");
         let id = c.session("one", 9000, OPEN);
         let mail = c.mail(&id);
-        mail.took("Go on", &[], true).unwrap();
-        let file = std::fs::read_dir(c.dir.join("state/next/one")).unwrap().flatten().next().unwrap().path();
+        let msg = mail.say("Go on", &[]).unwrap();
+        assert!(mail.hear(&mail.sit(), Duration::from_millis(5), &mut || false).is_some());
+        let file = c.dir.join(format!("state/next/one/{msg}.woke"));
         let write = |taken: u64| std::fs::write(&file, json!({"text": "Go on", "items": [], "taken": taken}).to_string()).unwrap();
         write(c.now - 5);
         assert_eq!(c.desk().session(&id, None, None).unwrap()["lost"], json!(null), "it may still come");
@@ -1052,14 +1068,32 @@ pub(crate) mod tests {
             desk.codex.set(Some(bin)).unwrap();
             desk
         };
-        assert!(fake(0).send(&session, "Go on; $(rm -rf x)", &[]).unwrap().is_ok());
+        let desk = fake(0);
+        assert_eq!(desk.session(&session, None, None).unwrap()["reach"], "queue");
+        assert_eq!(desk.send(&session, "Go on; $(rm -rf x)", &[]).unwrap(), Ok(Delivery::Queued));
         assert_eq!(std::fs::read_to_string(c.dir.join("got")).unwrap(), format!("queue\n--thread\n{id}\n--message\nGo on; $(rm -rf x)\n"));
         assert_eq!(fake(1).send(&session, "Again", &[]).unwrap(), Err(Unsent::Away));
-        assert_eq!(c.mail(&session).sent().len(), 1, "what Codex refused is not drawn as sent");
+        assert!(c.mail(&session).sent().is_empty(), "only Codex stores the message");
+        let j = desk.session(&session, None, None).unwrap();
+        assert_eq!(j["running"], false, "queueing does not wake a closed session");
+        assert_eq!(j["waiting"], json!([]));
+        assert_eq!(j["lost"], json!(null));
+        assert_eq!(queue(&mut std::process::Command::new(c.dir.join("codex")), Duration::ZERO), Ok(Delivery::Unconfirmed));
         let none = c.desk();
         none.codex.set(None).unwrap();
         assert_eq!(none.session(&session, None, None).unwrap()["reach"], "copy");
         assert_eq!(codex_thread(Path::new("rollout-1.jsonl")), None);
+
+        std::fs::remove_file(c.dir.join("got")).unwrap();
+        for mut meta in [json!({"thread_source": "subagent"}), json!({"source": {"subagent": {"thread_spawn": {"depth": 1}}}})] {
+            meta["cwd"] = json!(c.repo);
+            meta["id"] = json!(id);
+            std::fs::write(&path, line("session_meta", meta)).unwrap();
+            let child = fake(0);
+            assert_eq!(child.session(&session, None, None).unwrap()["reach"], "copy");
+            assert_eq!(child.send(&session, "Go on", &[]).unwrap(), Err(Unsent::Away));
+            assert!(!c.dir.join("got").exists(), "never queue for a subagent or redirect to its parent");
+        }
     }
 
     #[test]

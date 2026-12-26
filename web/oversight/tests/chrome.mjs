@@ -17,7 +17,6 @@ function find() {
 }
 
 export async function browser() {
-  process.setMaxListeners(0);
   const profile = mkdtempSync(join(tmpdir(), "holdback-chrome-"));
   const flags = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--hide-scrollbars"];
   // Chrome's sandbox needs rights that the containers of a CI service often lack. The page is our own.

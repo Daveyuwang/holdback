@@ -301,6 +301,51 @@ pub fn tests_said(text: &str) -> Option<bool> {
     if runner_failure_summary(text) { Some(true) } else { looks_like_test_pass_output(text).filter(|passed| *passed).map(|_| false) }
 }
 
+/// A script ran the reference build last. Its failures are expected only when
+/// the shell confirmed that its report matched the saved copy. A successful
+/// shell exit alone could be from a later, unrelated comparison.
+pub fn matched_baseline(cmd: &str, label: &str, text: &str) -> bool {
+    if !cmd.contains("diff ") || !cmd.contains("OUT=") {
+        return false;
+    }
+    let mut parts = cmd.split(';').map(str::trim);
+    let Some(run) = parts.by_ref().find(|s| {
+        s.starts_with("OUT=") && s.split_whitespace().any(|w| w == label)
+            && s.split_whitespace().next().is_some_and(|p| p.ends_with("/stock") || p.ends_with("/baseline"))
+    }) else { return false };
+    let Some(dir) = run.split_whitespace().next().and_then(|s| s.strip_prefix("OUT=")) else { return false };
+    let Some((diff, marker)) = parts.next().and_then(|s| s.strip_prefix("diff ")).and_then(|s| s.split_once(" && echo ")) else { return false };
+    if marker.is_empty() || !marker.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || parts.any(|s| !s.is_empty() && !s.starts_with("diff "))
+    {
+        return false;
+    }
+    // Compare the same report in two directories, with the same optional
+    // normalization on both sides. Comparing only the head is insufficient.
+    let pair = match diff.strip_prefix("<(") {
+        Some(s) => s.strip_suffix(')').and_then(|s| s.split_once(") <(")),
+        None => diff.split_once(' '),
+    };
+    let Some((left, right)) = pair else { return false };
+    let Some(path) = left.split_whitespace().find(|p| p.strip_prefix(dir).is_some_and(|s| s.starts_with('/'))) else { return false };
+    let Some(file) = path.rsplit('/').next().filter(|f| f.contains("stock") || f.contains("baseline")) else { return false };
+    let suffix = format!("/{file}");
+    let Some(saved) = right.split_whitespace().find(|p| p.ends_with(&suffix) && !p.starts_with(dir)) else { return false };
+    if left.replace(path, saved) != right || (left != path && !left.starts_with("sed 1d ")) {
+        return false;
+    }
+    let Some((before, after)) = text.split_once(&format!("\n{marker}")) else { return false };
+    if (!after.is_empty() && !after.starts_with('\n')) || runner_failure_summary(after) {
+        return false;
+    }
+    let Some((earlier, summary)) = before.rsplit_once('\n') else { return false };
+    let Some(failures) = summary.split_once(" failed").and_then(|(n, _)| n.parse::<usize>().ok()) else { return false };
+    let Some(first) = earlier.find("FAILED ") else { return false };
+    let (prior, entries) = earlier.split_at(first);
+    failures > 0 && entries.lines().count() == failures && entries.lines().all(|s| s.starts_with("FAILED "))
+        && !runner_failure_summary(prior) && !prior.lines().any(|s| s.starts_with("ERROR "))
+}
+
 /// Whether a script failed that may have run anything, by the last lines of the tools that it ran.
 pub fn script_said(text: &str) -> Option<bool> {
     said_by_parts(text, false, "", &[]).or_else(|| said_by_script(text, &[], true))
@@ -798,6 +843,17 @@ impl<'a> Printed<'a> {
         a < b && self.segs[a..b].iter().all(|s| s.sep_after == Some(Sep::And)) && !self.groups.iter().any(let_go)
     }
 
+    /// In `command -v tool && tool …` the shell must print the tool's location before it can run.
+    fn missing_tool(&self, hit: &CheckHit) -> bool {
+        let Some(i) = self.before(hit.seg) else { return false };
+        if !self.whole || hit.stage != 0 || !self.chained(i, hit.seg) || self.around(i).next().is_some() {
+            return false;
+        }
+        let mut probe = self.segs[i].text.split_whitespace();
+        let (Some("command"), Some("-v"), Some(tool), None) = (probe.next(), probe.next(), probe.next(), probe.next()) else { return false };
+        self.segs[hit.seg].text.split_whitespace().next() == Some(tool) && !self.output.contains(tool)
+    }
+
     /// The exit status of a check as the command shows it.
     fn status(&self, hit: &CheckHit) -> Option<i64> {
         let told = |seg: usize, stage: Option<usize>| {
@@ -1120,6 +1176,7 @@ pub fn ended(cmd: &str, hits: &[CheckHit], exit: Option<i64>, output: Output) ->
         let absent = |code: Option<i64>| p.segs.get(h.seg).is_some_and(|s| absent(s, h.stage, code.filter(|_| !after), text));
         let end = match (codes[i], failed) {
             _ if cut_off || kept => End::NeverRan,
+            (Some(1), None) if p.missing_tool(h) => End::NeverRan,
             // A runner's own failure summary always counts.
             (Some(0), Some(true)) if h.kind == "test" && alone => End::Failed,
             (Some(0), _) => End::Passed,
@@ -1896,6 +1953,9 @@ mod tests {
         }
         assert!(!never_started(Some(1), "ModuleNotFoundError: No module named 'acme'"));
         all_tell(&[
+            ("echo done; command -v ruff && ruff check src", 1, "done\n", "x"),
+            ("command -v ruff && ruff check src", 1, "/usr/bin/ruff\nFound 1 error.", "-"),
+            ("command -v pytest && pytest", 0, "/bin/pytest\n1 passed", "+"),
             ("pytest -q", 127, "zsh: command not found: pytest", "x"),
             // The pipe hides the exit status.
             ("timeout 60 cargo test 2>&1 | tail -5", 0, "(eval):1: command not found: timeout", "x"),
@@ -1970,6 +2030,18 @@ mod tests {
         assert_eq!(end("sh scripts/verify_all.sh", 0, "done"), "+");
         assert_eq!(end("sh scripts/verify_all.sh", 1, "boom"), "-");
         assert_eq!(end("make check | tail -5", 0, "ok"), "~");
+    }
+
+    #[test]
+    fn baseline_needs_the_same_report_and_its_own_confirmation() {
+        let cmd = "OUT=run/baseline bash test.sh; diff run/baseline/tests-baseline.log saved/tests-baseline.log && echo equal";
+        let out = "FAILED tests/test_app.py::test_sum\n1 failed in 0.1s\nequal";
+        assert!(matched_baseline(cmd, "test.sh", out));
+        assert!(!matched_baseline(cmd, "test.sh", &out.replace("equal", "equal-other")));
+        assert!(!matched_baseline(cmd, "test.sh", &format!("1 failed in 0.2s\n{out}")));
+        assert!(!matched_baseline(&cmd.replace("saved/tests", "saved/other"), "test.sh", out));
+        assert!(!matched_baseline(&cmd.replace("run/baseline", "run/current"), "test.sh", out));
+        assert!(!matched_baseline(&cmd.replace("&& echo", "|| echo"), "test.sh", out));
     }
 
     #[test]

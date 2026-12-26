@@ -202,7 +202,7 @@ impl Agent {
     /// The record, with its clock set right.
     fn w(&mut self) -> &mut Scribe {
         if self.now {
-            self.w.now = now_ms() / 1000;
+            self.w.set_time_ms(now_ms());
         }
         &mut self.w
     }

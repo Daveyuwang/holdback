@@ -37,6 +37,7 @@ pub fn now_ms() -> u64 {
 pub struct Mailbox(PathBuf);
 
 /// A mailbox at one moment.
+#[derive(Default)]
 pub struct Post {
     /// The agent sits idle with its ear to it.
     pub ear: bool,
@@ -148,11 +149,6 @@ impl Mailbox {
     /// The messages and requests to stop that nobody has taken yet.
     pub fn waiting(&self) -> Vec<String> {
         self.names(&[SAY, STOP]).iter().map(|(at, _)| at.to_string()).collect()
-    }
-
-    /// Records a message that reached the session another way.
-    pub fn took(&self, text: &str, items: &[String], woke: bool) -> Result<String> {
-        self.put(if woke { WOKE } else { TOLD }, text, items)
     }
 
     /// The ear is read first. A hook takes a message before it leaves its place, so where nobody listens any more, the

@@ -1,6 +1,6 @@
 //! The workbench: a page on this computer that shows what each agent session left open, and takes the user's answer
 //! back to the session. `/api/*` needs this start's token.
-use crate::oversight::desk::{Desk, Eye, Unsent};
+use crate::oversight::desk::{Delivery, Desk, Eye, Unsent};
 use crate::oversight::example::{self, Example};
 use crate::oversight::trace;
 use anyhow::{Context, Result, bail};
@@ -180,9 +180,11 @@ async fn value(State(st): State<Arc<Bench>>, Query(q): Asked) -> Response {
 }
 
 /// What became of a message: its name, or why it was not sent.
-fn sent(result: std::result::Result<String, Unsent>) -> Value {
+fn sent(result: std::result::Result<Delivery, Unsent>) -> Value {
     match result {
-        Ok(id) => json!({"id": id}),
+        Ok(Delivery::Waiting(id)) => json!({"id": id}),
+        Ok(Delivery::Queued) => json!({"queued": true}),
+        Ok(Delivery::Unconfirmed) => json!({"unconfirmed": true}),
         Err(why) => json!({"unsent": match why { Unsent::Secret => "secret", Unsent::Away => "away", Unsent::Empty => "empty" }}),
     }
 }
