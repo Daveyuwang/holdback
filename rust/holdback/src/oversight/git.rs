@@ -47,6 +47,7 @@ enum Answer {
     Commits(Arc<Vec<Commit>>),
     Commit(String),
     Changes(Arc<BTreeMap<String, Vec<Row>>>),
+    Package(Option<String>),
     Names(Arc<HashSet<String>>),
     Yes(bool),
 }
@@ -287,6 +288,39 @@ impl RepoContext {
         };
         // The same folder may have another name, such as /var for /private/var or a linked home.
         inside(&clean).or_else(|| inside(&Path::new(&clean).canonicalize().ok()?.to_string_lossy()))
+    }
+
+    /// npm accepts either a path or the name declared in a workspace's package.json.
+    pub fn workspace(&self, dir: &str, selector: &str) -> Option<String> {
+        if selector.is_empty() || selector.contains('$') {
+            return None;
+        }
+        let base = self.root.join(dir);
+        let path = self.dir_of(base.join(selector).to_str()?)?;
+        if selector.starts_with(['.', '/']) || self.root.join(&path).join("package.json").is_file() {
+            return Some(path);
+        }
+        let name = |file: &str| {
+            let manifest = self.root.join(file);
+            let meta = manifest.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() > 1_048_576 {
+                return None;
+            }
+            let key = ("package", file, meta.modified().ok()?, meta.len());
+            match self.once(key, || {
+                let value: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+                Some(Answer::Package(value["name"].as_str().map(str::to_string)))
+            })? {
+                Answer::Package(name) => name,
+                _ => None,
+            }
+        };
+        let tracked = self.tracked();
+        let mut matches = tracked.iter().filter(|f| f.ends_with("/package.json") && Path::new(f).starts_with(dir))
+            .filter(|f| name(f).as_deref() == Some(selector))
+            .filter_map(|f| f.strip_suffix("/package.json"));
+        let found = matches.next().unwrap_or(&path);
+        matches.next().is_none().then(|| found.to_string())
     }
 
     /// Which of `files` git ignores. They never reach a commit.

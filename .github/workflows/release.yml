@@ -93,6 +93,15 @@ jobs:
           holdback spans "$RUNNER_TEMP/sample.json" | tee /dev/stderr | grep -q private_email
       - name: Verify a reversible install in an isolated home
         run: python3 bench/check_install.py "$PWD/holdback-${{ matrix.target }}.tar.gz"
+      - name: Upgrade from the preceding release and verify the proxy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(awk '/^## [0-9]+\.[0-9]+\.[0-9]+$/ && ++n == 2 { print "v"$2; exit }' CHANGELOG.md)
+          test -n "$previous"
+          name=holdback-${{ matrix.target }}.tar.gz
+          gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern "$name*" --dir "$RUNNER_TEMP/previous"
+          python3 bench/check_install.py "$PWD/$name" --upgrade-from "$RUNNER_TEMP/previous/$name"
       - name: Check inference with FMA and no AVX2
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |

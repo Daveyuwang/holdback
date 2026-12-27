@@ -19,7 +19,7 @@ holdback init --harness claude
 
 | 命令 | 作用 |
 | --- | --- |
-| `/holdback:next` | 把没做完的事交给 agent |
+| `/holdback:next` | 把待办任务交给 agent。需要你确认的问题留在工作台和终端 |
 | `/holdback:board` | 打开当前会话的看板 |
 | `/holdback:status` | 显示 holdback 在这台电脑上留下了什么 |
 

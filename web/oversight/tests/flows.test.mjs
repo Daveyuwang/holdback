@@ -160,6 +160,19 @@ describe("flows", { concurrency: 6, timeout: 60_000 }, () => {
     equal(await p.has("h1 .mark"), false);
   });
 
+  flow("empty and unreadable reruns keep the reminder until tests pass", async (p, bench) => {
+    await bench.ran("discount", "cd web && npm test", 1, "      Tests  1 failed | 3 passed (4)", "One test fails.");
+    await p.until("document.querySelector('.hole')?.innerText.includes('修好它')", "the failure");
+    await bench.ran("discount", "cd web && npm test", 0, "      Tests  0 passed (0)", "Done.");
+    await p.until("document.querySelector('.has-hole .dot.last.ask')?.dataset.tip.includes('0 个测试')", "the empty run");
+    match(await p.box(), /^重跑 npm test/);
+    await bench.ran("discount", "cd web && npm test 2>&1 | wc -l", 0, "17", "Done.");
+    await p.until("document.querySelector('.has-hole .sr')?.textContent.includes('看不到上次运行的结果')", "the missing result");
+    match(await p.box(), /^重跑 npm test/);
+    await bench.ran("discount", "cd web && npm test", 0, "      Tests  4 passed (4)", "It passes now.");
+    await p.until("!document.querySelector('.hole')", "tests passed");
+  });
+
   flow(
     "what could not be delivered is kept, copied, and never shown as sent",
     async (p) => {

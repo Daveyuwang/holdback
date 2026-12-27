@@ -21,7 +21,7 @@ Time runs from left to right. Every check and every changed file has a row.
 | You see | It means |
 | --- | --- |
 | A green or red dot | The check passed or failed |
-| A hollow dot | The check ran, and nothing shows how it ended |
+| A hollow dot | The check ran, but its result is unclear or it found zero tests |
 | A solid line after it | The result still holds |
 | A dashed line | The code changed, so the result is old |
 | A short upright line | The agent changed this file |
@@ -33,9 +33,9 @@ Time runs from left to right. Every check and every changed file has a row.
 
 | The page says | What holdback found |
 | --- | --- |
-| Rerun, Run all | A check failed and never ran again, the code changed after its last run, or the agent said that all tests pass after running some of them |
+| Rerun, Run all | A check still needs a confirmed pass on the latest code, or the agent claimed all tests passed after running only some of them |
 | Fix it, Ask why | A check fails on the current code. After three failures in a row, the request asks for the reason |
-| Run them | The code changed and no test ran |
+| Run them | No test ran for this change |
 | Runs tests? | holdback does not know this command. Your answer goes into `.holdback.toml` |
 | Verify | The agent ticked off a step of its plan, and no test has passed since |
 | Line 10 untested | According to the coverage report, no test reached this changed line |
@@ -47,9 +47,11 @@ While an agent works, the page judges the steps of the plan that are done and wh
 
 ## What counts as a result or a change
 
-Agents run most checks through `| tail`, into a log file or in the background, where the exit status says little. holdback then reads the lines that the tool itself ends with. It knows the usual tools for Rust, Python, JavaScript, Go, Java and Swift. A test run that printed nothing does not count as passed. When nothing shows how a check ended, its dot stays hollow and the page makes no claim.
+In `npm test | tail`, the shell can report the exit status of `tail`. holdback looks for the test runner's own exit status or a result in its output. It can also use a log that the agent reads later. It recognizes common tools for Rust, Python, JavaScript, Go, Java and Swift. When the record gives no result, the dot stays hollow.
 
-Only what ran in this project counts. A test in another copy of the code or a script from outside the repository says nothing about your files.
+A run that reports zero tests or hides the result leaves a failure or an untested edit open. A confirmed pass still counts if the code has stayed the same. For tools such as Cargo that print several summaries, holdback adds the counts across test binaries.
+
+Only what ran in this project counts. If you edit `api/logic.js`, a pass from `cd web && npm test` or `npm test -w web` leaves the change in `api` untested. Run the tests in `api` or run the full suite from the repository root. A test in another copy of the code or a script from outside the repository says nothing about your files.
 
 For a background test, the start time counts. A result that arrives after an edit can still belong to an earlier version. When a Codex helper hides the command, holdback can match failed Python `unittest` methods to later passes by name. A passing count alone cannot settle a named failure.
 
@@ -81,6 +83,8 @@ The check mark beside a yellow block closes it when it is fine as it is. If the 
 
 ## Use it in a terminal
 
-`holdback next` prints what the newest session left open, as a request for its agent. `--json` lists every item, and `--session` picks another session.
+`holdback next` prints the request for the agent and any questions for you. It picks the newest session in this project, even if you have worked in other projects since. Use `--session` to pick another session.
+
+In `holdback next --json`, check `open` for everything left to do. If the only item asks whether `make check` runs tests, `request` is empty because only you can answer.
 
 In a script, `holdback audit --fail-on-issues` exits with 1 while something is open. [All commands](commands.md)

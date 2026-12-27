@@ -318,7 +318,7 @@ impl View {
                         Outcome::Fail => "fail",
                         Outcome::Unknown | Outcome::Ask => "ask",
                     };
-                    json!([scale.mid(at), outcome, r.check.scoped, r.check.label, r.check.tests])
+                    json!([scale.mid(at), outcome, r.check.scoped(), r.check.label, r.check.tests])
                 })
                 .collect();
             if runs.is_empty() {
@@ -524,14 +524,20 @@ impl View {
             format!("✅ `{label}`{count}")
         });
         let was_bad = |i: &Item| i.lane.is_some_and(|l| !self.standing[l].bad.is_empty());
+        let explain = |i: &Item| format!("⚠️ `{}` {}{}", i.name.en, if zh { &i.why.zh } else { &i.why.en }, ok(i));
         let failed: Vec<String> = self
             .items
             .iter()
             .filter(|i| was_bad(i))
-            .map(|i| format!("⚠️ `{}` {}{}", i.name.en, if i.kind == "hole" { say("not rerun", "没重跑") } else { say("still fails", "仍然失败") }, ok(i)))
+            .map(|i| {
+                if i.lane.is_some_and(|l| self.standing[l].state == State::Unknown) {
+                    return explain(i);
+                }
+                format!("⚠️ `{}` {}{}", i.name.en, if i.kind == "hole" { say("not rerun", "没重跑") } else { say("still fails", "仍然失败") }, ok(i))
+            })
             .collect();
         let lines = list(&["line", "dropped"], &|i| format!("⚠️ `{}` {}{}", i.name.en, if i.kind == "line" { say("untested", "没测到") } else { say("drops an error", "吞掉了错误") }, ok(i)));
-        let weak = list(&["weaker", "fewer"], &|i| format!("⚠️ `{}` {}{}", i.name.en, if zh { &i.why.zh } else { &i.why.en }, ok(i)));
+        let pending = self.items.iter().filter(|i| matches!(i.kind, "weaker" | "fewer" | "hole" | "none" | "ask") && !was_bad(i)).map(explain);
         let ci = self.ci.iter().map(|(rel, told)| {
             let short = open::split_path(rel).1;
             match self.items.iter().find(|i| i.kind == "unsaid" && i.file.as_ref() == Some(rel)) {
@@ -542,7 +548,7 @@ impl View {
         });
         let none = if self.measured { "✅".to_string() } else { say("no coverage report", "没有覆盖率报告") };
         let mut rows = vec![
-            (say("Tests", "测试"), join(good.collect::<Vec<_>>().into_iter().chain(weak).collect(), format!("⚠️ {}", say("none on the final code", "最终代码没有跑过")))),
+            (say("Tests", "测试"), join(good.chain(pending).collect(), format!("⚠️ {}", say("none on the final code", "最终代码没有跑过")))),
             (say("Failed", "失败"), join(failed, "✅".into())),
             (say("New code", "新代码"), join(lines, none)),
             ("CI".to_string(), join(ci.collect(), "✅".into())),
@@ -698,6 +704,49 @@ mod tests {
         git(&dir, START - 5000, &["add", "-A"]);
         git(&dir, START - 5000, &["commit", "-qm", "Start"]);
         dir
+    }
+
+    #[test]
+    fn workspace_names_and_paths_select_only_the_requested_packages() {
+        let dir = repo("workspaces", &[
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/core/package.json", r#"{"name":"@demo/api"}"#),
+            ("packages/core/a.js", "export const a = 1;"),
+            ("packages/client/package.json", r#"{"name":"web"}"#),
+            ("packages/admin/package.json", r#"{"name":"admin"}"#),
+        ]);
+        std::fs::write(dir.join("packages/core/a.js"), "export const a = 2;").unwrap();
+        let repo = RepoContext::discover(&dir);
+        for (cmd, covers) in [
+            ("npm test -w @demo/api", true),
+            ("npm test -w web", false),
+            ("npm --workspace=packages/core test", true),
+            ("npm test --workspace web --workspace @demo/api", true),
+            ("npm test -w admin -w web", false),
+            ("npm test --workspaces", true),
+            ("npm test -- -w 2", true),
+            ("npm test --prefix packages/client", false),
+            ("pnpm --filter @demo/api test", true),
+            ("yarn workspace web test", false),
+        ] {
+            let trace = play(&dir, &format!("e packages/core/a.js; + {cmd}; s Done."));
+            let log = Log::new(&trace, &repo, false, &[]);
+            assert_eq!(log.proven(0, 0, log.events.len()), covers, "{cmd}");
+        }
+        for (fail, pass, settled) in [
+            ("cd packages/core && npm test", "npm test -w @demo/api", true),
+            ("npm test -w @demo/api", "npm --workspace=packages/core test", true),
+            ("npm test -w @demo/api", "npm test -w web -w @demo/api", true),
+            ("npm test -w @demo/api", "npm test -w web -w admin", false),
+            ("npm test -w @demo/api -w web", "npm test -w @demo/api", false),
+            ("npm test -w @demo/api", "npm test -w @demo/api -- one.test.js", false),
+            ("npm test", "npm test -w @demo/api", false),
+        ] {
+            let trace = play(&dir, &format!("e packages/core/a.js; - {fail}; e packages/core/a.js; + {pass}; s Done."));
+            let v = view(&dir, trace, START + 90_000, vec![]);
+            assert_eq!(v.items.is_empty(), settled, "{fail} then {pass}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -981,6 +1030,11 @@ mod tests {
         assert_eq!(v.pr(&none, false), "**holdback**\n\n| | |\n| --- | --- |\n| Tests | \u{2705} `cargo test` |\n| Failed | \u{26a0}\u{fe0f} `npm test` not rerun |\n| New code | no coverage report |\n| CI | \u{2705} |");
         let off = HashSet::from([v.items[0].id.clone()]);
         assert!(v.pr(&off, false).contains("`npm test` not rerun, accepted"));
+        let rerun = view(&dir, play(&dir, "e src/a.rs; - cargo test; ~ cargo test; s Done."), START + 90_000, vec![]);
+        assert!(rerun.pr(&none, false).contains("The record does not show how the last run ended"));
+        assert!(rerun.pr(&none, true).contains("看不到上次运行的结果"));
+        let sibling = view(&dir, play(&dir, "e api/a.js; + cd web && npm test; s Done."), START + 90_000, vec![]);
+        assert!(sibling.pr(&none, false).contains("the tests for a.js"));
         assert!(v.pr(&off, true).contains("`npm test` \u{6ca1}\u{91cd}\u{8dd1}\u{ff0c}\u{5df2}\u{786e}\u{8ba4}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1127,7 +1181,7 @@ mod tests {
                 for i in v.items.iter().filter_map(|i| i.lane) {
                     let runs = &v.log.lanes[i].runs;
                     for r in &runs[runs.len().saturating_sub(7)..] {
-                        eprintln!("      step {:4} {:?} scoped {} {}", r.check.step, r.outcome, r.check.scoped, r.check.label);
+                        eprintln!("      step {:4} {:?} scoped {} {}", r.check.step, r.outcome, r.check.scoped(), r.check.label);
                     }
                 }
             }

@@ -133,6 +133,14 @@ impl Client {
         c.args(args);
         self.start(c, "").wait_with_output().unwrap()
     }
+
+    /// Claude Code substitutes the id in the command and sets it in the Bash subprocess.
+    fn slash_next(&self) -> Output {
+        let source = std::fs::read_to_string(plugin().join("commands/next.md")).unwrap();
+        let shell = source.lines().find_map(|l| l.strip_prefix("!`")?.strip_suffix('`')).unwrap();
+        let id = self.transcript.file_stem().unwrap().to_str().unwrap();
+        self.command("/bin/sh").env("CLAUDE_CODE_SESSION_ID", id).arg("-c").arg(shell.replace("${CLAUDE_SESSION_ID}", id)).output().unwrap()
+    }
 }
 
 impl Drop for Client {
@@ -421,6 +429,7 @@ fn the_terminal_shows_what_is_open_too() {
         text(&out.stdout)
     };
     assert_eq!(said(&["next"]), "Rerun pytest");
+    assert_eq!(text(&c.slash_next().stdout), "Rerun pytest");
     assert_eq!(said(&["next", "--session", "11111111-2222-3333-4444-555555555555"]), "Rerun pytest");
     assert_eq!(said(&["next", "--session", ""]), "Rerun pytest", "a client that does not fill in the id");
     let j: Value = serde_json::from_str(&said(&["next", "--json"])).unwrap();
@@ -448,7 +457,63 @@ fn the_terminal_shows_what_is_open_too() {
     c.record("Rounded the totals.");
     std::fs::write(&c.transcript, std::fs::read_to_string(&c.transcript).unwrap().lines().filter(|l| !l.contains("\"t5\"") && !l.contains("\"u6\"")).collect::<Vec<_>>().join("\n")).unwrap();
     assert_eq!(said(&["next"]), "Nothing is left open.");
+    assert_eq!(text(&c.slash_next().stdout), "No task for the agent.");
     said(&["audit", "--fail-on-issues"]);
+}
+
+#[test]
+fn slash_next_works_with_the_previous_program_and_preserves_errors() {
+    let c = Client::new("next-compat");
+    c.install_script(r#"[ "$#" = 3 ] && [ "$1 $2 $3" = "next --session 11111111-2222-3333-4444-555555555555" ] || exit 1
+echo 'Rerun pytest'"#);
+    let out = c.slash_next();
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert_eq!(text(&out.stdout), "Rerun pytest");
+    c.install_script("echo 'session unavailable' >&2; exit 2");
+    let out = c.slash_next();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(text(&out.stderr), "session unavailable");
+    assert_eq!(std::fs::read_to_string(c.dir.join("started")).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_question_for_the_user_is_open_even_without_a_message_for_the_agent() {
+    let c = Client::new("ask");
+    c.record("Rounded the totals.");
+    let rows = std::fs::read_to_string(&c.transcript).unwrap();
+    let rows = rows.lines().filter(|l| !l.contains("\"t5\"") && !l.contains("\"u6\"")).collect::<Vec<_>>().join("\n");
+    std::fs::write(&c.transcript, rows.replace("pytest", "make check").replace("==== 12 passed in 0.41s ====", "ok")).unwrap();
+    let next = || serde_json::from_slice::<Value>(&c.holdback(&["next", "--json"]).stdout).unwrap();
+    let asked = next();
+    assert_eq!(asked["request"], "");
+    assert_eq!(asked["open"][0]["kind"], "ask");
+    let plain = text(&c.holdback(&["next"]).stdout);
+    assert!(plain.contains("make check") && plain.contains(asked["open"][0]["why"].as_str().unwrap()), "{plain}");
+    let id = c.transcript.file_stem().unwrap().to_str().unwrap();
+    let args = ["next", "--session", id];
+    assert_eq!(text(&c.holdback(&args).stdout), plain);
+    let from_claude = c.slash_next();
+    assert!(from_claude.status.success() && from_claude.stderr.is_empty());
+    assert_eq!(text(&from_claude.stdout), "No task for the agent.");
+    // The 1.3.0 command, including a shell that expands the placeholder itself.
+    for key in ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"] {
+        let run = |value: &str| {
+            let mut cmd = c.command(HOLDBACK);
+            cmd.env(key, value).args(args);
+            cmd
+        };
+        assert_eq!(text(&run(id).output().unwrap().stdout), "No task for the agent.");
+        assert_eq!(text(&run("another-session").output().unwrap().stdout), plain);
+        let json = run(id).arg("--json").output().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&json.stdout).unwrap()["open"], asked["open"]);
+    }
+    let strict = c.holdback(&["audit", "--json", "--fail-on-issues"]);
+    assert_eq!(strict.status.code(), Some(1));
+    assert!(text(&strict.stderr).contains("make check"));
+    assert!(serde_json::from_slice::<Value>(&strict.stdout).unwrap().is_object());
+    std::fs::write(c.dir.join("work/acme/.holdback.toml"), "[oversight]\ntest_runners = [\"make check\"]\n").unwrap();
+    assert_eq!(next()["open"], json!([]));
+    assert!(c.holdback(&["audit", "--fail-on-issues"]).status.success());
 }
 
 /// `--help` after a command only prints how holdback is used: `serve` starts nothing, and `keep` does not keep the word.

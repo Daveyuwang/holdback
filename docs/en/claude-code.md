@@ -19,7 +19,7 @@ The plugin starts the proxy with each session, warns you when a session bypasses
 
 | Command | What it does |
 | --- | --- |
-| `/holdback:next` | Hands the agent what is open |
+| `/holdback:next` | Gives the agent its next tasks. Questions for you stay in the workbench and terminal |
 | `/holdback:board` | Opens the board of this session |
 | `/holdback:status` | Shows what holdback has kept on this computer |
 

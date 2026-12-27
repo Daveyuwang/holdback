@@ -46,4 +46,4 @@ holdback init --harness claude
 
 ## 在会话里直接用
 
-在 Claude Code 里，`/holdback:next` 把没做完的事交给 agent。一轮结束后如果还有待办，插件会用一行字提示；内容没变时不会重复提示。
+在 Claude Code 里，`/holdback:next` 把待办任务交给 agent。需要你确认的问题留在工作台和终端。一轮结束后如果还有待办，插件会用一行字提示；内容没变时不会重复提示。
