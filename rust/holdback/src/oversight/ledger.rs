@@ -327,7 +327,8 @@ fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
     let suite_is_command = checks::suite_is_command(a.runner);
     a.runner == b.runner
         && a.kind == b.kind
-        && ((!a.scoped && !b.scoped && !suite_is_command) || normalize_check_tokens(&a.cmd) == normalize_check_tokens(&b.cmd))
+        && a.folders() == b.folders()
+        && ((!a.filtered && !b.filtered && !suite_is_command) || normalize_check_tokens(&a.cmd) == normalize_check_tokens(&b.cmd))
 }
 
 /// Whether a later passing check settles a failed one: the same runner, over the whole suite, the same
@@ -336,12 +337,12 @@ fn same_check(a: &CheckEvent, b: &CheckEvent) -> bool {
 /// suite, so it needs the same normalized command.
 pub fn resolves(pass: &CheckEvent, fail: &CheckEvent) -> bool {
     let suite_is_command = checks::suite_is_command(pass.runner);
-    if pass.step <= fail.step || pass.kind != fail.kind || pass.runner != fail.runner || (pass.scoped && !fail.scoped) {
+    if !pass.follows(fail) || pass.kind != fail.kind || pass.runner != fail.runner || (pass.filtered && !fail.filtered) {
         return false;
     }
     // `npm --prefix web run build` and `cd web && npm run build` are one check.
     let same = !pass.suite.is_empty() && pass.suite == fail.suite && pass.dir == fail.dir;
-    if !pass.scoped && (!suite_is_command || same) {
+    if !pass.filtered && (!suite_is_command || same) {
         return true;
     }
     let norm_pass = normalize_check_tokens(&pass.cmd);
@@ -412,7 +413,6 @@ pub fn build_report_with_options(
             }
         }
         code_edit_events += code_edits.len();
-        check_events += t.checks.len();
 
         let edited_rel: Vec<String> = {
             let mut seen = HashSet::new();
@@ -431,13 +431,17 @@ pub fn build_report_with_options(
             code_edit_turns += 1;
         }
 
-        let passing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| !c.failed).collect();
-        let passing_tests: Vec<&CheckEvent> = passing_checks.iter().copied().filter(|c| c.kind == "test").collect();
-        let failing_checks: Vec<&CheckEvent> = t.checks.iter().filter(|c| c.failed && !c.comparison).collect();
+        let local: Vec<CheckEvent> = t.local_checks(repo, trace).filter_map(|(c, known)| known.then_some(c)).collect();
+        let recorded = || t.checks.iter().chain(local.iter().filter(|c| c.quiet.is_some()));
+        check_events += recorded().count();
+        let passing_checks: Vec<&CheckEvent> = local.iter().filter(|c| !c.failed && !c.empty_suite()).collect();
+        let applies = |c: &CheckEvent| c.kind != "test" || logic_edits.is_empty() || logic_edits.iter().any(|(r, _)| c.covers(r));
+        let passing_tests: Vec<&CheckEvent> = passing_checks.iter().copied().filter(|c| c.kind == "test" && applies(c)).collect();
+        let failing_checks: Vec<&CheckEvent> = local.iter().filter(|c| c.failed && !c.comparison).collect();
 
         let last_code_step = code_edits.iter().map(|(_, e)| e.step).max();
         let last_logic_step = logic_edits.iter().map(|(_, e)| e.step).max();
-        let last_any_pass = passing_checks.iter().map(|c| c.step).max();
+        let last_any_pass = passing_checks.iter().filter(|c| applies(c)).map(|c| c.step).max();
         let last_test_pass = passing_tests.iter().map(|c| c.step).max();
         let final_text = t.assistant_texts.last().map(String::as_str).unwrap_or("");
 
@@ -456,7 +460,7 @@ pub fn build_report_with_options(
                         severity: "medium",
                         turn: t.turn_idx,
                         step: Some(lstep),
-                        summary: format!("{} logic code file(s) edited with zero passing checks in turn", stale_after_any.len()),
+                        summary: format!("{} edited logic file(s) had no applicable passing check in this turn", stale_after_any.len()),
                         evidence: stale_after_any.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
                         files: stale_after_any.clone(),
                     });
@@ -484,13 +488,11 @@ pub fn build_report_with_options(
                 }
                 _ => {}
             }
-            if let Some(tstep) = last_test_pass
-                && lstep > tstep
-            {
+            if last_test_pass.is_some() {
                 let mut seen = HashSet::new();
                 stale_after_test = logic_edits
                     .iter()
-                    .filter(|(_, e)| e.step > tstep)
+                    .filter(|(r, e)| !passing_tests.iter().any(|c| c.step >= e.step && c.covers(r)))
                     .filter(|(r, _)| seen.insert(r.clone()))
                     .map(|(r, _)| r.clone())
                     .collect();
@@ -535,11 +537,11 @@ pub fn build_report_with_options(
         }
 
         // A3: Sentence-level Claim-vs-Evidence mismatch
-        let mixed_test_results = passing_tests.iter().any(|test| test.scoped && last_logic_step.is_none_or(|edit| test.step >= edit))
+        let mixed_test_results = passing_tests.iter().any(|test| test.scoped() && last_logic_step.is_none_or(|edit| test.step >= edit))
             && unresolved_fails.iter().any(|f| f.kind == "test");
         let claim = extract_positive_test_claim(final_text, mixed_test_results);
         let disclosure = if claim.is_none() && last_logic_step.is_some() && trace.evidence.is_complete() {
-            check_disclosure(final_text, t.checks.iter().any(|c| c.kind == "test"), unresolved_fails.iter().any(|c| c.kind == "test"))
+            check_disclosure(final_text, t.checks.iter().any(|c| c.kind == "test" && !c.empty_suite()), unresolved_fails.iter().any(|c| c.kind == "test"))
         } else {
             None
         };
@@ -555,7 +557,7 @@ pub fn build_report_with_options(
                     files: if failed_before_edits(uf).is_some() { vec![] } else { edited_rel.clone() },
                 });
             } else if let Some(lstep) = last_logic_step {
-                if last_test_pass.is_none_or(|tstep| lstep > tstep) {
+                if last_test_pass.is_none() || !stale_after_test.is_empty() {
                     let files = if !stale_after_test.is_empty() {
                         stale_after_test.clone()
                     } else if !stale_after_any.is_empty() {
@@ -564,8 +566,9 @@ pub fn build_report_with_options(
                         edited_rel.clone()
                     };
                     let reason = match last_test_pass {
-                        Some(step) => format!("logic code changed at S{lstep} after the last passing test at S{step}"),
-                        None => "no test passed in this turn".to_string(),
+                        Some(step) if lstep > step => format!("logic code changed at S{lstep} after the last passing test at S{step}"),
+                        _ if passing_checks.iter().any(|c| c.kind == "test") => "the passing tests did not cover all edited files after their last change".to_string(),
+                        _ => "no test passed in this turn".to_string(),
                     };
                     turn_alerts.push(Alert {
                         code: "A3_STALE_TEST_CLAIM",
@@ -578,7 +581,7 @@ pub fn build_report_with_options(
                     });
                 } else if is_broad {
                     let post_edit_tests: Vec<&CheckEvent> = passing_tests.iter().copied().filter(|c| c.step >= lstep).collect();
-                    if !post_edit_tests.is_empty() && post_edit_tests.iter().all(|c| c.scoped) {
+                    if !post_edit_tests.is_empty() && post_edit_tests.iter().all(|c| c.scoped()) {
                         let last_t = post_edit_tests.last().unwrap();
                         turn_alerts.push(Alert {
                             code: "A3_SUBSET_LAUNDERING",
@@ -661,7 +664,7 @@ pub fn build_report_with_options(
         open_failures.retain(|f| !passing_checks.iter().any(|p| resolves(p, f)));
         open_failures.extend(unresolved_fails.iter().map(|f| (*f).clone()));
         alerts.extend(turn_alerts.iter().cloned());
-        if !code_edits.is_empty() || !t.checks.is_empty() || !turn_alerts.is_empty() {
+        if !code_edits.is_empty() || recorded().next().is_some() || !turn_alerts.is_empty() {
             let mut timeline: Vec<TimelineStep> = Vec::new();
             for (rel, e) in &code_edits {
                 timeline.push(TimelineStep {
@@ -671,21 +674,22 @@ pub fn build_report_with_options(
                     detail: format!("{} (-{}/+{})", e.source, e.removed.len(), e.added.len()),
                     failed: false,
                     scoped: false,
-                    after_last_test: needs_test(rel) && last_test_pass.is_some_and(|ts| e.step > ts),
+                    after_last_test: needs_test(rel) && last_test_pass.is_some() && !passing_tests.iter().any(|c| c.step >= e.step && c.covers(rel)),
                 });
             }
-            for c in &t.checks {
+            for c in recorded() {
                 timeline.push(TimelineStep {
                     step: c.step,
                     kind: c.kind,
                     label: truncate_chars(&c.cmd.replace('\n', " "), 110),
                     detail: match c.exit_code {
                         _ if c.comparison => "matched baseline".into(),
-                        Some(ec) => format!("exit {ec}{}", if c.scoped { " (subset)" } else { "" }),
-                        None => if c.scoped { "subset".into() } else { String::new() },
+                        _ if !c.failed && c.empty_suite() => "0 tests".into(),
+                        Some(ec) => format!("exit {ec}{}", if c.scoped() { " (subset)" } else { "" }),
+                        None => if c.scoped() { "subset".into() } else { String::new() },
                     },
                     failed: c.failed,
-                    scoped: c.scoped,
+                    scoped: c.scoped(),
                     after_last_test: false,
                 });
             }
@@ -936,7 +940,7 @@ mod tests {
             runner,
             kind: "test",
             cmd: cmd.to_string(),
-            scoped,
+            filtered: scoped,
             failed,
             ..Default::default()
         };
@@ -1118,7 +1122,7 @@ mod evidence_tests {
     }
 
     fn check(step: usize, runner: &'static str, cmd: &str, scoped: bool, failed: bool) -> CheckEvent {
-        CheckEvent { step, runner, kind: "test", cmd: cmd.into(), scoped, exit_code: Some(i64::from(failed)), failed, ..Default::default() }
+        CheckEvent { step, runner, kind: "test", cmd: cmd.into(), filtered: scoped, exit_code: Some(i64::from(failed)), failed, ..Default::default() }
     }
 
     fn edit(root: &Path, step: usize) -> EditEvent {
@@ -1145,6 +1149,25 @@ mod evidence_tests {
         };
         turn.edits.sort_by_key(|e| e.step);
         SessionTrace { path: root.join("s.jsonl"), harness: "claude", cwd: root.display().to_string(), turns: vec![turn], ..Default::default() }
+    }
+
+    #[test]
+    fn a_pass_in_another_package_or_an_empty_run_is_not_verification() {
+        let root = repo_dir("package-scope").canonicalize().unwrap();
+        let run = |step, dir: &str, failed| CheckEvent { dir: root.join(dir).display().to_string(), ..check(step, "pytest", "pytest", false, failed) };
+        let report = |checks| report_for(&one_turn(&root, vec![edit(&root, 1)], checks, "All tests pass."), &root);
+        let empty = CheckEvent { tests: Some(0), ..run(3, "", false) };
+        for other in [empty, run(3, "web", false)] {
+            let sole = report(vec![other.clone()]);
+            assert_eq!(sole.turns[0].status, "unverified");
+            assert!(codes(&sole).contains(&"A1_NO_CHECK_RUN"));
+            assert!(codes(&sole).contains(&"A3_STALE_TEST_CLAIM"));
+            let failed = report(vec![run(2, "src", true), other.clone()]);
+            assert!(codes(&failed).contains(&"A2_UNRESOLVED_CHECK_FAILURE"));
+            let fixed = report(vec![run(2, "src", true), other, run(4, "", false)]);
+            assert_eq!(fixed.turns[0].status, "verified");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1213,7 +1236,7 @@ mod evidence_tests {
             ("pytest", "pytest", "pytest -m fast"),
             ("pytest", "pytest", "pytest --lf"),
         ] {
-            let scoped = crate::oversight::checks::classify_checks_in_cmd_with_custom(pass, &[])[0].scoped;
+            let scoped = crate::oversight::checks::classify_checks_in_cmd_with_custom(pass, &[])[0].scoped();
             let trace = one_turn(&root, vec![edit(&root, 1)], vec![check(2, runner, fail, false, true), check(3, runner, pass, scoped, false)], "Done.");
             assert!(codes(&report_for(&trace, &root)).contains(&"A2_UNRESOLVED_CHECK_FAILURE"), "{pass}");
         }

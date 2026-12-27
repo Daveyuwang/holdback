@@ -1,10 +1,10 @@
 //! Multi-harness session trace discovery and parsing (Claude Code and Codex).
 //! Reads native local JSONL transcripts without requiring proxy mode.
-use crate::oversight::checks::{CheckHit, MaybeCheck, Sep, classify_checks_in_cmd_with_custom, covers_file, read_command, split_shell, strip_heredocs, tests_ran};
+use crate::oversight::checks::{CheckHit, MaybeCheck, Sep, classify_checks_in_cmd_with_custom, covers_file, covers_path, read_command, split_shell, strip_heredocs, tests_ran};
 use crate::oversight::writes::{self, SHELL_PATCH, Stash, Writes};
 pub use crate::oversight::writes::MAYBE_WRITTEN;
 use crate::oversight::config::OversightConfig;
-use crate::oversight::git::{Stamp, is_logic_rel, stamp};
+use crate::oversight::git::{RepoContext, Stamp, is_logic_rel, stamp};
 use crate::oversight::outcome::{self, End, Output, looks_like_test_pass_output, never_started, runner_failure_summary};
 use anyhow::{Context, Result};
 use fancy_regex::Regex;
@@ -40,15 +40,54 @@ pub struct CheckEvent {
     pub suite: String,
     /// The folder the command moved to, as written. Empty when it stayed in the session's folder.
     pub dir: String,
-    pub scoped: bool,
+    /// Selectors as recorded, then package directories after local_checks resolves them.
+    pub workspaces: Vec<String>,
+    pub filtered: bool,
     pub exit_code: Option<i64>,
     pub failed: bool,
+    /// See `outcome::Ended::quiet`.
+    pub quiet: Option<&'static str>,
     /// A reference build reproduced its recorded failures. Keep the run in the audit timeline.
     pub comparison: bool,
     /// How many tests the runner said it ran.
     pub tests: Option<usize>,
     /// The file that its output went to, for as long as the file holds it.
     pub into: Option<String>,
+}
+
+impl CheckEvent {
+    /// A package selection is a subset of the project even when it runs every test in that package.
+    pub fn scoped(&self) -> bool {
+        self.filtered || self.kind == "test" && !self.workspaces.is_empty()
+    }
+
+    pub fn folders(&self) -> &[String] {
+        if self.workspaces.is_empty() { std::slice::from_ref(&self.dir) } else { &self.workspaces }
+    }
+
+    pub fn covers(&self, rel: &str) -> bool {
+        if self.workspaces.is_empty() {
+            covers_path(self.runner, &self.dir, rel)
+        } else {
+            covers_file(self.runner, rel) && self.workspaces.iter().any(|dir| Path::new(rel).starts_with(dir))
+        }
+    }
+
+    /// A rerun must include every package that could have failed. A test filter also needs matching targets.
+    pub fn follows(&self, failed: &Self) -> bool {
+        if self.step <= failed.step {
+            return false;
+        }
+        if self.filtered {
+            return self.folders() == failed.folders();
+        }
+        failed.folders().iter().all(|dir| self.folders().iter().any(|root| Path::new(dir).starts_with(root)))
+    }
+
+    /// An exit status of zero can also mean that the runner found no tests.
+    pub fn empty_suite(&self) -> bool {
+        self.kind == "test" && self.tests == Some(0)
+    }
 }
 
 /// A command that sounds like a check, with how it ended when that is known.
@@ -94,7 +133,40 @@ pub struct Turn {
     pub closed: Vec<(usize, usize)>,
 }
 
+/// The tool behind a script of `package.json` that runs nothing else: `npm run lint` and `npx eslint .` are one check.
+fn behind(repo: &RepoContext, dir: &str, check: &CheckEvent) -> Option<&'static str> {
+    let mut words = check.suite.split_whitespace();
+    words.next().filter(|w| matches!(*w, "npm" | "pnpm" | "yarn" | "bun"))?;
+    let package = std::fs::read_to_string(repo.root.join(dir).join("package.json")).ok()?;
+    let package: serde_json::Value = serde_json::from_str(&package).ok()?;
+    let line = package["scripts"][words.next_back()?].as_str()?;
+    match &classify_checks_in_cmd_with_custom(line, &[])[..] {
+        [only] if only.kind == check.kind && !only.scoped() && split_shell(line).len() == 1 => Some(only.runner),
+        _ => None,
+    }
+}
+
 impl Turn {
+    /// Resolve folders and simple package scripts once the repository is known. The flag says whether the
+    /// result is known. Only the actual tool named in package.json can turn silence into a pass.
+    pub fn local_checks(&self, repo: &RepoContext, trace: &SessionTrace) -> impl Iterator<Item = (CheckEvent, bool)> {
+        let runs = self.checks.iter().map(|c| (c, true)).chain(self.unknown.iter().map(|c| (c, false)));
+        runs.filter_map(move |(c, known)| {
+            if trace.comparing(c.step, &c.dir, c.runner) {
+                return None;
+            }
+            let mut dir = repo.dir_of(&c.dir)?;
+            let mut workspaces: Vec<_> = c.workspaces.iter().map(|w| repo.workspace(&dir, w)).collect::<Option<_>>()?;
+            workspaces.sort_unstable();
+            workspaces.dedup();
+            if workspaces.len() == 1 {
+                dir.clone_from(&workspaces[0]);
+            }
+            let runner = if c.runner == "script" && workspaces.len() <= 1 { behind(repo, &dir, c).unwrap_or(c.runner) } else { c.runner };
+            Some((CheckEvent { dir, runner, workspaces, ..c.clone() }, known || c.quiet == Some(runner)))
+        })
+    }
+
     /// What the agent told the user each time that it was done, with the last step before.
     pub fn told(&self) -> impl DoubleEndedIterator<Item = (usize, &str)> {
         let last = self.assistant_texts.len().checked_sub(1);
@@ -192,7 +264,7 @@ impl SessionTrace {
     /// The whole suites that passed, with when each was started.
     pub fn suites(&self) -> impl Iterator<Item = (u64, &CheckEvent)> {
         let began = |step| self.marks.times.partition_point(|(s, _)| *s <= step).checked_sub(1).map(|i| self.marks.times[i].1);
-        self.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.scoped && !self.comparing(c.step, &c.dir, c.runner)).filter_map(move |c| Some((began(c.step)?, c)))
+        self.turns.iter().flat_map(|t| &t.checks).filter(|c| !c.failed && !c.empty_suite() && !c.scoped() && !self.comparing(c.step, &c.dir, c.runner)).filter_map(move |c| Some((began(c.step)?, c)))
     }
 
     /// A check on the original tree says nothing about the restored edits.
@@ -1040,9 +1112,11 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
                 cmd: truncate_chars(&one_line(&strip_heredocs(cmd), 180), 180),
                 suite: m.label.clone(),
                 dir: resolve_path(dir, &m.dir),
-                scoped: false,
+                workspaces: Vec::new(),
+                filtered: false,
                 exit_code: exit.filter(|_| m.exit_reliable && !stopped),
                 failed: failed || own(&m) == Some(true),
+                quiet: None,
                 comparison: failed && exit == Some(0) && outcome::matched_baseline(cmd, &m.label, seen),
                 tests: tests_ran(seen),
                 into: None,
@@ -1063,9 +1137,11 @@ fn push_checks(turn: &mut Turn, step: usize, command: &Command, exit: Option<i64
             label: hit.label.clone(),
             suite: hit.suite.clone(),
             dir: resolve_path(dir, &hit.dir),
-            scoped: hit.scoped,
+            workspaces: hit.workspaces.clone(),
+            filtered: hit.filtered,
             exit_code: exit.filter(|_| hit.exit_reliable && !stopped),
             failed: ended.end == End::Failed,
+            quiet: ended.quiet,
             comparison: false,
             tests: ended.tests,
             into: ended.into,
@@ -1098,13 +1174,16 @@ fn take_back(turn: &mut Turn, step: usize, cmd: &Command) {
     }
 }
 
-/// Gives the checks whose output went to a file their result once something shows that file. `look` says for a check
-/// and its file whether it failed, when that shows, and whether the file still holds its output afterwards.
-fn look_back(turns: &mut [Turn], mut look: impl FnMut(&CheckEvent, &str) -> (Option<bool>, bool)) {
+/// Attribute the lines read from a log to the original check until the file is overwritten.
+fn look_back<'a>(turns: &mut [Turn], mut look: impl FnMut(&CheckEvent, &str) -> (Option<&'a str>, bool)) {
     let mut settle = |run: &mut CheckEvent| {
-        let (failed, stays) = run.into.as_deref().map_or((None, true), |file| look(run, file));
-        run.failed = failed.unwrap_or(run.failed);
+        let Some(file) = run.into.as_deref() else { return false };
+        let (content, stays) = look(run, file);
         run.into.take_if(|_| !stays);
+        let Some(content) = content else { return false };
+        let (failed, tests) = outcome::read_file(run.runner, run.kind, content);
+        run.tests = run.tests.max(tests);
+        run.failed = failed.unwrap_or(run.failed);
         failed.is_some()
     };
     for turn in turns {
@@ -1121,18 +1200,19 @@ fn look_back(turns: &mut [Turn], mut look: impl FnMut(&CheckEvent, &str) -> (Opt
 
 /// A client's own tool has shown a file.
 fn read_output(turns: &mut [Turn], path: &str, content: &str) {
-    look_back(turns, |run, file| (if path.ends_with(file) { outcome::read_file(run.runner, run.kind, content) } else { None }, true));
+    look_back(turns, |_, file| (path.ends_with(file).then_some(content), true));
 }
 
 /// What a finished command shows, or does to, the files that hold the output of earlier checks.
 fn look_at_files(turns: &mut [Turn], cmd: &str, output: &str, cfg: &OversightConfig) {
     let mut own = None;
+    let plain = std::cell::OnceCell::new();
     look_back(turns, |run, file| {
         if !cmd.contains(file.rsplit('/').next().unwrap_or(file)) {
             return (None, true);
         }
         let hits = own.get_or_insert_with(|| classify_checks_in_cmd_with_custom(cmd, &cfg.custom_runners));
-        (outcome::seen_later(run.runner, run.kind, file, cmd, hits, &outcome::plain(output)), !outcome::writes(cmd, file))
+        (outcome::seen_later(run.runner, file, cmd, hits, plain.get_or_init(|| outcome::plain(output))), !outcome::writes(cmd, file))
     });
 }
 
@@ -2771,7 +2851,7 @@ fn unittest_result(turn: &mut Turn, step: usize, dir: &str, exit: Option<i64>, o
     }).fold(0usize, usize::saturating_add);
     let mut check = |cmd, tests, scoped| in_order(&mut turn.checks, CheckEvent {
         step, runner: "unittest", kind: "test", cmd, label: "unittest".into(), suite: "unittest".into(),
-        dir: dir.into(), scoped, exit_code: exit, failed, comparison: false, tests, into: None,
+        dir: dir.into(), workspaces: Vec::new(), filtered: scoped, exit_code: exit, failed, quiet: None, comparison: false, tests, into: None,
     });
     if failed && !names.is_empty() && (Some(names.len()) == count || names.len() == failures) {
         for (i, name) in names.into_iter().enumerate() {
@@ -2915,9 +2995,11 @@ fn record_codex_output(
                                 label: "tests".into(),
                                 suite: "tests".into(),
                                 dir: String::new(),
-                                scoped: false,
+                                workspaces: Vec::new(),
+                                filtered: false,
                                 exit_code: ch.exit_code,
                                 failed: !passed || ch.exit_code.is_some_and(|e| e != 0),
+                                quiet: None,
                                 comparison: false,
                                 tests: tests_ran(&ch.output),
                                 into: None,
@@ -3276,6 +3358,14 @@ impl Finder {
 
     /// The sessions that the clients of the user whose folder is `home` had in `roots` or below, newest first.
     pub fn list(&self, home: &Path, roots: &[PathBuf]) -> Vec<SessionInfo> {
+        self.newest_in(home, roots, 25)
+    }
+
+    pub fn latest(&self, home: &Path, root: &Path) -> Option<PathBuf> {
+        self.newest_in(home, &[root.to_path_buf()], 1).into_iter().next().map(|s| s.path)
+    }
+
+    fn newest_in(&self, home: &Path, roots: &[PathBuf], limit: usize) -> Vec<SessionInfo> {
         let roots: Vec<String> = roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()).to_string_lossy().to_string()).collect();
         let inside = |folder: &str| roots.iter().any(|r| folder.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
         let mut found: Vec<SessionInfo> = Vec::new();
@@ -3301,14 +3391,16 @@ impl Finder {
             }
         }
 
-        // 2. Codex: newest 30 rollouts under ~/.codex/sessions/**/rollout-*.jsonl matching cwd
+        // 2. Codex stores all projects together. Only matching rollouts count towards the limit.
         let mut rollouts = Vec::new();
         collect_jsonl_recursive(&home.join(".codex").join("sessions"), &mut rollouts);
         rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (changed, path) in rollouts.into_iter().take(30) {
-            if let Some((cwd, _)) = self.folder(&path, "codex").filter(|(c, _)| inside(c)) {
-                add(changed, "codex", path, cwd);
-            }
+        let matching = rollouts.into_iter().filter_map(|(changed, path)| {
+            let (cwd, _) = self.folder(&path, "codex").filter(|(c, _)| inside(c))?;
+            Some((changed, path, cwd))
+        });
+        for (changed, path, cwd) in matching.take(limit) {
+            add(changed, "codex", path, cwd);
         }
 
         // 3. OpenCode: ~/.local/share/opencode/opencode.db matching directory
@@ -3319,8 +3411,8 @@ impl Finder {
         }
 
         found.sort_by_key(|s| std::cmp::Reverse(s.modified_unix));
-        found.truncate(25);
-        for s in found.iter_mut().filter(|s| s.harness != "opencode") {
+        found.truncate(limit);
+        for s in found.iter_mut().filter(|s| limit > 1 && s.harness != "opencode") {
             s.title = self.title(&s.path);
         }
         found
@@ -3434,10 +3526,10 @@ fn one_line(s: &str, max_chars: usize) -> String {
     truncate_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max_chars)
 }
 
-/// Auto-discover the most recent Claude Code or Codex transcript whose cwd matches `repo_root`.
+/// Auto-discover the most recent transcript whose cwd matches `repo_root`.
 pub fn discover_latest_session(repo_root: &Path) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
-    Finder::default().list(Path::new(&home), &[repo_root.to_path_buf()]).into_iter().next().map(|s| s.path)
+    Finder::default().latest(Path::new(&home), repo_root)
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
@@ -3887,6 +3979,20 @@ mod tests {
             let id = w.call("Read", serde_json::json!({"file_path": "/tmp/t.log"}));
             w.result(&id, text, false);
         };
+        for read_tool in [false, true] {
+            let t = written("empty-log", |w| {
+                w.user("Run the tests");
+                w.run("python3 -m unittest discover > /tmp/t.log 2>&1", 0, "");
+                let empty = "Ran 0 tests in 0.001s\n\nOK";
+                if read_tool {
+                    shows(w, empty);
+                } else {
+                    w.run("cat /tmp/t.log", 0, empty);
+                }
+            });
+            assert_eq!(t.turns[0].checks[0].tests, Some(0));
+            assert_eq!(t.suites().count(), 0);
+        }
         assert_eq!(results(&after(&|_| {})), (vec![], 1));
         assert_eq!(results(&after(&|w| w.run("tail -3 /tmp/t.log", 0, good))), (vec![false], 0));
         assert_eq!(results(&after(&|w| w.run("cd /tmp && grep 'test result' t.log", 0, bad))), (vec![true], 0));
@@ -4163,7 +4269,7 @@ mod tests {
         ]);
         let trace = parse_rows("rollout-hb-unittest-prefix", &rows);
         let [run] = &trace.turns[0].checks[..] else { panic!() };
-        assert!(run.scoped && !run.failed && run.cmd.ends_with("tests.cart"));
+        assert!(run.scoped() && !run.failed && run.cmd.ends_with("tests.cart"));
         assert_eq!((run.step, run.tests), (1, Some(2)));
         assert!(unittest_suffix("{cmd:load('log') + 'python -m unittest'}").is_none());
         assert!(unittest_suffix("{cmd:load('log') + 'python -m unittest tests.cart' + more}").is_none());
@@ -4182,7 +4288,7 @@ mod tests {
             assert!(!unittest_result(&mut turn, 1, "", exit, text));
         }
         assert!(unittest_result(&mut turn, 2, "", Some(1), "FAIL: test_a (tests.cart.C.test_a)\nRan 2 tests in 1.0s\n\nFAILED (failures=2)"));
-        assert!(!turn.checks[0].scoped);
+        assert!(!turn.checks[0].scoped());
     }
 
     #[test]

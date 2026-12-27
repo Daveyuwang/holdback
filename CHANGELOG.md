@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.1
+
+- **A test run that finds zero tests leaves the reminder open.** A successful exit alone cannot clear an earlier
+  failure or verify a change when the runner reports zero tests. The workbench shows the count.
+- **A rerun with no visible result keeps the reminder.** For example, piping the output through `head` can hide
+  the test summary. A confirmed pass on the changed code clears the reminder.
+- **Tests in one package no longer verify a sibling.** After an edit in `api`, a passing `cd web && npm test` or
+  `npm test -w web` leaves the tests for `api` open.
+- **Codex sessions stay visible even after work elsewhere.** holdback now filters by project before limiting the
+  list. Previously 30 newer sessions in other projects could hide this project's newest session.
+- **Questions for you count as open.** When holdback asks whether a command runs tests, `holdback next` prints
+  the question and `holdback audit --fail-on-issues` exits with 1. The question stays out of the agent's message
+  even when you update the Claude Code plugin and the program separately.
+
 ## 1.3.0
 
 - **The workbench says when Codex queues a message.** A closed session can accept a message without starting work.

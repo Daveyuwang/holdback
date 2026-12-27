@@ -46,4 +46,4 @@ A plugin older than 1.1.0 cannot carry messages. [Update it](install.md#update),
 
 ## Ask from inside the session
 
-In Claude Code, `/holdback:next` hands the agent what is open. When a turn leaves something open, the plugin says so in one line, and it does not repeat the same line.
+In Claude Code, `/holdback:next` gives the agent its next tasks. Questions for you stay in the workbench and terminal. When a turn leaves something open, the plugin says so in one line, and it does not repeat the same line.

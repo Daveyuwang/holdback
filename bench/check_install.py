@@ -1,8 +1,8 @@
 """Exercise installation, init, doctor and undo without controlling the user's service.
 
-    python3 bench/check_install.py /path/to/holdback-platform.tar.gz
+    python3 bench/check_install.py /path/to/holdback-platform.tar.gz [--upgrade-from /path/to/old.tar.gz]
 
-The matching .sha256 file and the pinned distilled model must already be local.
+Each matching .sha256 file and the pinned distilled model must already be local.
 The installer sees a temporary home, an isolated port and no real credentials.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
-def check(archive: Path, home: Path, upstream: int):
+def check(archive: Path, home: Path, upstream: int, previous: Path | None = None):
     port = free_port()
     binary = home / ".local/bin/holdback"
     model = Path(os.environ.get("HOLDBACK_STUDENT_DIR", Path.home() / ".cache/holdback/holdback-student"))
@@ -40,7 +40,7 @@ def check(archive: Path, home: Path, upstream: int):
     original = config.read_bytes()
     env = {
         "PATH": f"{binary.parent}{os.pathsep}{os.defpath}", "HOME": str(home), "TMPDIR": str(home),
-        "HOLDBACK_NO_SERVICE_CTL": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_ARCHIVE": str(archive),
+        "HOLDBACK_NO_SERVICE_CTL": "1", "HOLDBACK_PORT": str(port), "HOLDBACK_ARCHIVE": str(previous or archive),
         "HOLDBACK_CONFIG_DIR": str(home / "settings"), "HOLDBACK_STATE_DIR": str(home / "state"),
         "HOLDBACK_STUDENT_DIR": str(model.resolve()), "HOLDBACK_UPSTREAMS": f"stub=http://127.0.0.1:{upstream}",
         "OPENAI_API_KEY": "synthetic-install-only", "HF_ENDPOINT": "http://127.0.0.1:9",
@@ -75,6 +75,15 @@ def check(archive: Path, home: Path, upstream: int):
     require(str(port).encode() in unit and env["OPENAI_API_KEY"].encode() not in unit, "incorrect service environment")
     hb("service", "install")
     require(path.read_bytes() == unit, "service install is not idempotent")
+    if previous:
+        old = run(binary, "--version").decode().strip()
+        env["HOLDBACK_ARCHIVE"] = str(archive)
+        run(*install)
+        new = run(binary, "--version").decode().strip()
+        require(old != new, "installer did not change the version")
+        require(config.read_bytes() == once and path.read_bytes() == unit, "upgrade changed client or service settings")
+        hb(*init)
+        require(config.read_bytes() == once, "init after upgrade changed client settings")
     with subprocess.Popen([binary, "serve", "--port", str(port)], cwd=home, env=env,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
         try:
@@ -97,6 +106,8 @@ def check(archive: Path, home: Path, upstream: int):
             conn.close()
             report = hb("doctor")
             require(report["state"] == "ready" and report["readiness"]["traffic"]["observed"], "doctor missed traffic")
+            if previous:
+                require(new == "holdback " + report["readiness"]["proxy"]["version"], "wrong proxy version after upgrade")
         finally:
             server.terminate()
     with config.open("a") as f:
@@ -108,18 +119,22 @@ def check(archive: Path, home: Path, upstream: int):
     require(not path.exists(), "service file retained")
     run(*install, "--uninstall")
     require(not binary.exists() and (model / "model.safetensors").is_file(), "uninstall changed the wrong files")
+    if previous:
+        print(f"PASS  {old} to {new}, preserved client and service settings, checked the upgraded proxy")
     print("PASS  Local archive, preview, repeat init, service files, proxy traffic, doctor, undo and uninstall")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--upgrade-from", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hb-install-") as tmp, http.server.HTTPServer(("127.0.0.1", 0), Stub) as srv:
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            check(args.archive.resolve(), Path(tmp).resolve(), srv.server_port)
+            previous = args.upgrade_from.resolve() if args.upgrade_from else None
+            check(args.archive.resolve(), Path(tmp).resolve(), srv.server_port, previous)
         finally:
             srv.shutdown()
             thread.join()

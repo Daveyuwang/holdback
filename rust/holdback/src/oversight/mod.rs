@@ -61,8 +61,8 @@ pub fn load_session_and_repo(
     Ok((parsed, repo, cfg))
 }
 
-/// `holdback next`: what the newest session left open, as a request for its agent. With `--hook` and `--wait` it is
-/// the plugin's end of the line between the workbench and a session.
+/// `holdback next` reports every open item. The plugin uses `--hook` and `--wait` to carry messages
+/// between the workbench and a session.
 pub fn next_cmd(args: &[String]) -> Result<()> {
     let (mut session, mut repo, mut as_json) = (None, None, false);
     let mut it = args.iter();
@@ -92,12 +92,32 @@ pub fn next_cmd(args: &[String]) -> Result<()> {
         }
     }
     let next = desk::Desk::at(repo, None, None).with(session.as_deref())?.next()?;
+    // Both plugin versions call `next --session ID`. Claude Code sets the first variable in its
+    // shell. A shell expanding the plugin's ${CLAUDE_SESSION_ID} itself has the second one.
+    let for_agent = session.as_deref().is_some_and(|id| {
+        ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"].iter().any(|key| std::env::var(key).as_deref() == Ok(id))
+    });
     if as_json {
         println!("{}", serde_json::to_string_pretty(&next)?);
+    } else if for_agent {
+        println!("{}", next["request"].as_str().filter(|r| !r.is_empty()).unwrap_or("No task for the agent."));
     } else {
-        println!("{}", next["request"].as_str().filter(|r| !r.is_empty()).unwrap_or("Nothing is left open."));
+        println!("{}", open_summary(&next).as_deref().unwrap_or("Nothing is left open."));
     }
     Ok(())
+}
+
+/// Questions for the user stay out of the message to the agent, but still count as open.
+fn open_summary(next: &serde_json::Value) -> Option<String> {
+    let items = next["open"].as_array().filter(|items| !items.is_empty())?;
+    let mut lines = Vec::new();
+    if let Some(request) = next["request"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(request.to_string());
+    }
+    for item in items.iter().filter(|i| i["say"] == "") {
+        lines.push(format!("{}  {}", item["name"].as_str().unwrap_or_default(), item["why"].as_str().unwrap_or_default()));
+    }
+    Some(lines.join("\n"))
 }
 
 /// Tells hook mode what the user typed in the workbench, through the hook that Claude Code runs for what they type in the
@@ -199,7 +219,7 @@ pub fn audit_cmd(args: &[String]) -> Result<()> {
             let repo_probe = git::RepoContext::discover(&base_dir);
             trace::discover_latest_session(&repo_probe.root).with_context(|| {
                 format!(
-                    "no Claude Code or Codex transcript found for {} (pass --session PATH to analyze a specific transcript)",
+                    "no agent transcript found for {} (pass --session PATH to analyze a specific transcript)",
                     repo_probe.root.display()
                 )
             })?
@@ -334,8 +354,8 @@ fn settled(desk: &desk::Desk, report: &ledger::AuditReport) -> Result<()> {
     if !report.evidence.is_complete() {
         bail!("this session cannot be judged: its record is incomplete");
     }
-    match desk.next()?["request"].as_str() {
-        None | Some("") => Ok(()),
+    match open_summary(&desk.next()?) {
+        None => Ok(()),
         Some(request) => bail!("still open: {request}"),
     }
 }

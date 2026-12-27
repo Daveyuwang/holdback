@@ -40,7 +40,7 @@ export function CheckRow({ check, item, deeds, dense, busy }: { check: Check; it
             key={`r${i}`}
             className={`dot ${result}${part ? " part" : ""}${i === check.runs.length - 1 ? " last" : ""}`}
             style={at(x)}
-            data-tip={`${label} ${RESULT[result]()}${tests ? L(`, ${count(tests)} tests`, `，${count(tests)} 个测试`) : ""}`}
+            data-tip={`${label} ${RESULT[result]()}${tests != null ? L(`, ${count(tests)} tests`, `，${count(tests)} 个测试`) : ""}`}
           >
             {i === check.runs.length - 1 && <Icon name={result === "pass" ? "check" : result === "fail" ? "cross" : "ask"} />}
           </i>

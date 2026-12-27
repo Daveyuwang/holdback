@@ -31,7 +31,7 @@ const USAGE: &str = "holdback: know what your coding agent missed, and keep priv
 usage:
   holdback                                       open the workbench: what each agent session left open, and a reply
   holdback next [--session ID] [--repo DIR] [--json]
-                                                 what the newest session left open, as a request for its agent
+                                                 the agent's next task and any questions for you in this project's newest session
   holdback board [--session ID]                  open a long session as a board
   holdback board --track NAME --command TEXT --pattern REGEX [--goal N]
                                                  follow a number on the board: the first group of REGEX in what each

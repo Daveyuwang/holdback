@@ -307,7 +307,7 @@ pub fn numbers(trace: &SessionTrace, log: &Log, tracks: &[super::config::Track])
         let points: Vec<(u64, f64)> = times(i)
             .filter_map(|(at, run)| {
                 let r = &lane.runs[run];
-                (r.outcome == Outcome::Pass && !r.check.scoped).then_some((at, r.check.tests? as f64))
+                (r.outcome == Outcome::Pass && !r.check.scoped()).then_some((at, r.check.tests? as f64))
             })
             .collect();
         if points.len() > 1 {

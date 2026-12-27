@@ -21,6 +21,8 @@ pub enum End {
 #[derive(Debug, Clone)]
 pub struct Ended {
     pub end: End,
+    /// A silent script would have shown an error if it ran this tool. Its manifest must confirm that.
+    pub quiet: Option<&'static str>,
     /// How many tests it ran, when it says so.
     pub tests: Option<usize>,
     /// The file that its output went to.
@@ -804,10 +806,58 @@ impl<'a> Printed<'a> {
         (from, to.max(from))
     }
 
+    /// In `tsc | tail -3; npm test`, the lines of the tests do not fill up the type checker's tail.
+    /// Only split two sequential checks when the second has a recognizable heading of its own.
+    fn separate_tests(&mut self, hits: &[CheckHit]) {
+        let [first, test] = hits else { return };
+        if first.kind == "test" || test.kind != "test" || first.seg >= test.seg || test.seg >= self.segs.len() {
+            return;
+        }
+        if self.segs[first.seg..test.seg].iter().any(|s| s.background) || self.again[first.seg] {
+            return;
+        }
+        let (from, to) = self.range(first.seg);
+        if self.range(test.seg) != (from, to) {
+            return;
+        }
+        static JS: OnceLock<Regex> = OnceLock::new();
+        let text = &self.output[from..to];
+        let start = match test.runner {
+            "js test" => re_cached(&JS, r"(?m)^(?:> \S+@\d\S* (?:test|t|tst)\b|PASS \S+|Test Suites:|TAP version |✔ |ℹ tests | +RUN +v\d)")
+                .find(text).ok().flatten().map(|m| m.start()),
+            "cargo test" => text.find("Finished `test` profile"),
+            _ => None,
+        };
+        if let Some(at) = start.map(|offset| from + offset) {
+            // An intervening `tail lint.log` still belongs to the first check.
+            self.cuts.push((test.seg - 1, at, at));
+            self.cuts.push((test.seg, at, at));
+        }
+    }
+
     /// Whether a simple command prints files.
     fn prints(&self, seg: usize) -> bool {
         let program = after_keyword(&self.segs[seg].text).split_whitespace().next().unwrap_or("");
         matches!(program, "cat" | "tail" | "head" | "grep" | "egrep" | "rg" | "sed" | "awk" | "less" | "more")
+    }
+
+    /// A Markdown heading printed before a check cannot use up a line of its `tail`. Leave the text
+    /// after the last heading in the count and keep the full output for diagnostics.
+    fn possible_lines(&self, seg: usize, at: (usize, usize)) -> &'a str {
+        let text = &self.output[at.0..at.1];
+        let Some(i) = self.before(seg) else { return text };
+        if !self.prints(i) || self.range(i) != at || !self.segs[i].text.split_whitespace().any(|s| s.ends_with(".md")) {
+            return text;
+        }
+        let heading = |line: &str| line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+        let mut end = text.len();
+        for line in text.split_inclusive('\n').rev() {
+            if heading(line) {
+                return &text[end..];
+            }
+            end -= line.len();
+        }
+        text
     }
 
     /// The simple command from `from` on that prints `file`, before one that writes it. Of several, the one that shows
@@ -1131,7 +1181,7 @@ fn spot(p: &Printed, h: &CheckHit, known: bool) -> Spot {
             return nowhere(into);
         }
     }
-    let text = &p.output[at.0..at.1];
+    let text = p.possible_lines(h.seg, at);
     let mut left = if !known || seg.background || seg.masked.contains("/dev/null") { UNSURE } else { through(&stages_left, tool, text) };
     // Told to be quiet, cargo and ruff print only what is wrong, and ruff without its last line.
     if matches!(tool, "cargo" | "ruff") && seg.masked.split_whitespace().any(|w| matches!(w, "-q" | "--quiet" | "-s" | "--silent")) {
@@ -1159,7 +1209,8 @@ pub fn stopped(code: i64) -> bool {
 /// How each check in `hits` ended, for a command that has ended with `exit`. Without `exit` it is still running, or
 /// its record does not hold how it ended.
 pub fn ended(cmd: &str, hits: &[CheckHit], exit: Option<i64>, output: Output) -> Vec<Ended> {
-    let p = Printed::of(cmd, exit, output);
+    let mut p = Printed::of(cmd, exit, output);
+    p.separate_tests(hits);
     let known = !matches!(output, Output::Unknown);
     let spots: Vec<Spot> = hits.iter().map(|h| spot(&p, h, known)).collect();
     let followed = |h: &CheckHit| (h.seg + 1..p.segs.len()).any(|k| !p.segs[k].text.trim().is_empty() && p.chained(h.seg, k));
@@ -1191,7 +1242,22 @@ pub fn ended(cmd: &str, hits: &[CheckHit], exit: Option<i64>, output: Output) ->
             (None, None) if still || went_on() => End::Passed,
             (None, None) => End::Unknown,
         };
-        out.push(Ended { end, tests: if h.kind == "test" && alone { tests_ran(text) } else { None }, into: None });
+        // Cargo and dotnet print separate totals. A clipped tail may show only an empty final binary.
+        let partial = !p.whole || spots[i].left.cut || !spots[i].left.end;
+        let tests = if h.kind == "test" && alone {
+            tests_ran(text).filter(|&n| n > 0 || !partial || !matches!(h.runner, "cargo test" | "dotnet test"))
+        } else {
+            None
+        };
+        let quiet = if end == End::Unknown && h.runner == "script" && h.kind != "test" && p.whole && text.trim().is_empty() && !exit.is_some_and(stopped) {
+            TOOLS.iter().filter(|t| t.quiet && super::checks::does(h.kind, |runner| runner == t.runner)).find_map(|t| {
+                let tool = CheckHit { runner: t.runner, ..h.clone() };
+                (spot(&p, &tool, true).left.bad == Sees::Yes).then_some(t.runner)
+            })
+        } else {
+            None
+        };
+        out.push(Ended { end, quiet, tests, into: None });
     }
     for (i, spot) in spots.iter().enumerate() {
         let Some((file, by)) = &spot.into else { continue };
@@ -1461,16 +1527,15 @@ fn part_of<'a>(p: &Printed<'a>, file: &str, tool: &str) -> Option<((usize, usize
     (0..p.segs.len()).all(|i| i == seg || p.range(i) != at || !p.prints(i) || same(i)).then_some((at, text))
 }
 
-/// How a check ended whose output went to `file`, by what a later command shows of it. None when that does not tell.
-/// `hits` are the checks that this command runs itself.
-pub fn seen_later(runner: &str, kind: &str, file: &str, cmd: &str, hits: &[CheckHit], output: &str) -> Option<bool> {
+/// The part of a later command's output that belongs to a check's log file. Another check of the same
+/// family running in that command can print the same lines, so do not attribute them to the earlier run.
+pub fn seen_later<'a>(runner: &str, file: &str, cmd: &str, hits: &[CheckHit], output: &'a str) -> Option<&'a str> {
     let p = Printed::of(cmd, None, Output::Part(output));
     let (at, text) = part_of(&p, file, family(runner))?;
-    // The same words may come from a check that this command runs itself.
     if hits.iter().any(|h| family(h.runner) == family(runner) && p.range(h.seg) == at) {
         return None;
     }
-    said(runner, kind, text, true)
+    Some(text)
 }
 
 /// Whether a command writes to `file`, so that it no longer holds just what an earlier check printed.
@@ -1485,9 +1550,11 @@ pub fn unnumbered(content: &str) -> Cow<'_, str> {
     re_cached(&NUMBER, r"(?m)^\s*\d+(?:\t|→|\| )").replace_all(content, "")
 }
 
-/// Whether a file with the output of a check says that it failed.
-pub fn read_file(runner: &str, kind: &str, content: &str) -> Option<bool> {
-    said(runner, kind, &unnumbered(content), true)
+/// A later read may show the result, the count, or both.
+pub fn read_file(runner: &str, kind: &str, content: &str) -> (Option<bool>, Option<usize>) {
+    let text = unnumbered(content);
+    let tests = (kind == "test").then(|| tests_ran(&text)).flatten();
+    (said(runner, kind, &text, true), tests)
 }
 
 /// Whether an answer without an exit status can mean that the command never ran, because the user, a rule or a hook
@@ -1688,6 +1755,15 @@ mod tests {
     #[test]
     fn the_silence_of_a_quiet_tool_is_a_pass() {
         all_tell(&[
+            ("npx tsc --noEmit 2>&1 | tail -3; npm test", 0, "\n> demo@1.0.0 test\n> vitest run\n\n      Tests  3 passed (3)\n", "++"),
+            ("npx tsc --noEmit 2>&1 | tail -3; node --test", 0, "a.ts(1,1): error TS1005: ';' expected.\n✔ adds\nℹ tests 1\nℹ fail 0\n", "-+"),
+            ("npx eslint . 2>&1 | tail -3; npx jest", 0, "PASS test/a.test.js\nTest Suites: 1 passed, 1 total\nTests: 1 passed, 1 total\n", "++"),
+            ("npx eslint . > lint.log 2>&1; tail -20 lint.log; command -v npx > /dev/null && npx jest 2>&1 | tail -20", 0, "✖ 1 problem (1 error, 0 warnings)\nPASS test/a.test.js\nTests: 1 passed, 1 total\n", "-+"),
+            ("cat README.md; tsc --noEmit > t.log 2>&1; tail -3 t.log; node --test", 0, "# Demo\n\n## Notes\nRun locally\n✔ adds\nℹ tests 1\nℹ fail 0\n", "++"),
+            ("cat README.md; tsc --noEmit > t.log 2>&1; tail -3 t.log; node --test", 0, "# Demo\n\n## Notes\na.ts(1,1): error TS1005: ';' expected.\n✔ adds\nℹ tests 1\nℹ fail 0\n", "-+"),
+            ("cat README.md; tsc --noEmit > t.log 2>&1; tail -2 t.log; node --test", 0, "# Demo\n  line one\n  line two\n✔ adds\nℹ tests 1\nℹ fail 0\n", "~+"),
+            ("npm run build | tail -2; npm test", 0, "✓ built in 58ms\n\n> demo@1.0.0 test\n> vitest run\n\n      Tests  3 passed (3)\n", "++"),
+            ("cargo clippy 2>&1 | head -3; cargo test", 0, "    Finished `dev` profile in 0.1s\n    Finished `test` profile in 0.1s\nrunning 3 tests\ntest result: ok. 3 passed; 0 failed", "++"),
             ("npx tsc --noEmit 2>&1 | head -20", 0, "", "+"),
             ("npx tsc --noEmit 2>&1 | head -20", 0, "src/a.ts(1,1): error TS1005: ';' expected.", "-"),
             ("npx eslint src; git log --oneline -3", 0, "a1b2c3 Fix the cap\nd4e5f6 Add the cap", "+"),
@@ -1976,7 +2052,7 @@ mod tests {
             ("cargo test 2>&1 | tee /tmp/t.log | tail -3", 0, "test result: FAILED. 3 passed; 1 failed", "-"),
             ("cargo test > a.log 2>&1; cargo clippy > b.log 2>&1; echo '--'; tail -2 a.log; echo '=='; tail -2 b.log", 0, "--\ntest result: ok. 4 passed; 0 failed\n==\nerror: could not compile `demo` (lib) due to 1 previous error", "+-"),
         ]);
-        let later = |cmd: &str, out: &str| seen_later("cargo test", "test", "/tmp/t.log", cmd, &classify_checks_in_cmd(cmd), out);
+        let later = |cmd: &str, out: &str| seen_later("cargo test", "/tmp/t.log", cmd, &classify_checks_in_cmd(cmd), out).and_then(|part| read_file("cargo test", "test", part).0);
         let (good, bad) = ("test result: ok. 4 passed; 0 failed", "test result: FAILED. 3 passed; 1 failed");
         assert_eq!(later("tail -5 /tmp/t.log", good), Some(false));
         assert_eq!(later("cd /tmp && grep 'test result' t.log", bad), Some(true));
@@ -1988,8 +2064,8 @@ mod tests {
         assert_eq!(later("tail -3 /tmp/t.log; tail -3 /tmp/u.log", good), None);
         assert_eq!(later("tail -n 3 /tmp/s.log /tmp/t.log /tmp/u.log", &format!("==> /tmp/s.log <==\n{good}\n\n==> /tmp/t.log <==\n{bad}\n\n==> /tmp/u.log <==\n{good}")), Some(true));
         assert!(writes("cargo test >> /tmp/t.log 2>&1", "/tmp/t.log") && writes("ls | tee t.log", "/tmp/t.log") && !writes("cat /tmp/t.log > /tmp/u.log", "/tmp/t.log"));
-        assert_eq!(read_file("cargo test", "test", &format!("     1\trunning 4 tests\n     2\t{bad}\n")), Some(true));
-        assert_eq!(read_file("ruff", "lint", "1\tAll checks passed!"), Some(false));
+        assert_eq!(read_file("cargo test", "test", &format!("     1\trunning 4 tests\n     2\t{bad}\n")), (Some(true), Some(4)));
+        assert_eq!(read_file("ruff", "lint", "1\tAll checks passed!"), (Some(false), None));
     }
 
     #[test]

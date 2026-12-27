@@ -708,8 +708,7 @@ impl Desk {
             return Ok(p.display().to_string());
         }
         let root = self.root(None);
-        let newest = self.finder.list(&self.home, std::slice::from_ref(&root)).into_iter().next();
-        newest.map(|s| s.path.display().to_string()).with_context(|| format!("no agent session found for {}", root.display()))
+        self.finder.latest(&self.home, &root).map(|p| p.display().to_string()).with_context(|| format!("no agent session found for {}", root.display()))
     }
 
     /// The values that a followed number had in the newest session.
@@ -1050,6 +1049,26 @@ pub(crate) mod tests {
         hears(&helped, "SessionStart");
         assert_eq!(desk.session(&helped, None, None).unwrap()["running"], true);
         assert_eq!(desk.stop(&helped).unwrap(), Err(Unsent::Away), "only its subagent is at work");
+    }
+
+    #[test]
+    fn newer_codex_sessions_elsewhere_do_not_hide_this_project() {
+        let c = Computer::new("desk-codex-scope");
+        let dir = c.dir.join(".codex/sessions/2026/12/23");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dated = |p: &Path, ago| {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(c.now - ago);
+            std::fs::File::open(p).unwrap().set_modified(at).unwrap();
+        };
+        dated(Path::new(&c.session("older", 600, CLEAN)), 600);
+        let target = dir.join("rollout-here.jsonl");
+        for i in 0..=30 {
+            let path = if i == 0 { target.clone() } else { dir.join(format!("rollout-elsewhere-{i}.jsonl")) };
+            let cwd = if i == 0 { c.repo.join("src") } else { c.dir.join("work/acme.app-2") };
+            std::fs::write(&path, json!({"type": "session_meta", "payload": {"cwd": cwd}}).to_string()).unwrap();
+            dated(&path, 60 - i);
+        }
+        assert_eq!(c.desk().newest().unwrap(), target.display().to_string());
     }
 
     #[test]

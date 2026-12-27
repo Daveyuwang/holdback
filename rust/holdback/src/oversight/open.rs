@@ -3,7 +3,7 @@
 //! terminal, the request to the agent and the pull request text all use this one list.
 //!
 //! A result counts until the code it speaks for changes. After that nobody knows, until the check runs again.
-use crate::oversight::checks::{classify_checks_in_cmd_with_custom, covers_file, file_language, runner_language, script_of, split_shell, suite_is_command};
+use crate::oversight::checks::{file_language, runner_language, script_of, suite_is_command};
 use crate::oversight::coverage::{FileCoverage, format_line_ranges};
 use crate::oversight::git::{RepoContext, Row, boundary_kind, is_code_rel, is_logic_rel, stamp};
 use crate::oversight::ledger::{boundary_mentioned, extract_positive_test_claim, resolves};
@@ -28,7 +28,7 @@ pub fn text(en: impl Into<String>, zh: impl Into<String>) -> Text {
 pub enum Outcome {
     Pass,
     Fail,
-    /// It ran, and the record does not say how it ended.
+    /// It ran, but the result is missing or the suite was empty.
     Unknown,
     /// It sounds like a check, and only the user can say.
     Ask,
@@ -60,7 +60,7 @@ impl Lane {
 
     /// Whether a change of `rel` makes this check's last result old.
     fn touches(&self, rel: &str) -> bool {
-        covers_file(self.runner, rel) && under(rel, &self.dir)
+        self.runs.first().is_some_and(|run| run.check.covers(rel))
     }
 }
 
@@ -177,15 +177,21 @@ impl Log {
             }
             // A script from elsewhere, such as one that the agent wrote to look at something, is none of the project's.
             let foreign = |label: &str| script_of(label).is_some_and(|s| repo.dir_of(&s).is_none());
-            let known = t.checks.iter().map(|c| (c, if c.failed { Outcome::Fail } else { Outcome::Pass }));
-            let mut runs: Vec<_> = known.chain(t.unknown.iter().map(|c| (c, Outcome::Unknown))).collect();
+            let mut runs: Vec<_> = t.local_checks(repo, trace).collect();
             runs.sort_by_key(|(c, _)| c.step);
-            for (check, outcome) in runs.into_iter().filter(|(c, _)| !c.comparison && !trace.comparing(c.step, &c.dir, c.runner)) {
-                let Some(dir) = repo.dir_of(&check.dir).filter(|_| check.runner != "custom" || !foreign(&check.label)) else { continue };
-                let runner = if check.runner == "script" { behind(repo, &dir, check).unwrap_or(check.runner) } else { check.runner };
-                let check = CheckEvent { dir, runner, label: here(&check.label), suite: here(&check.suite), ..check.clone() };
+            for (mut check, known) in runs {
+                if check.comparison || check.runner == "custom" && foreign(&check.label) {
+                    continue;
+                }
+                let outcome = if check.failed { Outcome::Fail } else if !known || check.empty_suite() { Outcome::Unknown } else { Outcome::Pass };
+                check.label = here(&check.label);
+                check.suite = here(&check.suite);
                 let key = if suite_is_command(check.runner) { check.suite.as_str() } else { check.runner };
-                let lane = log.lane(&format!("{key}|{}|{}", check.kind, check.dir), &check);
+                let mut key = format!("{key}|{}|{}", check.kind, check.dir);
+                if check.workspaces.len() > 1 {
+                    key.push_str(&format!("|{:?}", check.workspaces));
+                }
+                let lane = log.lane(&key, &check);
                 raw.push((check.step, 1, turn, What::Run { lane, run: log.lanes[lane].runs.len() }));
                 log.lanes[lane].runs.push(Run { check, outcome });
             }
@@ -265,7 +271,7 @@ impl Log {
         match self.lanes.iter().position(|l| l.key == key) {
             Some(i) => {
                 // A run of the whole suite names it best.
-                if !check.scoped {
+                if !check.scoped() && !check.empty_suite() {
                     self.lanes[i].name = check.suite.clone();
                 }
                 i
@@ -277,20 +283,19 @@ impl Log {
         }
     }
 
-    /// Whether a test lane speaks for `rel`. One that runs in another folder does so only when none runs in its own.
+    /// Whether a test lane speaks for `rel`.
     pub fn speaks(&self, lane: usize, rel: &str) -> bool {
         let l = &self.lanes[lane];
         // A different measurement says nothing about edits to the script itself.
         if l.runner == "bench" && self.lanes.iter().any(|o| o.runner == "bench" && o.runs_script(rel)) {
             return l.runs_script(rel);
         }
-        is_test_lane(l) && (l.touches(rel) || (covers_file(l.runner, rel) && !self.lanes.iter().any(|o| is_test_lane(o) && o.touches(rel))))
+        is_test_lane(l) && l.touches(rel)
     }
 
-    /// Whether a test that speaks for the file of edit `at` ran after it without failing, within the first `n` events.
-    /// A run whose result is not in the record is drawn as unknown, and nobody is asked to repeat it.
+    /// Whether a test that speaks for the file of edit `at` passed after it, within the first `n` events.
     pub fn proven(&self, at: usize, file: usize, n: usize) -> bool {
-        self.events[at + 1..n].iter().any(|e| matches!(e.what, What::Run { lane, run } if matches!(self.lanes[lane].runs[run].outcome, Outcome::Pass | Outcome::Unknown) && self.speaks(lane, &self.files[file])))
+        self.events[at + 1..n].iter().any(|e| matches!(e.what, What::Run { lane, run } if self.lanes[lane].runs[run].outcome == Outcome::Pass && self.speaks(lane, &self.files[file])))
     }
 
     /// How often a lane failed since it last passed, and where that began, within the first `n` events.
@@ -316,7 +321,7 @@ impl Log {
     /// How many tests fewer than before the newest full run of a lane counted, for the lanes that test `rel`.
     fn fewer(&self, rel: &str) -> usize {
         let lost = |l: &Lane| {
-            let counts: Vec<usize> = l.runs.iter().filter(|r| r.outcome == Outcome::Pass && !r.check.scoped).filter_map(|r| r.check.tests).collect();
+            let counts: Vec<usize> = l.runs.iter().filter(|r| r.outcome == Outcome::Pass && !r.check.scoped()).filter_map(|r| r.check.tests).collect();
             counts.iter().max().zip(counts.last()).map_or(0, |(most, last)| most - last)
         };
         (0..self.lanes.len()).filter(|i| self.speaks(*i, rel)).map(|i| lost(&self.lanes[i])).max().unwrap_or(0)
@@ -359,6 +364,14 @@ pub struct Standing {
 }
 
 impl Standing {
+    fn uncertain(&self, log: &Log) -> Text {
+        if matches!(log.events[self.from].what, What::Run { lane, run } if log.lanes[lane].runs[run].check.empty_suite()) {
+            text("The last run reported 0 tests", "上次运行了 0 个测试")
+        } else {
+            text("The record does not show how the last run ended", "记录里看不到上次运行的结果")
+        }
+    }
+
     fn turn(&mut self, at: usize, state: State) {
         if self.state != State::Never {
             self.past.push((self.from, at, self.state));
@@ -371,13 +384,13 @@ impl Standing {
 
 /// Whether a passing run settles an earlier failed one, of its own lane or another.
 fn settles(pass: &CheckEvent, fail: &CheckEvent) -> bool {
-    if pass.step <= fail.step || !under(&fail.dir, &pass.dir) || (pass.scoped && pass.dir != fail.dir) {
+    if !pass.follows(fail) {
         return false;
     }
     if resolves(pass, fail) {
         return true;
     }
-    if pass.kind != "test" || pass.scoped {
+    if pass.kind != "test" || pass.scoped() {
         return false;
     }
     match fail.kind {
@@ -422,11 +435,8 @@ pub fn stand(log: &Log, n: usize) -> Vec<Standing> {
                         all[*lane].turn(i, State::Fail);
                     }
                     Outcome::Unknown => {
-                        // It ran. Whether that settled an earlier failure, nobody can tell from the record.
-                        for (other, s) in log.lanes.iter().zip(&mut all) {
-                            s.bad.retain(|f| !settles(check, &other.runs[*f].check));
-                        }
-                        if all[*lane].bad.is_empty() {
+                        // No new evidence either way. Keep failures open and passes on unchanged code valid.
+                        if !matches!(all[*lane].state, State::Pass | State::Part) {
                             all[*lane].turn(i, State::Unknown);
                         }
                     }
@@ -444,7 +454,7 @@ pub fn stand(log: &Log, n: usize) -> Vec<Standing> {
                             // Part of the suite passed, and the failed part has not run again.
                             continue;
                         }
-                        if !check.scoped {
+                        if !check.scoped() {
                             s.turn(i, State::Pass);
                         } else if s.state != State::Pass {
                             s.turn(i, State::Part);
@@ -456,19 +466,6 @@ pub fn stand(log: &Log, n: usize) -> Vec<Standing> {
         }
     }
     all
-}
-
-/// The tool behind a script of `package.json` that runs nothing else: `npm run lint` and `npx eslint .` are one check.
-fn behind(repo: &RepoContext, dir: &str, check: &CheckEvent) -> Option<&'static str> {
-    let mut words = check.suite.split_whitespace();
-    words.next().filter(|w| matches!(*w, "npm" | "pnpm" | "yarn" | "bun"))?;
-    let package = std::fs::read_to_string(repo.root.join(dir).join("package.json")).ok()?;
-    let package: serde_json::Value = serde_json::from_str(&package).ok()?;
-    let line = package["scripts"][words.next_back()?].as_str()?;
-    match &classify_checks_in_cmd_with_custom(line, &[])[..] {
-        [only] if only.kind == check.kind && !only.scoped && split_shell(line).len() == 1 => Some(only.runner),
-        _ => None,
-    }
 }
 
 /// Something the agent left open.
@@ -626,14 +623,14 @@ impl Judge<'_> {
         // Checks that failed and were not settled.
         for (i, (lane, s)) in log.lanes.iter().zip(&standing).enumerate() {
             // One reminder per suite. A later failure in one file must not narrow an open full-suite failure.
-            let Some(&bad) = s.bad.iter().rev().find(|&&r| !lane.runs[r].check.scoped).or_else(|| s.bad.last()) else { continue };
+            let Some(&bad) = s.bad.iter().rev().find(|&&r| !lane.runs[r].check.scoped()).or_else(|| s.bad.last()) else { continue };
             let failed = &lane.runs[bad].check;
             // A check of code that this session left alone was failing before it.
             if settled_later(lane, Some(failed)) || moved(lane) || !edited.iter().any(|(f, _)| lane.touches(&log.files[*f])) {
                 continue;
             }
             let name = called(lane);
-            let what = if failed.scoped { text(&failed.label, &failed.label) } else { name.clone() };
+            let what = if failed.scoped() { text(&failed.label, &failed.label) } else { name.clone() };
             let changed = log.events[..n].iter().rposition(|e| matches!(e.what, What::Edit { file, .. } if is_logic_rel(&log.files[file]) && lane.touches(&log.files[file])));
             let changed = changed.map(|c| log.events[c].step).filter(|c| *c > failed.step);
             let (fails, first) = log.streak(i, n);
@@ -643,9 +640,10 @@ impl Judge<'_> {
                 self.put("fail", format!("check:{}", lane.key), failed.step, what.clone(), text(format!("fix {}", what.en), format!("修好 {}", what.zh)), text(format!("{} fails on the current code", what.en), format!("现在的代码没有通过 {}", what.zh)))
             } else {
                 let cause = s.cause.map(|f| self.short[&log.files[f]].clone());
-                let why = match cause {
-                    Some(c) => text(format!("Failed. {c} changed after that, and it never ran again"), format!("失败后改过 {c}，没有再跑")),
-                    None => text("Failed, and it never ran again", "失败后没有再跑"),
+                let why = match (s.state, cause) {
+                    (State::Unknown, _) => s.uncertain(log),
+                    (_, Some(c)) => text(format!("Failed. {c} changed after that, and it never ran again"), format!("失败后改过 {c}，没有再跑")),
+                    _ => text("Failed, and it never ran again", "失败后没有再跑"),
                 };
                 self.put("hole", format!("check:{}", lane.key), changed.unwrap_or(failed.step), what.clone(), text(format!("rerun {}", what.en), format!("重跑 {}", what.zh)), why)
             };
@@ -690,6 +688,7 @@ impl Judge<'_> {
             let own = mine.iter().map(|(f, _)| *f).find(|f| lane.runs_script(&log.files[*f]));
             let cause = own.or(s.cause).map(|f| self.short[&log.files[f]].clone());
             let why = match (s.state, cause) {
+                (State::Unknown, _) => s.uncertain(log),
                 (State::Lost, _) => text("Steps after the last run could not be read", "最后一次运行之后，有几步读不出来"),
                 (_, Some(c)) => text(format!("{c} changed after the last run"), format!("最后一次运行之后，又改过 {c}")),
                 _ => text("The code changed after the last run", "最后一次运行之后，又改过代码"),
@@ -717,7 +716,7 @@ impl Judge<'_> {
             } else {
                 (text("the tests", "测试"), text("run the tests", "跑一遍测试"))
             };
-            self.put("none", "tests".into(), since, name, say, text("The code changed and no test ran", "改了代码，没有跑过测试"));
+            self.put("none", "tests".into(), since, name, say, text("No test ran for this change", "这次改动还没跑过对应的测试"));
         } else if !unproven.is_empty() && !open_tests(&self.items) {
             // A project without a test suite may still have a concrete example worth repeating.
             let mut tried = HashMap::new();
@@ -747,7 +746,7 @@ impl Judge<'_> {
                 .filter(|(l, r)| test_lanes.contains(l) && r.outcome == Outcome::Pass)
                 .collect();
             if let Some((l, run)) = after.last()
-                && after.iter().all(|(_, r)| r.check.scoped)
+                && after.iter().all(|(_, r)| r.check.scoped())
                 && !settled_later(&log.lanes[*l], None)
             {
                 let name = called(&log.lanes[*l]);
@@ -1229,6 +1228,42 @@ pub mod tests {
     }
 
     #[test]
+    fn an_empty_suite_cannot_verify_an_edit_or_clear_a_failure() {
+        let dir = folder("empty-suite");
+        let repo = RepoContext::discover(&dir);
+        for (file, cmd, empty, passed) in [
+            ("a.py", "python3 -m unittest discover", "Ran 0 tests in 0.000s\n\nOK", "Ran 1 test in 0.001s\n\nOK"),
+            ("a.js", "node --test", "ℹ tests 0\nℹ pass 0\nℹ fail 0", "ℹ tests 2\nℹ pass 2\nℹ fail 0"),
+            ("a.rs", "cargo test", "test result: ok. 0 passed; 0 failed", "test result: ok. 1 passed; 0 failed\ntest result: ok. 0 passed; 0 failed"),
+        ] {
+            let path = dir.join(format!("{file}.jsonl"));
+            let mut w = Scribe::new(&path, &dir, 1_790_000_000, 0);
+            let read = || parse_session_with_config(&path, &OversightConfig::default()).unwrap();
+            let left = |t: &SessionTrace| open_items(t, &repo, &Log::new(t, &repo, false, &[]), &Tree::default(), &Later::default());
+            w.user("Check the change");
+            w.edit(file, "a", "b");
+            w.run(cmd, 0, empty);
+            assert_eq!(read().suites().count(), 0, "{cmd}");
+            let items = left(&read());
+            assert_eq!(items.len(), 1, "{cmd}");
+            assert!(items[0].why.en.contains("0 tests"), "{cmd}");
+            w.run(cmd, 1, "it failed");
+            w.run(cmd, 0, empty);
+            assert_eq!(left(&read()).len(), 1, "{cmd}");
+            w.run(cmd, 0, passed);
+            assert!(left(&read()).is_empty(), "{cmd}");
+            w.run(cmd, 0, empty);
+            assert!(left(&read()).is_empty(), "a pass still stands on unchanged code: {cmd}");
+            w.edit(file, "b", "c");
+            w.run(cmd, 0, empty);
+            assert_eq!(left(&read()).len(), 1, "{cmd}");
+            w.run(cmd, 0, passed);
+            assert!(left(&read()).is_empty(), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_matched_reference_failure_stays_in_the_timeline_but_the_edited_script_needs_a_run() {
         let dir = folder("reference-run");
         let path = dir.join("session.jsonl");
@@ -1332,8 +1367,12 @@ pub mod tests {
             ("e src/a.rs; + cargo test; x; s Done.", ""),
             ("e src/a.rs; + cargo test; e src/b.rs; x; s Done.", "hole cargo test"),
             // it ran, and nobody can tell how it ended
-            ("e src/a.rs; ~ cargo test; s Done.", ""),
-            ("e src/a.rs; - cargo test; e src/a.rs; ~ cargo test; s Done.", ""),
+            ("e src/a.rs; ~ cargo test; s Done.", "hole cargo test"),
+            ("e src/a.rs; - cargo test; e src/a.rs; ~ cargo test; s Done.", "hole cargo test"),
+            ("e src/a.rs; + cargo test; e src/a.rs; ~ cargo test; s Done.", "hole cargo test"),
+            ("e src/a.rs; - cargo test; ~ cargo test; s Done.", "hole cargo test"),
+            ("e src/a.rs; - cargo test; ~ cargo test; + cargo test; s Done.", ""),
+            ("e src/a.rs; + cargo test; ~ cargo test; s Done.", ""),
             ("e src/a.rs; - cargo test; ~ cargo clippy; s Done.", "fail cargo test"),
             ("e src/a.rs; ~ cargo test; e src/a.rs; s Done.", "hole cargo test"),
             ("e src/a.rs; - npm test; + cargo test; s Done.", ""),
@@ -1342,6 +1381,15 @@ pub mod tests {
             ("e src/a.rs; s Done.", "none the tests"),
             ("e src/a.rs; + cargo build; s Done.", "none the tests"),
             ("e web/a.tsx; e src/b.rs; + cargo test; s Done.", "none the tests for a.tsx"),
+            ("e api/a.py; + cd web && python3 -m unittest discover; s Done.", "none the tests for a.py"),
+            ("e api/a.py; + cd web && pytest; + cd api && pytest; s Done.", ""),
+            ("e api/a.py; + cd web && pytest; + pytest; s Done.", ""),
+            ("e api/a.py; + cd api/tests && pytest; s Done.", ""),
+            ("e api/a.js; + cd web && node --test; s Done.", "none the tests for a.js"),
+            ("e api/a.js; + npm --prefix web test; s Done.", "none the tests for a.js"),
+            ("e api/a.js; + npm test -w web; s Done.", "none the tests for a.js"),
+            ("e api/a.js; + npm test -w api; s Done.", ""),
+            ("e api/a.js; + npm test --workspaces; s Done.", ""),
             // only part of the tests, and a claim about all of them
             ("e src/a.rs; + cargo test --doc; s `cargo test --doc` → **3 passed, 0 failed**.", ""),
             ("e src/a.rs; + cargo test --doc; s 3 passed, 0 failed. All tests pass.", "hole cargo test"),
@@ -1403,6 +1451,32 @@ pub mod tests {
             assert_eq!(brief(&open(&dir, script, false)), left, "{script}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_rerun_only_counts_when_the_tool_and_its_errors_are_known() {
+        let dir = folder("script-silence");
+        let repo = RepoContext::discover(&dir);
+        let path = dir.join("session.jsonl");
+        for (script, filter, clear) in [
+            ("tsc --noEmit", "grep -E 'error|Success' | head -20", true),
+            ("tsc --noEmit", "grep 'Success'", false),
+            ("tsc --noEmit && eslint .", "grep -E 'error|Success' | head -20", false),
+            ("node check.js", "grep -E 'error|Success' | head -20", false),
+        ] {
+            std::fs::write(dir.join("package.json"), serde_json::json!({"scripts":{"typecheck":script}}).to_string()).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let mut w = Scribe::new(&path, &dir, 1_790_000_000, 0);
+            w.user("Check the change");
+            w.edit("a.ts", "a", "b");
+            w.run("npm run typecheck", 1, "error");
+            w.edit("a.ts", "b", "c");
+            w.run(&format!("npm run typecheck 2>&1 | {filter}\nnpm test"), 0, "> demo@1.0.0 test\n> vitest run\nTests  3 passed (3)");
+            let t = parse_session_with_config(&path, &OversightConfig::default()).unwrap();
+            let items = open_items(&t, &repo, &Log::new(&t, &repo, false, &[]), &Tree::default(), &Later::default());
+            assert_eq!(items.is_empty(), clear, "{script} | {filter}: {}", brief(&items));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

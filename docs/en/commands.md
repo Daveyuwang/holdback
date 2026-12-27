@@ -7,7 +7,7 @@ Every command of the program and of the Claude Code plugin. `holdback --help` pr
 | Command | What it does | Options |
 | --- | --- | --- |
 | `holdback` | Opens the page at this repository | See `holdback watch` |
-| `holdback next` | Prints what the newest session left open, as a request for its agent | `--session ID`, `--repo DIR`, `--json` |
+| `holdback next` | Prints the request for the agent and any questions for you in this project's newest session | `--session ID`, `--repo DIR`, `--json` |
 | `holdback board` | Opens the newest session as a [board](long-tasks.md), or follows a number on it | `--session ID`. For a number: `--track NAME --command TEXT --pattern REGEX`, `--goal N`, `--list`, `--untrack NAME` |
 | `holdback demo` | Opens the page on a made-up project, with an agent that only pretends | `--port N`, `--no-open` |
 | `holdback audit` | Prints the changes, checks and claims of the newest session | `--session PATH`, `--repo DIR`, `--coverage PATH`, `--json`, `--all-turns`, `--fail-on-issues` |
@@ -44,7 +44,7 @@ With `--fail-on-issues`, `holdback audit` exits with 1 while something is open. 
 
 | Command | What it does |
 | --- | --- |
-| `/holdback:next` | Hands the agent what is open |
+| `/holdback:next` | Gives the agent its next tasks. Questions for you stay in the workbench and terminal |
 | `/holdback:board` | Opens the board of this session |
 | `/holdback:status` | Shows what holdback has kept on this computer |
 

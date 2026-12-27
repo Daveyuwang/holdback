@@ -7,7 +7,7 @@
 | 命令 | 作用 | 参数 |
 | --- | --- | --- |
 | `holdback` | 打开页面，先显示这个仓库 | 见 `holdback watch` |
-| `holdback next` | 打印最近一次会话还没做完的事，写成给 agent 的要求 | `--session ID`、`--repo DIR`、`--json` |
+| `holdback next` | 打印本项目最近一次会话里给 agent 的要求和需要你确认的问题 | `--session ID`、`--repo DIR`、`--json` |
 | `holdback board` | 把最近一次会话打开成[看板](long-tasks.md)，或盯住一个数字 | `--session ID`。盯数字用 `--track NAME --command TEXT --pattern REGEX`、`--goal N`、`--list`、`--untrack NAME` |
 | `holdback demo` | 打开一个虚构项目的页面，里面的 agent 只是演示 | `--port N`、`--no-open` |
 | `holdback audit` | 打印最近一次会话的改动、检查和说法 | `--session PATH`、`--repo DIR`、`--coverage PATH`、`--json`、`--all-turns`、`--fail-on-issues` |
@@ -44,7 +44,7 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `/holdback:next` | 把没做完的事交给 agent |
+| `/holdback:next` | 把待办任务交给 agent。需要你确认的问题留在工作台和终端 |
 | `/holdback:board` | 打开当前会话的看板 |
 | `/holdback:status` | 显示 holdback 在这台电脑上留下了什么 |
 

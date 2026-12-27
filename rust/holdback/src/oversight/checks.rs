@@ -15,8 +15,8 @@ pub struct CheckHit {
     pub kind: &'static str,
     /// The suite it belongs to, such as `cargo test` or `pytest`: a pass of one suite says nothing about another.
     pub runner: &'static str,
-    /// Whether its arguments leave out part of the suite.
-    pub scoped: bool,
+    /// Whether the runner itself selects tests within the chosen packages.
+    pub filtered: bool,
     pub cmd: String,
     /// The command in a few words, without wrappers, flags and redirections.
     pub label: String,
@@ -24,6 +24,8 @@ pub struct CheckHit {
     pub suite: String,
     /// The folder the command moves to for this check, as written. Empty when it stays where it is.
     pub dir: String,
+    /// Package names or paths selected within this directory.
+    pub workspaces: Vec<String>,
     /// Whether the command's exit status is the runner's own. It is not when the runner's output is piped on,
     /// it runs in the background, or a later `;`, newline or `||` can replace its status.
     pub exit_reliable: bool,
@@ -31,6 +33,12 @@ pub struct CheckHit {
     /// command's pipeline.
     pub seg: usize,
     pub stage: usize,
+}
+
+impl CheckHit {
+    pub fn scoped(&self) -> bool {
+        self.filtered || self.kind == "test" && !self.workspaces.is_empty()
+    }
 }
 
 /// A command that sounds like a check that holdback does not know.
@@ -220,6 +228,16 @@ pub fn covers_file(runner: &str, rel: &str) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => true,
     }
+}
+
+/// A run in a package covers its own tree. A conventional tests directory also tests its parent.
+pub fn covers_path(runner: &str, dir: &str, rel: &str) -> bool {
+    let dir = Path::new(dir);
+    let root = match dir.file_name().and_then(|s| s.to_str()) {
+        Some("tests" | "test" | "spec" | "__tests__") => dir.parent().unwrap_or(dir),
+        _ => dir,
+    };
+    covers_file(runner, rel) && Path::new(rel).starts_with(root)
 }
 
 pub fn runner_language(runner: &str) -> Option<&'static str> {
@@ -698,8 +716,7 @@ impl Vars {
 #[derive(Default, Clone)]
 pub(super) struct Place {
     pub dir: String,
-    /// A wrapper named one package of several.
-    part: bool,
+    workspaces: Vec<String>,
 }
 
 impl Place {
@@ -985,6 +1002,26 @@ fn named_script(name: &str, suite: &'static str) -> Option<(&'static str, &'stat
     }
 }
 
+/// Package-manager options can come before the script name or, for npm, between the name and `--`.
+fn package_option(tool: &str, args: &[Word], place: &mut Place) -> usize {
+    let Some(word) = args.first() else { return 0 };
+    let flag = word.masked.split('=').next().unwrap_or("");
+    let folder = matches!(flag, "--prefix" | "-C" | "--dir" | "--cwd");
+    let package = matches!(flag, "--filter" | "-F" | "--workspace") || flag == "-w" && tool == "npm";
+    if !folder && !package {
+        return 1;
+    }
+    let inline = word.text.split_once('=').map(|(_, value)| value);
+    if let Some(name) = inline.or_else(|| args.get(1).map(|v| v.text)) {
+        if package {
+            place.workspaces.push(name.trim_matches(['\'', '"']).to_string());
+        } else {
+            place.enter(name);
+        }
+    }
+    if inline.is_some() { 1 } else { 2 }
+}
+
 /// npm, pnpm, yarn and bun: a script by name, a tool from `node_modules`, or bun's own test runner.
 fn package_manager(w: &[Word], place: &mut Place) -> Option<Found> {
     let tool = w[0].name();
@@ -992,32 +1029,14 @@ fn package_manager(w: &[Word], place: &mut Place) -> Option<Found> {
     let mut lead: Vec<Word> = vec![w[0]];
     loop {
         let mut i = 0;
-        while let Some(word) = rest.get(i).filter(|v| v.masked.starts_with('-')) {
-            let (flag, inline) = word.masked.split_once('=').map_or((word.masked, false), |(f, _)| (f, true));
-            let takes = match flag {
-                "--prefix" | "-C" | "--dir" | "--cwd" => {
-                    if let Some(dir) = if inline { word.text.split_once('=').map(|(_, v)| v) } else { rest.get(i + 1).map(|v| v.text) } {
-                        place.enter(dir);
-                    }
-                    true
-                }
-                "--filter" | "-F" | "--workspace" => {
-                    place.part = true;
-                    true
-                }
-                "-w" if tool == "npm" => {
-                    place.part = true;
-                    true
-                }
-                _ => false,
-            };
-            i += 1 + usize::from(takes && !inline);
+        while rest.get(i).is_some_and(|v| v.masked.starts_with('-')) {
+            i += package_option(tool, &rest[i..], place);
         }
         rest = rest.get(i..).unwrap_or(&[]);
         match rest.first().map(|v| v.masked) {
             // yarn workspace NAME script, yarn workspaces run script, yarn workspaces foreach -A run script
             Some("workspace") if tool == "yarn" => {
-                place.part = true;
+                place.workspaces.push(rest.get(1)?.unquoted().to_string());
                 rest = rest.get(2..).unwrap_or(&[]);
             }
             Some("workspaces" | "foreach") if tool == "yarn" => rest = &rest[1..],
@@ -1041,14 +1060,19 @@ fn package_manager(w: &[Word], place: &mut Place) -> Option<Found> {
     call.extend_from_slice(rest);
     // `npm test -w web` and `npm test -- file`: npm's own flags come before `--`.
     let own = args.iter().position(|v| v.masked == "--").unwrap_or(if tool == "npm" { args.len() } else { 0 });
-    let picks_package = args[..own].iter().any(|v| matches!(v.masked.split('=').next().unwrap_or(""), "-w" | "--workspace" | "--filter" | "-F"));
+    if tool == "npm" {
+        let mut i = 0;
+        while i < own {
+            i += package_option(tool, &args[i..own], place);
+        }
+    }
     let passed = if tool == "npm" { args.get(own + 1..).unwrap_or(&[]) } else { args };
     let runner_args = js("", "js test");
     match named_script(verb.masked, "js test") {
         Some((kind, runner)) => Some(Found::Check {
             kind,
             runner,
-            scoped: kind == "test" && (place.part || picks_package || part_of_suite(&runner_args, passed)),
+            scoped: kind == "test" && part_of_suite(&runner_args, passed),
             suite: label(&call[..call.len() - args.len()], "", ""),
             label: label(&call, JS_PICK, JS_VALUE),
         }),
@@ -1272,7 +1296,7 @@ fn program(w: &[Word], place: &mut Place) -> Option<Found> {
             }
         }
         let rest = &args[taken..];
-        let scoped = t.kind == "test" && (place.part || if t.runner == "cargo test" { part_of_cargo(rest) } else { part_of_suite(t, rest) });
+        let scoped = t.kind == "test" && if t.runner == "cargo test" { part_of_cargo(rest) } else { part_of_suite(t, rest) };
         let mut shown = vec![*first];
         shown.extend(&args);
         let label = match t.runner {
@@ -1397,7 +1421,8 @@ pub fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<M
             let dir = vars.read(&place.dir);
             match what {
                 Some(Found::Check { kind, runner, scoped, label, suite }) => {
-                    found.push(CheckHit { kind, runner, scoped, cmd: truncate_chars(text, 180), label, suite, dir, exit_reliable: reliable(a + 1), seg: idx, stage: stage_no });
+                    let workspaces = place.workspaces.iter().map(|name| vars.read(name)).collect();
+                    found.push(CheckHit { kind, runner, filtered: scoped, cmd: truncate_chars(text, 180), label, suite, dir, workspaces, exit_reliable: reliable(a + 1), seg: idx, stage: stage_no });
                     settled = true;
                 }
                 Some(Found::Maybe(label)) if !custom.iter().any(|c| find_custom_pattern(masked, &c.pattern).is_some()) => {
@@ -1418,11 +1443,12 @@ pub fn read_command(cmd: &str, custom: &[CustomRunner]) -> (Vec<CheckHit>, Vec<M
             found.push(CheckHit {
                 kind: rule.kind,
                 runner: "configured",
-                scoped: false,
+                filtered: false,
                 cmd: truncate_chars(text, 180),
                 label: rule.pattern.clone(),
                 suite: rule.pattern.clone(),
                 dir: vars.read(&walk.here.dir),
+                workspaces: Vec::new(),
                 exit_reliable: reliable(end),
                 seg: idx,
                 stage: cuts.iter().filter(|&&p| p < end).count(),
@@ -1453,10 +1479,11 @@ pub fn tests_ran(out: &str) -> Option<usize> {
     static ONE: OnceLock<Regex> = OnceLock::new();
     // cargo prints one line per test binary, dotnet one per project.
     let sums = re_cached(&SUMS, r"\btest result: \w+\. (\d+) passed; (\d+) failed|\bPassed:\s+(\d+),.*?\bTotal:\s+\d+");
-    let mut total = None;
+    let mut total: Option<usize> = None;
     for c in sums.captures_iter(out).flatten() {
-        let n = (1..=3).filter_map(|i| c.get(i)).filter_map(|m| m.as_str().parse::<usize>().ok()).sum::<usize>();
-        total = Some(total.unwrap_or(0) + n);
+        for count in (1..=3).filter_map(|i| c.get(i)) {
+            total = Some(total.unwrap_or(0).checked_add(count.as_str().parse().ok()?)?);
+        }
     }
     if total.is_some() {
         return total;
@@ -1479,7 +1506,9 @@ pub fn tests_ran(out: &str) -> Option<usize> {
     static COUNT: OnceLock<Regex> = OnceLock::new();
     let line = re_cached(&PYTEST, r"(?m)^[=\s]*(?:\d+ \w+, )*\d+ (?:passed|failed)[^\n]*(?:\bin\b\s+[\d.]+|\([\d.]+m?s\))").find_iter(out).flatten().last()?;
     let counts = re_cached(&COUNT, r"(\d+) (?:passed|failed)\b");
-    Some(counts.captures_iter(line.as_str()).flatten().filter_map(|c| c.get(1)?.as_str().parse::<usize>().ok()).sum())
+    let total = counts.captures_iter(line.as_str()).flatten().try_fold(0usize, |n, c| n.checked_add(c.get(1)?.as_str().parse().ok()?))?;
+    // A failure count alone says nothing about how many passed.
+    (total > 0 || line.as_str().contains("0 passed")).then_some(total)
 }
 
 #[cfg(test)]
@@ -1686,7 +1715,7 @@ mod tests {
     fn verdict(cmd: &str) -> &'static str {
         let (hits, maybe) = read_command(cmd, &[]);
         match (hits.first(), maybe.iter().find(|m| m.named)) {
-            (Some(h), _) if h.scoped => "part",
+            (Some(h), _) if h.scoped() => "part",
             (Some(h), _) => h.kind,
             (None, Some(_)) => "?",
             (None, None) => "",
@@ -1790,6 +1819,8 @@ mod tests {
             ("test result: ok. 12 passed; 0 failed; 1 ignored\n\ntest result: FAILED. 3 passed; 2 failed; 0 ignored", Some(17)),
             ("===== 4 failed, 96 passed, 2 skipped in 3.21s =====", Some(100)),
             ("12 passed in 0.40s", Some(12)),
+            ("0 failed in 0.40s", None),
+            ("0 passed, 0 failed in 0.40s", Some(0)),
             (" Test Files  3 passed (3)\n      Tests  41 passed (41)\n", Some(41)),
             ("Tests:       1 failed, 12 passed, 13 total", Some(13)),
             ("ℹ tests 9\nℹ pass 9", Some(9)),
@@ -1886,7 +1917,7 @@ mod tests {
 
     #[test]
     fn arguments_that_select_part_of_a_suite_are_scoped() {
-        let scoped = |cmd: &str| classify_checks_in_cmd(cmd).first().map(|h| h.scoped);
+        let scoped = |cmd: &str| classify_checks_in_cmd(cmd).first().map(|h| h.scoped());
         for cmd in [
             "cargo test --lib",
             "cargo test --release --doc",
